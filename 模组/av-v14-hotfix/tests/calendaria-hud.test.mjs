@@ -161,7 +161,8 @@ test('a render or close method with changed logic cannot install',()=>{
 // copy, identified by its file hash so the test cannot silently read a different build.
 const calendariaBuilds=[
   {version:'1.4.8',env:'CALENDARIA_148_BUNDLE',bundle:'e61fae03050b57933708f5c5a78af628a9f572e164f543d31038d803d4049d13',renamed:false},
-  {version:'1.4.10',env:'CALENDARIA_1410_BUNDLE',bundle:'f48803e81141cd8daf8a2506c4653c9087ca86d2de1f4261c4703e5ba3466494',renamed:true}];
+  {version:'1.4.10',env:'CALENDARIA_1410_BUNDLE',bundle:'f48803e81141cd8daf8a2506c4653c9087ca86d2de1f4261c4703e5ba3466494',renamed:true},
+  {version:'1.4.11',env:'CALENDARIA_1411_BUNDLE',bundle:'ea728562447db05cad920001df7011d556938ee3752d21620ddc64baf0690e6d',renamed:true}];
 // The HUD class is the shortest slice from its declaration that compiles. Evaluating it runs only
 // its static fields: its base is the harness Application, every other free name an inert stand-in.
 function bundledHud(bundle,Application,edit=source=>source){
@@ -187,7 +188,7 @@ for(const {version,env:variable,bundle:digest,renamed} of calendariaBuilds){
     const native=Object.fromEntries(METHODS.map(key=>[key,sourceOf(prototype[key])]));
     for(const key of METHODS){
       assert.ok(text.includes(native[key]),key);
-      // The fixture is 1.4.8's class; 1.4.10 renames these methods' minified names and nothing else.
+      // Newer builds rename the minified bindings used by the fixture.
       assert.equal(native[key]!==sourceOf(env.HUD.prototype[key]),renamed,key);
     }
     const original=prototype._onRender;env.runtime.CALENDARIA.apps.HUD=HUD;

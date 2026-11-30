@@ -1,10 +1,30 @@
-# FVTT v14 Local Hotfix 0.6.36
+# FVTT v14 Local Hotfix 0.6.38
 
 当前源码及隔离回归基线为 Foundry **14.369**、PF2e **8.6.1**、Dice So Nice **6.4.4**、BBMM **1.4.11**、Sundry **1.11.0**、Summons Assistant **2.20.3**；0.6.34 新增的三项按 Foundry 14.370、PF2e 8.7.0、Item Activations 14.3.3 核过。清单保留最低核心版本 14.367，已验证标签自 0.6.34 起只写大版本 `14`，没有核心最高版本限制。运行时不按 Foundry、PF2e 或第三方模组的版本号决定装不装。每项可在世界设置中关闭，刷新后生效。该装而没装上的修正会在控制台输出一行警告并写明原因；全部状态和各项实际生效的次数见：
 
 ```js
 game.modules.get('av-v14-hotfix').api.status()
 ```
+
+## 0.6.38 模组复制执行的合集宏不再要 GM 批准
+
+Foundry 14.371 起，脚本宏只有作者本人能直接运行，别人运行要先经 GM 批准。系统或模组合集包里的宏算作包自带，不用批准。PF2e Automations Patreon V3 在施放绕梁组曲、强音组曲、延伸强化时，先把 Workbench 或其他模组合集包里的宏 `toObject()` 复制成一个临时宏（`new Macro(...)`，所有权设成 OWNER），再执行这个副本。Automation Core 的 `executeMacro`、Item Piles 和 Sequencer 引用合集包宏时也是这样做的。副本不在任何合集包里，作者沿用包里的值（通常是 `null`），核心于是对所有人都弹「Macro "…" must be approved by a Gamemaster」，GM 自己施放也一样。副本没有存进库，GM 也没有可以批准的文档。
+
+新开关 `packageMacroCopies`，默认开启，在 `init` 安装，关闭后刷新生效。它用 libWrapper 包住 `Macro#execute`。一个脚本宏要因为没有批准被拒绝时，修正会在系统和模组的合集包里找同 id 的宏。找到的原宏要满足三条：是脚本宏；核心已经批准它（`isApproved`）；副本存储的命令和实际执行的命令都跟它一字不差。满足的话，这一个副本就按原宏放行；之后副本的命令一旦改动，又回到需要批准。
+
+调用方一般刚读过原宏（`getDocuments` / `getDocument`），原宏在合集包缓存里，修正当场判断，副本跟核心一样马上开始执行。原宏不在缓存里时，先读出来再判断，这时 `execute` 返回 Promise。一个合集包读取失败，会跳过它接着查下一个，并在控制台警告一次。
+
+以下情况仍按核心原样处理：世界里的宏、世界合集包里的宏、改过命令的副本、原宏标了「必须批准」的、当前用户对副本没有权限的。当前用户对原宏所在的合集包有没有权限，修正不检查，这和 14.371 之前副本的行为一样。去掉 `_id` 的副本找不到原宏，仍会被拒绝：Workbench 公开包里的包装宏只有在内部包对玩家设成「无」时才会这样复制。核心没有宏审批（14.371 之前）时，状态为 `inactive / no-macro-approval`，不安装。
+
+状态：`packageMacroCopies.stats` 的 `allowed` 是按原宏放行的次数；`refused` 是 id 在系统或模组合集包里、但仍交给核心拒绝的次数，原因可能是改过命令、原宏没获批准或读不出来。普通世界宏被拒绝不计数。每个原宏第一次放行时，控制台输出一行 `packageMacroCopies: running a copy of <合集包> <宏名>`。
+
+核验：测试用已安装核心自己的 `BaseMacro`（`common/server.mjs`），加上 `client/documents/macro.mjs` 里 `Macro` 的审批和执行代码。在 14.371 上，没装修正时，Workbench「XDY DO_NOT_IMPORT Lingering Fortissimo」的副本对玩家、受信任玩家和 GM 都被拒绝，原宏本身可以运行。装上修正以后：缓存里有原宏时，副本当场开始执行，调用方在 `execute()` 前后设的上下文看得到；不在缓存里的先读再跑；Sequencer 式的 `new Macro(doc)` 也照常运行，传入的 scope 照常生效。以下都仍被拒绝：改过存储命令或实际执行命令的副本、放行以后命令被改的副本、世界合集包里的宏、标了必须批准的原宏、找不到原宏的副本、已存进世界的宏、没有权限的副本。同 id 的另一个合集包命令不同或读取失败时，会接着查下一个包。GM 点没获批准的世界宏，照旧同步弹提示并打开设置页。本来就能运行的宏不做查找。去掉实际执行命令的比对，或者让缓存命中也走异步，对应的测试会失败。在 14.368 上不安装，副本由核心直接运行。另在本地隔离的 14.371 世界副本（PF2e 8.7.1、Patreon V3 3.2.32、Workbench 7.7.5）里，用 GM 账号通过焦点施法条目施放绕梁组曲：0.6.37 弹出上面那条审批提示；0.6.38 不再弹，Workbench 的宏照常运行到检查所选 token 那一步，控制台报错和 0.6.37 相同。玩家账号没有在实际 Foundry 里试过。
+
+## 0.6.37 团队休息推进一次世界时间
+
+PF2e 一次团队休息会为每名角色发出休息事件。Calendaria 1.4.11 每隔 500 毫秒允许一次时间推进，队伍结算超过这个间隔时，同一次休息可能推进多次。启用 `calendariaPartyRest` 时，按一次休息的聊天消息批次推进时间。连续发起两次休息，仍分别结算。休息时长和过场使用 Calendaria 的世界设置。
+
+这个开关默认开启，改动后刷新。它在 `setup` 时识别 Calendaria 原有的逐角色回调，只在发起休息的主 GM 客户端推进时间。时钟锁定或关闭「休息时推进时间」时跳过。原回调已替换时，状态为 `skipped / no-matching-rest-handler`。HUD 的同文更新优化仍使用独立开关 `calendariaHud`，1.4.11 的 HUD 继续使用已有适配器。
 
 ## 0.6.36：Toolbelt 拆分叠放物品不再逐行强制排版
 
@@ -349,6 +369,7 @@ Sundry 与共享回合/奴仆清理使用已验证的原生 Hooks 记录适配�
 | Item Activations | 没有模组版本门槛，不读模组源码；按 `grantedBy` flag 认动作，只改名字和特征。 |
 | TokenImage 缩放 | 没有 PF2e 版本门槛，不比对哈希；按词法核对 `applyChange` 的守卫、`switch`、缩放分支和末尾调用，压缩名按位置比；已是 #23641 的形状就不装。 |
 | 战斗形态体型 | 没有 PF2e 版本门槛，不比对源码；要求 `BattleForm` 原型自己的 `afterPrepareData`，只改值正好是 PF2e 按旧体型算出的那五条队列项。 |
+| Calendaria 团队休息 | 识别按角色触发、500 毫秒防抖的回调形状，并检查 Calendaria 时间与过场 API。仅在唯一匹配时替换该监听器。 |
 | Calendaria HUD | 没有 Calendaria 版本门槛；自 0.6.35 起不比对 HUD 类，`_onRender`、`_onClose` 按形状比，压缩短名和私有成员名换了也认。核心 Hooks 仍按函数指纹核对；包装链、新注册的两条回调和时间、日期节点在每次渲染和回调时检查。 |
 | Toolbelt 拆分叠放 | 没有 Toolbelt 版本门槛，不读它的源码；只认 `pf2e-toolbelt.betterInventory.splitItem` 设置、库存页 `.tab.inventory .items [data-item-id] .quantity span` 这组选择器。Toolbelt 不再读 `innerText` 时修正只是空转。 |
 
@@ -356,9 +377,9 @@ Sundry 与共享回合/奴仆清理使用已验证的原生 Hooks 记录适配�
 
 备份旧目录后，将本目录安装到 `Data/modules/av-v14-hotfix`，在需要的世界启用并完整刷新客户端。退役的 `scripts/patches/patreon.mjs`、`wayfinder-fog.mjs`、`wayfinder-fog-texture.mjs`、`grid.mjs`、`bbmm-locks.mjs`、`babele.mjs`、`duration.mjs`、`sound-stop.mjs` 应从部署目录移除。回退可恢复原目录，或关闭本模组后刷新。
 
-安装清单使用 [av-v14-hotfix-v0.6.29 的 module.json](https://github.com/takaqiao/fvttAutoTranslateTool/releases/download/av-v14-hotfix-v0.6.29/module.json)，下载为同一标签的 `av-v14-hotfix-0.6.29.zip`。本仓库包含多个模组，不能用全仓库 `releases/latest/download` 作为此模组的清单。
+发布包使用独立版本标签 `av-v14-hotfix-v<版本>`。安装时从所选标签取 `module.json` 和同一版本的 `av-v14-hotfix-<版本>.zip`。
 
-运行 `node --test tests/*.test.mjs` 验证隔离回归。原生函数摘录及其来源记录在 `tests/fixtures`；音频、设置操作符等测试需本地 Foundry 安装，可用 `FVTT_NATIVE_APP` 指定 `resources/app`。Calendaria 原版源码的两项用 `CALENDARIA_148_BUNDLE`、`CALENDARIA_1410_BUNDLE` 指向 1.4.8、1.4.10 的 `calendaria.mjs`（按文件 SHA-256 核对），未设置时跳过；这两个文件不放进仓库。具体运行命令、数量、跳过项和部署哈希以本次修复回执为准。
+运行 `node --test tests/*.test.mjs` 验证隔离回归。原生函数摘录及其来源记录在 `tests/fixtures`；音频、设置操作符等测试需本地 Foundry 安装，可用 `FVTT_NATIVE_APP` 指定 `resources/app`。HUD 原版源码测试用 `CALENDARIA_148_BUNDLE`、`CALENDARIA_1410_BUNDLE`、`CALENDARIA_1411_BUNDLE` 分别指向 1.4.8、1.4.10、1.4.11 的 `calendaria.mjs`，按文件 SHA-256 核对。未设置的版本会跳过。具体运行命令、数量、跳过项和部署哈希以本次修复回执为准。
 
 本安装包只包含 Hotfix 自己的文件。另有第三方自动化的 GM 举盾结算修复、Sequencer 4.2.3 动画取消修复和 Trigger Engine 来源类型检查，单独记录与部署，不由此安装包代替。Sequencer 4.3.0 的 `_initialize` 与 `_createSprite` 已自带初始化取消保护，使用 4.3.0 的世界不需要该文件补丁。Narrator、Party Automation、Prime 及世界地图资源不属于本包。
 
