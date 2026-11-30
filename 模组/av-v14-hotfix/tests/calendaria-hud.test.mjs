@@ -284,6 +284,42 @@ test('a later foreign chain or hook method leaves already adapted callbacks nati
   }
 });
 
+const PASS_THROUGH=Symbol.for('av-v14-hotfix.hookPassThrough');
+function forwarding(target,declare=fn=>Object.defineProperty(fn,PASS_THROUGH,{value:target})){
+  const fn=function(...args){return Reflect.apply(target,this,args);};
+  declare(fn);return fn;
+}
+
+test('a wrapper declaring the method it forwards to keeps callbacks adapted, before or after the first render',()=>{
+  for(const kind of ['on','callAll'])for(const when of ['after','before']){
+    const env=patched(),label=`${kind} ${when}`;
+    if(when==='before')env.Hooks[kind]=forwarding(env.Hooks[kind]);
+    env.render();
+    if(when==='after')env.Hooks[kind]=forwarding(env.Hooks[kind]);
+    env.tick();assert.equal(env.hud.element.nodes['.time'].writes,0,label);
+  }
+  const env=patched();env.render();
+  env.Hooks.on=forwarding(forwarding(env.Hooks.on));env.Hooks.callAll=forwarding(env.Hooks.callAll);
+  env.tick();assert.equal(env.hud.element.nodes['.time'].writes,0,'nested');
+});
+
+test('a wrapper whose declaration is missing, misdirected or an accessor leaves callbacks native',()=>{
+  const cases={
+    undeclared:()=>{},
+    misdirected:fn=>Object.defineProperty(fn,PASS_THROUGH,{value:function(){}}),
+    accessor:(fn,target)=>Object.defineProperty(fn,PASS_THROUGH,{get:()=>target})
+  };
+  for(const [name,declare] of Object.entries(cases)){
+    const env=patched();env.render();const target=env.Hooks.callAll;
+    env.Hooks.callAll=forwarding(target,fn=>declare(fn,target));
+    env.tick();assert.equal(env.hud.element.nodes['.time'].writes,1,name);
+  }
+  const env=patched();env.render();
+  Object.defineProperty(env.Hooks,'callAll',{...Object.getOwnPropertyDescriptor(env.Hooks,'callAll'),
+    value:forwarding(env.Hooks.callAll),enumerable:true});
+  env.tick();assert.equal(env.hud.element.nodes['.time'].writes,1,'changed attributes');
+});
+
 test('restore preserves later descriptor edits and permits a fresh installation',()=>{
   const env=patched();env.render();const entry=env.Hooks.events[TICK][0];
   Object.defineProperty(entry,'fn',{enumerable:false});const descriptor=Object.getOwnPropertyDescriptor(entry,'fn');

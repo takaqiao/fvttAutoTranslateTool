@@ -32,6 +32,20 @@ function sameDescriptor(left,right){
   return !!left&&!!right&&Reflect.ownKeys(left).length===Reflect.ownKeys(right).length
     &&Reflect.ownKeys(left).every(key=>left[key]===right[key]);
 }
+// A timing wrapper (the lag recorder macro) that forwards every call unchanged
+// names the method it forwards to under this symbol. Following that data
+// property back to the method seen at install counts as the native method.
+const PASS_THROUGH=Symbol.for('av-v14-hotfix.hookPassThrough');
+function sameHookMethod(current,descriptor){
+  if(sameDescriptor(current,descriptor))return true;
+  if(!current||!Object.hasOwn(current,'value')||!Object.hasOwn(descriptor,'value'))return false;
+  let value=current.value;
+  for(let depth=0;depth<4&&typeof value==='function';depth++){
+    value=Object.getOwnPropertyDescriptor(value,PASS_THROUGH)?.value;
+    if(value===descriptor.value)return sameDescriptor({...current,value},descriptor);
+  }
+  return false;
+}
 function sameDescriptors(object,descriptors){
   const current=Object.getOwnPropertyDescriptors(object),keys=Reflect.ownKeys(descriptors);
   return Reflect.ownKeys(current).length===keys.length&&keys.every(key=>sameDescriptor(current[key],descriptors[key]));
@@ -155,7 +169,7 @@ export function installCalendariaHudPatch({moduleId='av-v14-hotfix',runtime=glob
       ||Object.hasOwn(hud,'_onRender')||Object.hasOwn(hud,'_onClose')||Object.getPrototypeOf(prototype)!==parent
       ||!sameDescriptor(Object.getOwnPropertyDescriptor(prototype,'_onRender'),renderDescriptor)
       ||!unchangedChain(parent,'_onRender',parents)||!unchangedChain(prototype,'_onClose',close)
-      ||!Object.entries(hookDescriptors).every(([key,descriptor])=>sameDescriptor(Object.getOwnPropertyDescriptor(Hooks,key),descriptor)))return false;
+      ||!Object.entries(hookDescriptors).every(([key,descriptor])=>sameHookMethod(Object.getOwnPropertyDescriptor(Hooks,key),descriptor)))return false;
     const chain=renderDescriptor.get?._lib_wrapper,wrappers=chain?.get_fn_data?.(false),listeners=chain?.get_fn_data?.(false,true);
     return chain?._wrapped===original&&Array.isArray(wrappers)&&wrappers.length===1&&wrappers[0].fn===onRender
       &&Array.isArray(listeners)&&listeners.length===0;
