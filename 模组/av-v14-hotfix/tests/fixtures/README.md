@@ -94,13 +94,13 @@ Item names, the chat portrait, buffered audio stop, chat timestamps and the DsN 
 node scripts/build-item-activations-test-fixture.mjs /pf2e-item-activations /8.7.0/pf2e.mjs /8.7.0/lang/en.json /pf2_cn/zh_Hans/zh_Hans.json samples.json
 ```
 
-`pf2e-8.7.0-token-size.json` holds exact slices of the official PF2e 8.7.0 bundle: `ActiveEffectPF2e.applyChange`, `ActorPF2e#applyActiveEffects`, the `ActorSizePF2e` class and the size list it indexes. Provenance records the bundle SHA-256 and each slice's offsets and SHA-256.
+`pf2e-8.7.0-token-size.json` holds an exact slice of the official PF2e 8.7.0 bundle: `ActiveEffectPF2e.applyChange`. Provenance records the bundle SHA-256 and the slice's offsets and SHA-256.
 
 ```sh
 node scripts/build-pf2e-870-token-test-fixture.mjs /8.7.0/pf2e.mjs
 ```
 
-Both generators check the PF2e bundle digest before writing. The Item Activations regressions run the module's own generator and `augmentAction` in a VM, drop invalid traits and sort the rest as PF2e does before `preCreateItem`, and then run the hook. The TokenImage regressions run the unmodified `applyChange` over a recording parent class, and altered copies (the #23641 gate, renamed minified names, a changed branch). The battle form regressions run the real size class and queue method under a stand-in core Actor and battle form; they do not run PF2e's BattleForm rule element.
+Both generators check the PF2e bundle digest before writing. The Item Activations regressions run the module's own generator and `augmentAction` in a VM, drop invalid traits and sort the rest as PF2e does before `preCreateItem`, and then run the hook. The TokenImage regressions run the unmodified `applyChange` over a recording parent class, and altered copies (the #23641 gate, renamed minified names, a changed branch).
 
 `sound-stop.test.mjs` was removed with the buffered audio stop repair; it had no fixture of its own. `turn-lifecycle-native.json` keeps the Reaction 1.4.3 callback, which the tests now use to show that callback stays native.
 
@@ -135,3 +135,41 @@ SOFTWARE.
 `calendaria-hud.json` still holds Calendaria 1.4.8's HUD class as the runtime reports it. Since 0.6.35 the runtime no longer fingerprints that class; it compares the shapes of `_onRender` and `_onClose` (`scripts/source-shape.mjs`). The regressions run the class unchanged, with two private members trading names and two module bindings renamed, and with three edits to the logic of those two methods.
 
 Two more tests read the released bundles named by `CALENDARIA_148_BUNDLE` and `CALENDARIA_1410_BUNDLE` and check each file's SHA-256. Each takes the HUD class as the shortest slice from its declaration that compiles and evaluates it; only its static fields run, with the harness Application as base and an inert stand-in for every other free name. The installer runs on that class and on the same three edits. The tests are skipped when the variables are unset; the bundles are not part of this repository.
+
+## 0.6.40 changes
+
+The battle form repair was retired, and `battle-form-size.test.mjs` with it. The `ActorPF2e#applyActiveEffects`, `ActorSizePF2e` and size list slices it alone used were dropped from `pf2e-8.7.0-token-size.json` and its generator.
+
+`stealthy-hide.json` holds exact slices of PF2e Stealthy's `dist/main.min.js` from the 1.6.1 and 1.5.0 release archives: from 1.6.1 the Hide resolver (`resolveHide` in `src/hide.js`, the one reading the undeclared `SLUGS`), the bundled `SLUGS` object and the `DOS`, `STEALTH` and `STEALTH_LABELS` constants the resolver uses; from 1.5.0 its Hide resolver. Provenance records each bundle's SHA-256 and each slice's offsets and SHA-256.
+
+```sh
+node scripts/build-stealthy-test-fixture.mjs /1.6.1/dist/main.min.js /1.5.0/dist/main.min.js
+```
+
+The generator checks both bundle digests before writing. The regressions run the 1.6.1 resolver in a VM, with a stand-in for the lookup of the hider's current stealth, before and after the patch installs on that VM's global. Two more tests read the whole bundles named by `STEALTHY_161_BUNDLE` and `STEALTHY_150_BUNDLE`, check each file's SHA-256 and that the fixture slices sit at their recorded offsets, and run the installer on the bundle as Stealthy's esmodule. They are skipped when the variables are unset; the bundles are not part of this repository.
+
+The pf2e-stealthy sources in `stealthy-hide.json` are copied under the module's MIT license (https://github.com/Eligarf/pf2e-stealthy):
+
+```text
+MIT License
+
+Copyright (c) 2024 Eligarf
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

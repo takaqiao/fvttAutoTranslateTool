@@ -1,0 +1,57 @@
+{
+  "provenance": {
+    "extraction": "Exact UTF-8 source slices of dist/main.min.js; start and end are offsets into the bundle.",
+    "1.6.1": {
+      "bundleSha256": "3649942b5fc6ee2b1c8c54d3e015cb7b86080c9c96fa460b4668200359bad9d2",
+      "release": "https://github.com/Eligarf/pf2e-stealthy/releases/tag/v1.6.1",
+      "fragments": {
+        "resolveHide": {
+          "start": 25929,
+          "end": 26301,
+          "sourceSha256": "05ea6a36f5199aead8363019c43dedd045a29a12b03613b0f65edde8819b1f2c"
+        },
+        "slugs": {
+          "start": 504,
+          "end": 842,
+          "sourceSha256": "c66dc07fd3b7550121e4817658b753d5d6b09e4a90fabebc5610d3b9e16ec490"
+        },
+        "dos": {
+          "start": 849,
+          "end": 906,
+          "sourceSha256": "ad96b3f0f6aeb90f0c37bd981bb55c3a7d2d382ebba44d58832adeabd5ef35ce"
+        },
+        "stealth": {
+          "start": 1095,
+          "end": 1129,
+          "sourceSha256": "c65b067920a5762dc42bc4094c12a48a5c5219c2715c8a434061ff4465ca66bd"
+        },
+        "stealthLabels": {
+          "start": 1132,
+          "end": 1166,
+          "sourceSha256": "2e42b79c5f64841dc7e65fc3a1d8010f271d8786154534676f4c96ea0f009c18"
+        }
+      }
+    },
+    "1.5.0": {
+      "bundleSha256": "ae99338f0f3587f48551bae272229340675937488cf0b61f67fdc7ba8725e548",
+      "release": "https://github.com/Eligarf/pf2e-stealthy/releases/tag/v1.5.0",
+      "fragments": {
+        "resolveHide": {
+          "start": 25426,
+          "end": 25667,
+          "sourceSha256": "1663d5ffd006ed7a7253584ffbbceabeb02181c384fccb6d54cdb9ff0b57c6c9"
+        }
+      }
+    }
+  },
+  "1.6.1": {
+    "resolveHide": "function eo(o,e){let t=N(o,e.tokenDoc.id);o.tokenDoc.actor.items.some(i=>i.system.slug===SLUGS.legendarySneak)&&(e.tooltips??=[]).push({format:`${a}.sneak.legendarySneak`}),e.was=t,e.degreeOfSuccess>=E.success?t===p.undetected?((e.tooltips??=[]).push({format:`${a}.hide.retain`}),e.stealth=p.undetected):e.stealth=p.hidden:e.stealth=p.observed,e.stealthLabel=L[e.stealth]}",
+    "slugs": "{avoidNotice:\"avoid-notice\",blinded:\"blinded\",circumstanceBonus:\"circumstance-bonus\",deafened:\"deafened\",foilSenses:\"foil-senses\",incredibleScout:\"incredible-scout\",legendarySneak:\"legendary-sneak\",perception:\"perception\",scout:\"scout\",scoutDedication:\"scout-dedication\",sneakAdept:\"sneak-adept\",stealth:\"stealth\",stealthy:`${a}-stealth`}",
+    "dos": "{criticalFailure:0,failure:1,success:2,criticalSuccess:3}",
+    "stealth": "{observed:0,hidden:1,undetected:2}",
+    "stealthLabels": "[\"observed\",\"hidden\",\"undetected\"]"
+  },
+  "1.5.0": {
+    "resolveHide": "function Jt(o,t){let e=P(o,t.tokenDoc.id);t.was=e,t.degreeOfSuccess>=E.success?e===g.undetected?((t.tooltips??=[]).push({format:`${a}.hide.retain`}),t.stealth=g.undetected):t.stealth=g.hidden:t.stealth=g.observed,t.stealthLabel=w[t.stealth]}"
+  }
+}

@@ -16,13 +16,13 @@ import {installBobTileCachePatch} from './scripts/patches/bob-tile-cache.mjs';
 import {installHudTrackerPatch} from './scripts/patches/hud-tracker.mjs';
 import {installItemActivationsCnPatch} from './scripts/patches/item-activations-cn.mjs';
 import {installTokenImageScalePatch} from './scripts/patches/token-image-scale.mjs';
-import {installBattleFormSizePatch} from './scripts/patches/battle-form-size.mjs';
 import {installPackageMacroCopiesPatch} from './scripts/patches/package-macro-copies.mjs';
 import {installTokenTextureCapPatch} from './scripts/patches/token-texture-cap.mjs';
 import {installLagRecorderResumePatch} from './scripts/patches/lag-recorder-resume.mjs';
+import {installStealthyHideSlugsPatch} from './scripts/patches/stealthy-hide-slugs.mjs';
 
 const ID='av-v14-hotfix';
-const state={version:'0.6.39',patches:{patreon:{status:'retired',detail:'Upstream 3.2.29 includes the relationship refresh guards.'},wayfinderFog:{status:'retired',detail:'Wayfinder 14.1.1 replaced the old fog implementation; the 14.0.1 adapter is retired.'},grid:{status:'retired',detail:'Use Grid 2.3.1 distance and undrawn-token aura handling.'},bbmmLocks:{status:'retired',detail:'Use BBMM 1.4.11 submenu hard locks and notifications.'},babele:{status:'retired',detail:'Translation 3.2.3 replaces changed document index entries itself.'},duration:{status:'retired',detail:'The timestamp formatter cache saved a few milliseconds per refresh and no longer matched core 14.369.'},legacyAdventureSettings:{status:'retired',detail:'The Murder in Metal City importer setting pre-registration is retired; legacy keeps the chat type and scene field migrations.'},soundStop:{status:'retired',detail:'Core 14.370 _stop stops a buffer source in the STOPPING state itself (core #14763).'},turnLifecycleReaction:{status:'retired',detail:'No world enables Reaction Checker; turnLifecycle keeps the Sustain and Summons parts.'}}};
+const state={version:'0.6.40',patches:{patreon:{status:'retired',detail:'Upstream 3.2.29 includes the relationship refresh guards.'},wayfinderFog:{status:'retired',detail:'Wayfinder 14.1.1 replaced the old fog implementation; the 14.0.1 adapter is retired.'},grid:{status:'retired',detail:'Use Grid 2.3.1 distance and undrawn-token aura handling.'},bbmmLocks:{status:'retired',detail:'Use BBMM 1.4.11 submenu hard locks and notifications.'},babele:{status:'retired',detail:'Translation 3.2.3 replaces changed document index entries itself.'},duration:{status:'retired',detail:'The timestamp formatter cache saved a few milliseconds per refresh and no longer matched core 14.369.'},legacyAdventureSettings:{status:'retired',detail:'The Murder in Metal City importer setting pre-registration is retired; legacy keeps the chat type and scene field migrations.'},soundStop:{status:'retired',detail:'Core 14.370 _stop stops a buffer source in the STOPPING state itself (core #14763).'},turnLifecycleReaction:{status:'retired',detail:'No world enables Reaction Checker; turnLifecycle keeps the Sustain and Summons parts.'},battleFormSize:{status:'retired',detail:'PF2e 8.7.1 applies a battle form size in beforePrepareData, before the token size is queued (PF2e #23678).'}}};
 // Patches report under their own names; status keys follow the world switches.
 const ALIASES={'legacy-compat':'legacy','turn-lifecycle':'turnLifecycle'};
 // Everything else means a repair that should be running is not, and is warned about.
@@ -65,18 +65,19 @@ const status=()=>{
 };
 
 Hooks.once('init',()=>{
-  for(const [key,name] of Object.entries({legacy:'旧导入器数据兼容',itemNames:'PF2e 物品名称性能优化',sundry:'Sundry 效果图标刷新优化',timestamps:'聊天时间戳 DOM 更新优化',chat:'批量删除聊天性能优化',tokenizerChat:'Tokenizer2 聊天头像缩放与遮罩修正',dsnQualityLocks:'BBMM / DsN 画质硬锁适配',turnLifecycle:'共享回合与奴仆到期兼容修正',dsnChat:'DsN 动画失败后恢复聊天与队列',tokenDirectory:'原生 Token 目录移动更新优化',tokenDirectoryHidden:'原生 Token 目录：侧栏看不见时延后重绘（需同时开启上一项）',calendariaHud:'Calendaria HUD 文本更新优化',calendariaPartyRest:'Calendaria：PF2e 团队休息只推进一次时间',toolbeltCover:'Toolbelt 自动掩护：开着的门与潜行重复加值修正',toolbeltSplitLayout:'Toolbelt 拆分叠放物品：渲染角色卡时不再逐行强制排版',bobTileCache:'亵渎堡垒地图：卸载久未看到的瓦片',hudTracker:'PF2e HUD 浮动先攻栏：合并重绘、内容不变不重画',itemActivationsCn:'Item Activations：中文描述生成的启动项去掉多余破折号、补上特征',tokenImageScale:'PF2e：未开自动缩放的 Token 也套用 TokenImage 的缩放（#23627）',battleFormSize:'PF2e：战斗形态改变 Token 体型（#23652）',packageMacroCopies:'核心 14.371：模组复制执行的系统/模组合集宏免审批（绕梁组曲等）',tokenTextureCap:'Token 图片：长边超过 2048 像素的加载时等比缩小（省内存和显存，不改文件和世界数据）',lagRecorderResume:'卡顿记录仪：页面刷新后自动接着记（只对 GM，停止记录后不再续）'}))
+  for(const [key,name] of Object.entries({legacy:'旧导入器数据兼容',itemNames:'PF2e 物品名称性能优化',sundry:'Sundry 效果图标刷新优化',timestamps:'聊天时间戳 DOM 更新优化',chat:'批量删除聊天性能优化',tokenizerChat:'Tokenizer2 聊天头像缩放与遮罩修正',dsnQualityLocks:'BBMM / DsN 画质硬锁适配',turnLifecycle:'共享回合与奴仆到期兼容修正',dsnChat:'DsN 动画失败后恢复聊天与队列',tokenDirectory:'原生 Token 目录移动更新优化',tokenDirectoryHidden:'原生 Token 目录：侧栏看不见时延后重绘（需同时开启上一项）',calendariaHud:'Calendaria HUD 文本更新优化',calendariaPartyRest:'Calendaria：PF2e 团队休息只推进一次时间',toolbeltCover:'Toolbelt 自动掩护：开着的门与潜行重复加值修正',toolbeltSplitLayout:'Toolbelt 拆分叠放物品：渲染角色卡时不再逐行强制排版',bobTileCache:'亵渎堡垒地图：卸载久未看到的瓦片',hudTracker:'PF2e HUD 浮动先攻栏：合并重绘、内容不变不重画',itemActivationsCn:'Item Activations：中文描述生成的启动项去掉多余破折号、补上特征',tokenImageScale:'PF2e：未开自动缩放的 Token 也套用 TokenImage 的缩放（#23627）',packageMacroCopies:'核心 14.371：模组复制执行的系统/模组合集宏免审批（绕梁组曲等）',tokenTextureCap:'Token 图片：长边超过 2048 像素的加载时等比缩小（省内存和显存，不改文件和世界数据）',lagRecorderResume:'卡顿记录仪：页面刷新后自动接着记（只对 GM，停止记录后不再续）',stealthyHideSlugs:'PF2e Stealthy：补上藏匿结算缺的 SLUGS，掷藏匿时不再报错'}))
     game.settings.register(ID,key,{name,scope:'world',config:true,type:Boolean,default:true,requiresReload:true});
   game.modules.get(ID).api={status};
-  // World documents, tokens included, are prepared before setup; these apply while they are.
+  // World documents, tokens included, are prepared before setup; this applies while they are.
   void run('tokenImageScale',()=>installTokenImageScalePatch({moduleId:ID,report}));
-  void run('battleFormSize',()=>installBattleFormSizePatch({moduleId:ID,report}));
   // Before any module can run a copied macro.
   void run('packageMacroCopies',()=>installPackageMacroCopiesPatch({moduleId:ID,report}));
   // The first canvas draw, before ready, loads the token images of the viewed level.
   void run('tokenTextureCap',()=>installTokenTextureCapPatch({report}));
   // Runs the recorder macro at ready when the page it was recording on was reloaded.
   void run('lagRecorderResume',()=>installLagRecorderResumePatch({moduleId:ID,report}));
+  // Stealthy resolves a Hide check on the roller's own client, from ready on; the source is read from here.
+  void run('stealthyHideSlugs',()=>installStealthyHideSlugsPatch({report}));
   void run('dsnQualityLocks',()=>registerDsnQualitySettings({report}));
 });
 

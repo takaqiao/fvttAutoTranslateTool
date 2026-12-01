@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 const source=fs.readFileSync(new URL('../av-v14-hotfix.mjs',import.meta.url),'utf8').replace(/^import .*;\r?\n/gm,'').replaceAll('import.meta.url',JSON.stringify(new URL('../av-v14-hotfix.mjs',import.meta.url).href));
-const names=['prepareSundryPatch','prepareTurnLifecyclePatch','registerLegacyCompat','installGrid','installSundryPatch','installPatreonPatch','installDurationPatch','installTimestampPatch','installItemNameFastPath','installChatDeleteCoalescing','installTokenizerChatPortraitPatch','installWayfinderFogPatch','installBbmmHardLocks','registerDsnQualitySettings','installDsnQualityLocks','installTurnLifecyclePatch','installDsnChatRecovery','registerBabeleIndex','installTokenDirectoryPerformancePatch','installCalendariaHudPatch','installCalendariaPartyRestPatch','installToolbeltCoverPatch','installToolbeltSplitLayoutPatch','installBobTileCachePatch','installHudTrackerPatch','installItemActivationsCnPatch','installTokenImageScalePatch','installBattleFormSizePatch','installPackageMacroCopiesPatch','installTokenTextureCapPatch','installLagRecorderResumePatch'];
+const names=['prepareSundryPatch','prepareTurnLifecyclePatch','registerLegacyCompat','installGrid','installSundryPatch','installPatreonPatch','installDurationPatch','installTimestampPatch','installItemNameFastPath','installChatDeleteCoalescing','installTokenizerChatPortraitPatch','installWayfinderFogPatch','installBbmmHardLocks','registerDsnQualitySettings','installDsnQualityLocks','installTurnLifecyclePatch','installDsnChatRecovery','registerBabeleIndex','installTokenDirectoryPerformancePatch','installCalendariaHudPatch','installCalendariaPartyRestPatch','installToolbeltCoverPatch','installToolbeltSplitLayoutPatch','installBobTileCachePatch','installHudTrackerPatch','installItemActivationsCnPatch','installTokenImageScalePatch','installBattleFormSizePatch','installPackageMacroCopiesPatch','installTokenTextureCapPatch','installLagRecorderResumePatch','installStealthyHideSlugsPatch'];
 async function boot(disabled=[],generation=14,{globals={},modules=[],manual=false,throwOnError=true}={}){
  const hooks={},tasks=[],settings=new Map(),calls=[],phases=[],self={},logs=[];let phase='load';
  const log=level=>(...args)=>{logs.push({level,text:String(args[0]),args});if(level==='error'&&throwOnError)throw Error(args.join(' '));};
@@ -25,16 +25,16 @@ test('diagnostic version matches the package manifest',async()=>{
  const f=await boot(),manifest=JSON.parse(fs.readFileSync(new URL('../module.json',import.meta.url),'utf8'));
  assert.equal(f.status.version,manifest.version);
 });
-test('retired index, duration, adventure-setting, sound-stop and Reaction repairs keep a reason but no switch, installer or module file',async()=>{
+test('retired index, duration, adventure-setting, sound-stop, Reaction and battle form repairs keep a reason but no switch, installer or module file',async()=>{
  const f=await boot();
- for(const key of ['babele','duration','soundStop','turnLifecycleReaction'])assert.equal(f.settings.has(key),false,key);
- for(const key of ['babele','duration','legacyAdventureSettings','soundStop','turnLifecycleReaction']){
+ for(const key of ['babele','duration','soundStop','turnLifecycleReaction','battleFormSize'])assert.equal(f.settings.has(key),false,key);
+ for(const key of ['babele','duration','legacyAdventureSettings','soundStop','turnLifecycleReaction','battleFormSize']){
   assert.equal(f.status.patches[key].status,'retired',key);assert.equal(typeof f.status.patches[key].detail,'string',key);
  }
- assert(!f.calls.includes('installDurationPatch'));assert(!f.calls.includes('registerBabeleIndex'));assert(!f.calls.includes('installSoundStopPatch'));
+ assert(!f.calls.includes('installDurationPatch'));assert(!f.calls.includes('registerBabeleIndex'));assert(!f.calls.includes('installSoundStopPatch'));assert(!f.calls.includes('installBattleFormSizePatch'));
  assert.equal(Object.hasOwn(f.status,'babele'),false);
- for(const file of ['../scripts/patches/babele.mjs','../scripts/patches/duration.mjs','../scripts/patches/sound-stop.mjs'])assert.equal(fs.existsSync(new URL(file,import.meta.url)),false,file);
- assert.deepEqual([...f.settings.keys()].sort(),['battleFormSize','bobTileCache','calendariaHud','calendariaPartyRest','chat','dsnChat','dsnQualityLocks','hudTracker','itemActivationsCn','itemNames','lagRecorderResume','legacy','packageMacroCopies','sundry','timestamps','tokenDirectory','tokenDirectoryHidden','tokenImageScale','tokenTextureCap','tokenizerChat','toolbeltCover','toolbeltSplitLayout','turnLifecycle']);
+ for(const file of ['../scripts/patches/babele.mjs','../scripts/patches/duration.mjs','../scripts/patches/sound-stop.mjs','../scripts/patches/battle-form-size.mjs'])assert.equal(fs.existsSync(new URL(file,import.meta.url)),false,file);
+ assert.deepEqual([...f.settings.keys()].sort(),['bobTileCache','calendariaHud','calendariaPartyRest','chat','dsnChat','dsnQualityLocks','hudTracker','itemActivationsCn','itemNames','lagRecorderResume','legacy','packageMacroCopies','stealthyHideSlugs','sundry','timestamps','tokenDirectory','tokenDirectoryHidden','tokenImageScale','tokenTextureCap','tokenizerChat','toolbeltCover','toolbeltSplitLayout','turnLifecycle']);
 });
 test('every imported module file exists and exports the names the entry uses',async()=>{
  const entry=fs.readFileSync(new URL('../av-v14-hotfix.mjs',import.meta.url),'utf8');
@@ -149,10 +149,10 @@ test('Toolbelt cover correction installs during setup and honors its reload swit
 
 for(const [key,installer,phase,result] of [
  ['tokenImageScale','installTokenImageScalePatch','init',{status:'installed',stats:{applied:0}}],
- ['battleFormSize','installBattleFormSizePatch','init',{status:'installed',stats:{resized:0,unmatched:0}}],
  ['packageMacroCopies','installPackageMacroCopiesPatch','init',{status:'installed',stats:{allowed:0,refused:0}}],
  ['tokenTextureCap','installTokenTextureCapPatch','init',{status:'installed',stats:{downscaled:0,savedMB:0,skipped:0,errors:0}}],
  ['lagRecorderResume','installLagRecorderResumePatch','init',{status:'installed',stats:{resumed:0,errors:0}}],
+ ['stealthyHideSlugs','installStealthyHideSlugsPatch','init',{status:'installed',stats:{reads:0}}],
  ['itemActivationsCn','installItemActivationsCnPatch','setup',{status:'installed',hook:1,stats:{renamed:0,traitsFilled:0,labelsDropped:0}}]
 ])test(`${key} installs during ${phase} and honors its reload switch`,async()=>{
  const f=await boot([],14,{globals:{[installer]:reporting(key,result)}});
@@ -164,14 +164,18 @@ for(const [key,installer,phase,result] of [
  const disabled=await boot([key]);assert(!disabled.calls.includes(installer));
  assert.equal(disabled.status.patches[key].status,'disabled');
 });
-test('a fix already in PF2e, or Item Activations not enabled, stays quiet',async()=>{
+test('a fix already upstream, or Item Activations not enabled, stays quiet',async()=>{
  const f=await boot([],14,{globals:{
   installTokenImageScalePatch:reporting('tokenImageScale',{status:'skipped',reason:'upstream-fixed'}),
+  installStealthyHideSlugsPatch:reporting('stealthyHideSlugs',{status:'skipped',reason:'upstream-fixed'}),
   installItemActivationsCnPatch:reporting('itemActivationsCn',{status:'skipped',reason:'module-inactive'})}});
  assert.deepEqual(f.lines('warn'),[]);
  assert(f.lines('info').includes('av-v14-hotfix | tokenImageScale: skipped (upstream-fixed)'));
- const changed=await boot([],14,{globals:{installBattleFormSizePatch:reporting('battleFormSize',{status:'unsupported-source'})}});
- assert(changed.lines('warn').includes('av-v14-hotfix | battleFormSize is not active: unsupported-source'));
+ assert(f.lines('info').includes('av-v14-hotfix | stealthyHideSlugs: skipped (upstream-fixed)'));
+ const changed=await boot([],14,{globals:{installTokenImageScalePatch:reporting('tokenImageScale',{status:'unsupported-source'}),
+  installStealthyHideSlugsPatch:reporting('stealthyHideSlugs',{status:'skipped',reason:'global-defined',detail:'SLUGS.legendarySneak is undefined'})}});
+ assert(changed.lines('warn').includes('av-v14-hotfix | tokenImageScale is not active: unsupported-source'));
+ assert(changed.lines('warn').includes('av-v14-hotfix | stealthyHideSlugs is not active: skipped (global-defined)'));
 });
 
 test('later core generations reach independently guarded installers and ready diagnostics',async()=>{

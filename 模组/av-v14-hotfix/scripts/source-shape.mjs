@@ -116,3 +116,13 @@ export function normalizeSourceShape(source,{fixed=[],within}={}){
   return [token.role,table.get(token.text)];
  }));
 }
+
+/** The code tokens of `source`, without whitespace and comments, as
+ * `{kind, text, property}`; `property` marks a word read as a member name
+ * after `.` or `?.`. Throws `source-shape-unsupported` for a source it cannot
+ * scan. */
+export function sourceShapeTokens(source){
+ const tokens=scan(source);
+ if(tokens.unsupported!==undefined)refuse('source-shape-unsupported',{offset:tokens.unsupported});
+ return tokens.filter(token=>token.kind!=='space').map(({kind,text,property})=>({kind,text,property}));
+}

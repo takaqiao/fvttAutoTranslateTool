@@ -9,28 +9,21 @@ const BUNDLE_SHA256 = 'c9a2f176c388b211ef62c4d39fa5061a3525feebad8ca7cf50a82d2e6
 const bundle = fs.readFileSync(bundlePath, 'utf8');
 if (sha(bundle) !== BUNDLE_SHA256) throw new Error('PF2e 8.7.0 bundle digest mismatch');
 
-// Exact slice from the first `start` after the unique `anchor`, through `end` (default: the brace
-// closing the first block). `wrap` makes the slice a complete expression for a syntax check.
-function slice(name, anchor, start, end, wrap = text => `(${text})`) {
+// Exact slice from the first `start` after the unique `anchor` through the brace closing the first
+// block. `wrap` makes the slice a complete expression for a syntax check.
+function slice(name, anchor, start, wrap) {
   const at = bundle.indexOf(anchor);
   if (at < 0 || bundle.indexOf(anchor, at + 1) >= 0) throw new Error(`${name}: anchor not unique`);
   const from = bundle.indexOf(start, at);
-  let to;
-  if (end) to = bundle.indexOf(end, from) + end.length;
-  else {
-    let depth = 0;
-    for (to = bundle.indexOf('{', from); to < bundle.length; to++) if (bundle[to] === '{') depth++; else if (bundle[to] === '}' && --depth === 0) break;
-    to++;
-  }
+  let to, depth = 0;
+  for (to = bundle.indexOf('{', from); to < bundle.length; to++) if (bundle[to] === '{') depth++; else if (bundle[to] === '}' && --depth === 0) break;
+  to++;
   const text = bundle.slice(from, to);
   new vm.Script(wrap(text));
   return {text, provenance: {start: from, end: to, sourceSha256: sha(text)}};
 }
 const fragments = {
-  activeEffectApplyChange: slice('ActiveEffectPF2e.applyChange', 'var ActiveEffectPF2e = class extends ActiveEffect {', 'static applyChange(e, t, n) {', undefined, text => `(class extends Object { ${text} })`),
-  actorApplyActiveEffects: slice('ActorPF2e.applyActiveEffects', 'this.inventory = new ActorInventory(this, e);', 'applyActiveEffects(e) {', undefined, text => `(class extends Object { ${text} })`),
-  actorSize: slice('ActorSizePF2e', 'jn = class ActorSizePF2e {', 'class ActorSizePF2e {'),
-  sizes: slice('Dn', '}, Dn = Object.freeze([', 'Object.freeze([', '])')
+  activeEffectApplyChange: slice('ActiveEffectPF2e.applyChange', 'var ActiveEffectPF2e = class extends ActiveEffect {', 'static applyChange(e, t, n) {', text => `(class extends Object { ${text} })`)
 };
 const fixture = {
   provenance: {systemVersion: '8.7.0', release: 'https://github.com/foundryvtt/pf2e/releases/tag/pf2e-8.7.0', bundleSha256: BUNDLE_SHA256,

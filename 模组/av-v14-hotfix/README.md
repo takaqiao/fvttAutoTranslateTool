@@ -1,10 +1,47 @@
-# FVTT v14 Local Hotfix 0.6.39
+# FVTT v14 Local Hotfix 0.6.40
 
-当前源码及隔离回归基线为 Foundry **14.369**、PF2e **8.6.1**、Dice So Nice **6.4.4**、BBMM **1.4.11**、Sundry **1.11.0**、Summons Assistant **2.20.3**；0.6.34 新增的三项按 Foundry 14.370、PF2e 8.7.0、Item Activations 14.3.3 核过。清单保留最低核心版本 14.367，已验证标签自 0.6.34 起只写大版本 `14`，没有核心最高版本限制。运行时不按 Foundry、PF2e 或第三方模组的版本号决定装不装。每项可在世界设置中关闭，刷新后生效。该装而没装上的修正会在控制台输出一行警告并写明原因；全部状态和各项实际生效的次数见：
+当前源码及隔离回归基线为 Foundry **14.369**、PF2e **8.6.1**、Dice So Nice **6.4.4**、BBMM **1.4.11**、Sundry **1.11.0**、Summons Assistant **2.20.3**；0.6.34 新增的三项按 Foundry 14.370、PF2e 8.7.0、Item Activations 14.3.3 核过，0.6.40 新增的一项按 PF2e Stealthy 1.6.1、1.5.0 核过。清单保留最低核心版本 14.367，已验证标签自 0.6.34 起只写大版本 `14`，没有核心最高版本限制。运行时不按 Foundry、PF2e 或第三方模组的版本号决定装不装。每项可在世界设置中关闭，刷新后生效。该装而没装上的修正会在控制台输出一行警告并写明原因；全部状态和各项实际生效的次数见：
 
 ```js
 game.modules.get('av-v14-hotfix').api.status()
 ```
+
+## 0.6.40 Stealthy 藏匿补上缺的 SLUGS；退役战斗形态体型
+
+### stealthyHideSlugs
+
+PF2e Stealthy 1.6.1 结算藏匿时，要看藏匿者身上有没有 slug 为 `legendary-sneak` 的物品。`src/hide.js` 为此读了 `SLUGS.legendarySneak`，却没有从 `const.js` 导入 `SLUGS`（`sneak.js` 导入了）。打包后这是一个没有声明的全局名：掷藏匿时，掷骰者客户端上 Stealthy 的 `createChatMessage` 处理抛出 `ReferenceError: SLUGS is not defined`，卡片上既没有观察者列表，也没有应用按钮。1.5.0 没有这段读取。上游截至 12-01 还没修。
+
+新开关 `stealthyHideSlugs`，默认开启，在 `init` 开始检查，关闭后刷新生效。Stealthy 只在发出这条检定消息的用户那一端结算，所以每个客户端都装，不只 GM。
+
+以下三条都满足时，在 `globalThis` 上加一个 `SLUGS`：
+- pf2e-stealthy 已启用；
+- 它的某个 esmodule 里有 `SLUGS.` 这样的成员读取，并且这个名字没有别的用法。声明、导入、赋值、单独引用都算别的用法；成员名（`x.SLUGS`）、对象键、字符串和注释不算。上游补上导入以后，打包会把这个名字换成压缩名，或者留下声明，这一条就不成立；
+- 全局上还没有 `SLUGS`。
+
+加上的 `SLUGS` 是冻结对象，值和 Stealthy 1.6.1 `const.js` 里的 `SLUGS` 相同，13 个键。它是只读、不可枚举的访问器属性，没有 setter。不改 Stealthy 的文件。源码按 `module.esmodules` 列出的路径读取，用 `scripts/source-shape.mjs` 的扫描器按词法判断，不比对版本号和哈希。
+
+状态：
+- 装上时为 `installed`。`stats.reads` 是这个全局被读的次数：Stealthy 每结算一个观察者，就逐件看藏匿者的物品，每看一件读一次，所以次数远多于藏匿次数，大于 0 只说明藏匿结算走过了这一步。
+- 装的这一版没有这个问题时（比如 1.5.0，或者上游修好以后）报告 `skipped / upstream-fixed`，不警告。
+- 全局上已经有别人定义的 `SLUGS` 时报告 `skipped / global-defined` 并警告，不覆盖；`detail` 写明它的 `legendarySneak` 是什么值。
+- 源码读不到时报告 `skipped / source-unavailable`，扫描器读不懂时报告 `unsupported-source`，都会警告。
+
+已知限制：源码是在 `init` 时异步读的，正常会在 `ready` 之前装好。装好之前结算的藏匿仍会报错，比如服务器响应很慢的时候。
+
+核验：
+- 测试用 1.6.1 打包文件里原样截出的藏匿结算函数和它用到的常量。装之前，调用它会抛 `ReferenceError: SLUGS is not defined`；装之后能正常结算，身上有 `legendary-sneak` 的会带上对应提示，加上的 `SLUGS` 与打包里的常量对象逐键相同。
+- 1.5.0 的结算函数、改成压缩名的、留下声明的，都判为 `upstream-fixed`，不加全局。已有全局时不覆盖。Stealthy 没启用、源码 404、扫描器读不懂时，也都不加全局。
+- 设了 `STEALTHY_161_BUNDLE`、`STEALTHY_150_BUNDLE` 时，再按文件 SHA-256 核对两个版本的整份 `dist/main.min.js`：1.6.1 装上，1.5.0 判为 `upstream-fixed`。
+- 没有在 Foundry 里实际掷过藏匿。
+
+### 退役 battleFormSize
+
+PF2e 8.7.1 起（#23678，修的就是 #23652），`BattleFormRuleElement` 在 `beforePrepareData` 末尾用 `CreatureSize` 改体型。这一步属于角色的派生数据准备，早于核心在 `final` 阶段排 token 尺寸，所以排进去的已经是战斗形态的体型。`afterPrepareData` 只处理 AC、技能、速度、打击和免疫／弱点／抗性，不再改体型。
+
+这项修正包的正是 `afterPrepareData`，在 8.7.1、8.7.2 上包装前后的体型永远相同，`resized` 一直是 0。现在删除它的安装入口、设置和实现，`api.status()` 里 `battleFormSize` 显示为 `retired` 并附说明。世界里这个开关已保存的值留在数据库里，不再注册和读取。部署时把 `scripts/patches/battle-form-size.mjs` 从部署目录删掉。
+
+清单最低版本不变；还停在 PF2e 8.7.0 的世界会失去这项修正。
 
 ## 0.6.39 token 大图加载时缩小；卡顿记录仪刷新后自动续记，记录时 HUD 抑制照常生效
 
@@ -146,7 +183,7 @@ Calendaria 1.4.10 重新压缩打包，HUD 类的压缩名和私有成员名都�
 - **TokenImage 缩放**（开关 `tokenImageScale`，在 `init` 安装）：PF2e #23627。8.7.0 的 `ActiveEffectPF2e.applyChange` 对没开自动缩放的 token 一律丢掉 `texture.scaleX` / `texture.scaleY`。这道门本来是给按体型推出的缩放（`initial` 阶段）用的；TokenImage 规则元素的缩放在 `final` 阶段，也被一起丢了，开关这类效果时 token 大小不变。上游 #23641（11-07 合并，还没有进正式版）改成只拦 `initial` 阶段。这里用 libWrapper 包住同一个方法做同样的事：目标是 token、键是缩放、不是 `initial` 阶段、没开自动缩放，四条都满足时，照原分支保留镜像（源数据里缩放为负就取反），交给核心的 `applyChange`；其余调用照原样。不改 `pf2e.mjs`。
   - 安装前检查方法形状：类型守卫、`switch (change.key)`、只有一个同时标着两个缩放键的分支、末尾交给父类，按词法比对；参数和分支里声明的变量按位置比，换了压缩名也认。分支是 #23641 改过的样子时报告 `skipped / upstream-fixed`，不包装，也不警告；两种都不是时报告 `unsupported-source`。不比对版本号和哈希。
   - 在 `init` 安装，因为世界文档（包括 token）在 `setup` 之前就准备好了。
-- **战斗形态改变 token 体型**（开关 `battleFormSize`，在 `init` 安装）：PF2e #23652，上游还没修。8.7.0 的 `ActorPF2e#applyActiveEffects` 在角色的 `final` 阶段按当时的体型把 token 的宽、高、深和缩放排进队列；战斗形态到 `afterPrepareData` 才改体型，那时队列里还是原来的体型。token 在角色准备完以后才读队列。现在包住 `BattleForm` 规则元素的 `afterPrepareData`：它改了体型，并且队列里 PF2e 自己的那五条（`initial` 阶段、优先级 50 的 override，不带 `effect`）正好是按改之前的体型算出来的值（尺寸取 `tokenDimensions`，缩放小型 0.8、其余 1），就按改之后的体型重写这五条。
+- **战斗形态改变 token 体型**（开关 `battleFormSize`，在 `init` 安装）：PF2e #23652，当时上游还没修（8.7.1 的 #23678 修了，这项 0.6.40 退役）。8.7.0 的 `ActorPF2e#applyActiveEffects` 在角色的 `final` 阶段按当时的体型把 token 的宽、高、深和缩放排进队列；战斗形态到 `afterPrepareData` 才改体型，那时队列里还是原来的体型。token 在角色准备完以后才读队列。现在包住 `BattleForm` 规则元素的 `afterPrepareData`：它改了体型，并且队列里 PF2e 自己的那五条（`initial` 阶段、优先级 50 的 override，不带 `effect`）正好是按改之前的体型算出来的值（尺寸取 `tokenDimensions`，缩放小型 0.8、其余 1），就按改之后的体型重写这五条。
   - 队列不是这个样子（被别的模组改过，或者某个键重复、缺失）就不动，计入 `unmatched`。上游以后改成在规则元素之后才排队列，或者提前改体型，这里就没有可改的，自然让路。
   - 效果自己写的 `token.width` 一类不受影响。
   - 要求 `BattleForm` 原型上有自己的 `afterPrepareData`，否则报告 `unsupported-source`。
@@ -404,6 +441,7 @@ Dice So Nice 的修复针对已复现的动画失败及队列等待，不涵盖�
 | 冒险包设置预注册 | 0.6.28 从旧导入器兼容里删除。只服务于 Murder in Metal City 的导入器。 |
 | 原生缓冲音频停止 | 0.6.34 删除安装入口、设置及实现。核心 14.370 的 `_stop` 自己停掉 STOPPING 状态的缓冲音源（核心 #14763）。 |
 | 共享回合兼容的 Reaction Checker 部分 | 0.6.34 从回合生命周期里删除。已经没有世界启用 `pf2e-reaction`。 |
+| 战斗形态体型 | 0.6.40 删除安装入口、设置及实现。PF2e 8.7.1 起战斗形态在 `beforePrepareData` 里改体型，早于 token 尺寸排队（PF2e #23678）。 |
 
 Wayfinder 新版没有等价采纳旧补丁的所有延迟刷新策略，不能据此宣称全部寻路或拖图卡顿已解决。已保存的旧世界设置可以留在数据库中，不再注册或读取，也不需要为清理设置写入世界数据。
 
@@ -419,7 +457,7 @@ Wayfinder 新版没有等价采纳旧补丁的所有延迟刷新策略，不能�
 | BBMM / DsN 画质硬锁 | BBMM 注册表与规则契约、DsN 方法形状检查；读取、保存、重置、画质预览及画板重建遵守已有五项锁。 |
 | Item Activations 中文启动项 | 模组正要创建的动作去掉名字里多余的破折号，没有特征时按本地化特征名补上；slug、flags 和已有的动作不动。 |
 | TokenImage 缩放 | 没开自动缩放的 token 也套用非 `initial` 阶段的缩放，按 PF2e #23641。 |
-| 战斗形态体型 | 战斗形态改了体型时，按新体型重写 PF2e 排给 token 的尺寸和缩放。 |
+| Stealthy 藏匿 `SLUGS` | Stealthy 源码里有没声明的 `SLUGS.` 读取、全局上又没有时，补一个只读的 `SLUGS`。 |
 
 Sundry 与共享回合/奴仆清理使用已验证的原生 Hooks 记录适配器，保留监听 ID、槽位、once 及其它监听器。Grid 已无本地适配或重复监听器。
 
@@ -441,18 +479,19 @@ Sundry 与共享回合/奴仆清理使用已验证的原生 Hooks 记录适配�
 | PF2e HUD 先攻栏 | 没有 pf2e-hud 版本门槛；按应用 id 认出先攻栏，要求 `_replaceHTML` 仍把渲染结果整块写进 `innerHTML`，并且 `render`、`close`、`_replaceHTML`、`_onRender` 没有被别人在实例上覆盖。 |
 | Item Activations | 没有模组版本门槛，不读模组源码；按 `grantedBy` flag 认动作，只改名字和特征。 |
 | TokenImage 缩放 | 没有 PF2e 版本门槛，不比对哈希；按词法核对 `applyChange` 的守卫、`switch`、缩放分支和末尾调用，压缩名按位置比；已是 #23641 的形状就不装。 |
-| 战斗形态体型 | 没有 PF2e 版本门槛，不比对源码；要求 `BattleForm` 原型自己的 `afterPrepareData`，只改值正好是 PF2e 按旧体型算出的那五条队列项。 |
+| 战斗形态体型 | 0.6.40 已退役，运行时不再有对应代码。 |
+| Stealthy 藏匿 `SLUGS` | 没有 Stealthy 版本门槛，不比对哈希；按词法读它的 esmodule，只在有 `SLUGS.` 成员读取、这个名字又没有别的用法时才装；全局上已有 `SLUGS` 就不装。 |
 | Calendaria 团队休息 | 识别按角色触发、500 毫秒防抖的回调形状，并检查 Calendaria 时间与过场 API。仅在唯一匹配时替换该监听器。 |
 | Calendaria HUD | 没有 Calendaria 版本门槛；自 0.6.35 起不比对 HUD 类，`_onRender`、`_onClose` 按形状比，压缩短名和私有成员名换了也认。核心 Hooks 仍按函数指纹核对；包装链、新注册的两条回调和时间、日期节点在每次渲染和回调时检查。 |
 | Toolbelt 拆分叠放 | 没有 Toolbelt 版本门槛，不读它的源码；只认 `pf2e-toolbelt.betterInventory.splitItem` 设置、库存页 `.tab.inventory .items [data-item-id] .quantity span` 这组选择器。Toolbelt 不再读 `innerText` 时修正只是空转。 |
 
 ## 安装、验证与回退
 
-备份旧目录后，将本目录安装到 `Data/modules/av-v14-hotfix`，在需要的世界启用并完整刷新客户端。退役的 `scripts/patches/patreon.mjs`、`wayfinder-fog.mjs`、`wayfinder-fog-texture.mjs`、`grid.mjs`、`bbmm-locks.mjs`、`babele.mjs`、`duration.mjs`、`sound-stop.mjs` 应从部署目录移除。回退可恢复原目录，或关闭本模组后刷新。
+备份旧目录后，将本目录安装到 `Data/modules/av-v14-hotfix`，在需要的世界启用并完整刷新客户端。退役的 `scripts/patches/patreon.mjs`、`wayfinder-fog.mjs`、`wayfinder-fog-texture.mjs`、`grid.mjs`、`bbmm-locks.mjs`、`babele.mjs`、`duration.mjs`、`sound-stop.mjs`、`battle-form-size.mjs` 应从部署目录移除。回退可恢复原目录，或关闭本模组后刷新。
 
 发布包使用独立版本标签 `av-v14-hotfix-v<版本>`。安装时从所选标签取 `module.json` 和同一版本的 `av-v14-hotfix-<版本>.zip`。
 
-运行 `node --test tests/*.test.mjs` 验证隔离回归。原生函数摘录及其来源记录在 `tests/fixtures`；音频、设置操作符等测试需本地 Foundry 安装，可用 `FVTT_NATIVE_APP` 指定 `resources/app`。HUD 原版源码测试用 `CALENDARIA_148_BUNDLE`、`CALENDARIA_1410_BUNDLE`、`CALENDARIA_1411_BUNDLE` 分别指向 1.4.8、1.4.10、1.4.11 的 `calendaria.mjs`，按文件 SHA-256 核对。未设置的版本会跳过。具体运行命令、数量、跳过项和部署哈希以本次修复回执为准。
+运行 `node --test tests/*.test.mjs` 验证隔离回归。原生函数摘录及其来源记录在 `tests/fixtures`；音频、设置操作符等测试需本地 Foundry 安装，可用 `FVTT_NATIVE_APP` 指定 `resources/app`。HUD 原版源码测试用 `CALENDARIA_148_BUNDLE`、`CALENDARIA_1410_BUNDLE`、`CALENDARIA_1411_BUNDLE` 分别指向 1.4.8、1.4.10、1.4.11 的 `calendaria.mjs`；Stealthy 整份打包的测试用 `STEALTHY_161_BUNDLE`、`STEALTHY_150_BUNDLE` 分别指向 1.6.1、1.5.0 的 `dist/main.min.js`。都按文件 SHA-256 核对，未设置的版本会跳过。具体运行命令、数量、跳过项和部署哈希以本次修复回执为准。
 
 本安装包只包含 Hotfix 自己的文件。另有第三方自动化的 GM 举盾结算修复、Sequencer 4.2.3 动画取消修复和 Trigger Engine 来源类型检查，单独记录与部署，不由此安装包代替。Sequencer 4.3.0 的 `_initialize` 与 `_createSprite` 已自带初始化取消保护，使用 4.3.0 的世界不需要该文件补丁。Narrator、Party Automation、Prime 及世界地图资源不属于本包。
 
