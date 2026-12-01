@@ -15,7 +15,7 @@ function useFoundryFlagUpdates(actor){
 }
 function anvilSave(f){
  f.power.sourceId=f.receipt.sourceUuid=S.anvil;
- const save={id:'save',uuid:'ChatMessage.save',isCheckRoll:true,rolls:[{_evaluated:true,total:10}],speaker:{actor:f.target.id,scene:'s',token:f.target.id},flags:{pf2e:{origin:{uuid:f.power.uuid},context:{type:'saving-throw',outcome:'failure',options:[`${ID}:metapower:channel:channel`]}}}};
+ const save={id:'save',uuid:'ChatMessage.save',author:f.owner,isCheckRoll:true,rolls:[{_evaluated:true,total:10}],speaker:{actor:f.target.id,scene:'s',token:f.target.id},flags:{pf2e:{origin:{uuid:f.power.uuid},context:{type:'saving-throw',outcome:'failure',options:[`${ID}:metapower:channel:channel`]}}}};
  f.game.messages.set(save.id,save);f.docs.set(save.uuid,save);return save;
 }
 test('Anvil settles a bound native save target chosen after the original power card',async()=>{
@@ -111,7 +111,7 @@ test('hostile independent Shocked retains its electricity save penalty through R
  const f=fixture();f.power.sourceId=f.receipt.sourceUuid=S.anvil;f.item(f.target,'shell',S.shell);
  const original={type:'effect',flags:{},system:{rules:[{key:'FlatModifier',selector:['fortitude','reflex'],value:-2,predicate:[{and:['electricity',{nor:['resistant-shell']}]}]},{key:'RollOption',domain:'all',option:'shocked'}]}};
  f.docs.set(S.shocked,{type:'effect',toObject:()=>structuredClone(original)});
- const save={id:'save',uuid:'ChatMessage.save',isCheckRoll:true,rolls:[{_evaluated:true,total:10}],speaker:{actor:f.target.id,scene:'s',token:f.target.id},flags:{pf2e:{origin:{uuid:f.power.uuid},context:{type:'saving-throw',outcome:'failure',options:[`${ID}:metapower:channel:channel`]}}}};
+ const save={id:'save',uuid:'ChatMessage.save',author:f.owner,isCheckRoll:true,rolls:[{_evaluated:true,total:10}],speaker:{actor:f.target.id,scene:'s',token:f.target.id},flags:{pf2e:{origin:{uuid:f.power.uuid},context:{type:'saving-throw',outcome:'failure',options:[`${ID}:metapower:channel:channel`]}}}};
  f.game.messages.set(save.id,save);f.docs.set(save.uuid,save);await f.ledger().check(save);await (await f.damage()).finish();
  const [shock]=electricityEffects(f.target,S.shocked),predicate=shock.system.rules[0].predicate;
  // Exercise the relevant PF2e predicate operators against real roll options.
@@ -221,7 +221,7 @@ test('same effect two targets cannot chain to one another even between applicati
 });
 test('Anvil failure adds original Shocked after damage, expires at source next end, and does not affect allies or Siphon',async()=>{
  const f=fixture();f.power.sourceId=f.receipt.sourceUuid=S.anvil;
- const save={id:'save',uuid:'ChatMessage.save',isCheckRoll:true,rolls:[{_evaluated:true,total:10}],speaker:{actor:f.target.id,scene:'s',token:f.target.id},flags:{pf2e:{origin:{uuid:f.power.uuid},context:{type:'saving-throw',outcome:'failure',options:[`${ID}:metapower:channel:channel`]}}}};
+ const save={id:'save',uuid:'ChatMessage.save',author:f.owner,isCheckRoll:true,rolls:[{_evaluated:true,total:10}],speaker:{actor:f.target.id,scene:'s',token:f.target.id},flags:{pf2e:{origin:{uuid:f.power.uuid},context:{type:'saving-throw',outcome:'failure',options:[`${ID}:metapower:channel:channel`]}}}};
  f.game.messages.set(save.id,save);f.docs.set(save.uuid,save);
  await f.ledger().check(save);assert.equal(electricityEffects(f.target,S.shocked).length,0);
  const d=await f.damage();await d.finish();let [shock]=electricityEffects(f.target,S.shocked);assert.ok(shock);assert.equal(shock.system.rules[0].selector[0],'fortitude');
@@ -233,7 +233,7 @@ test('Anvil failure adds original Shocked after damage, expires at source next e
 });
 test('Static Shock failure gets timed Shocked but critical failure does not, and source selection cannot be replaced',async()=>{
  const f=fixture();f.power.sourceId=f.receipt.sourceUuid=S.static;
- const attack={id:'attack',uuid:'ChatMessage.attack',isCheckRoll:true,rolls:[{_evaluated:true,total:10}],speaker:{actor:f.caster.id,scene:'s',token:f.caster.id},flags:{pf2e:{origin:{uuid:f.power.uuid},context:{type:'attack-roll',outcome:'failure',target:{token:f.tokens[1].uuid},options:[`${ID}:metapower:channel:channel`]}}}};
+ const attack={id:'attack',uuid:'ChatMessage.attack',author:f.owner,isCheckRoll:true,rolls:[{_evaluated:true,total:10}],speaker:{actor:f.caster.id,scene:'s',token:f.caster.id},flags:{pf2e:{origin:{uuid:f.power.uuid},context:{type:'attack-roll',outcome:'failure',target:{token:f.tokens[1].uuid},options:[`${ID}:metapower:channel:channel`]}}}};
  f.game.messages.set(attack.id,attack);f.docs.set(attack.uuid,attack);await f.ledger().check(attack);assert.equal(Object.keys(electricityState(f.target).pendingShocks).length,1);
  attack.flags.pf2e.context.outcome='criticalFailure';await f.ledger().check(attack);assert.equal(Object.keys(electricityState(f.target).pendingShocks).length,0);
  attack.flags.pf2e.context.outcome='success';attack.flags.pf2e.context.target.token=f.tokens[2].uuid;await f.ledger().check(attack);assert.equal(Object.keys(electricityState(f.other).pendingShocks).length,0);
@@ -265,7 +265,7 @@ test('damage evidence and chain eligibility follow the actual encounter when ano
 });
 test('Anvil expiry binds the exact source encounter and does not borrow an unrelated viewed encounter',async()=>{
  const f=fixture();f.power.sourceId=f.receipt.sourceUuid=S.anvil;const unrelated={id:'unrelated',started:true,round:9,turn:0,turns:[]};unrelated.combatants=[];f.game.combats.set(unrelated.id,unrelated);f.game.combat=unrelated;
- const save={id:'save',uuid:'ChatMessage.save',isCheckRoll:true,rolls:[{_evaluated:true,total:10}],speaker:{actor:f.target.id,scene:'s',token:f.target.id},flags:{pf2e:{origin:{uuid:f.power.uuid},context:{type:'saving-throw',outcome:'failure',options:[`${ID}:metapower:channel:channel`]}}}};
+ const save={id:'save',uuid:'ChatMessage.save',author:f.owner,isCheckRoll:true,rolls:[{_evaluated:true,total:10}],speaker:{actor:f.target.id,scene:'s',token:f.target.id},flags:{pf2e:{origin:{uuid:f.power.uuid},context:{type:'saving-throw',outcome:'failure',options:[`${ID}:metapower:channel:channel`]}}}};
  f.game.messages.set(save.id,save);f.docs.set(save.uuid,save);await f.ledger().check(save);
  const pending=Object.values(electricityState(f.target).pendingShocks);assert.equal(pending.length,1);assert.deepEqual(pending[0].expires,{combatId:'c',combatantId:'casterturn',round:2,phase:'end'});
 });

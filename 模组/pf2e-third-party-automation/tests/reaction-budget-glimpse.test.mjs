@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createReactionBudget,genericReactionAvailable} from '../scripts/reaction-budget.mjs';
+import {createReactionBudget,genericReactionAvailable,withReactionReservation} from '../scripts/reaction-budget.mjs';
 import {GLIMPSE_SOURCES} from '../scripts/glimpse-source.mjs';
 import {MODULE_ID as M} from '../scripts/rules.mjs';
 function fixture({managed=true,paid=true}={}){
@@ -15,6 +15,33 @@ function fixture({managed=true,paid=true}={}){
  const budget=createReactionBudget({game,handlesGlimpse:a=>managed&&a===actor,onError:e=>errors.push(e)});budget.register({Hooks:{on:(name,fn)=>{hooks.set(name,fn);return fn},off(){}}});
  return {game,actor,claim,combat,combatant,message,budget,hooks,errors,entries:()=>combatant.flags[M].reactionBudget.entries};
 }
+test('plain text with no reaction item does not look up the actor or encounters',async()=>{
+ const f=fixture({paid:false}),message={id:'text',author:f.game.user,speaker:{actor:f.actor.id},rolls:[],flags:{},
+  get actor(){return assert.fail('resolved actor for plain text')},get item(){return null}};
+ f.game.messages.set(message.id,message);const turns=f.combat.turns;let scans=0;
+ Object.defineProperty(f.combat,'turns',{get(){scans++;return turns}});assert.equal(await f.budget.record(message,f.game.user.id),false);assert.equal(scans,0);
+});
+test('a card is skipped before its actor is resolved while no encounter has started',async()=>{
+ for(const combats of ['collection','current only']){
+  const f=fixture({paid:false});f.combat.started=false;if(combats==='current only')delete f.game.combats;
+  Object.defineProperty(f.message,'actor',{get:()=>assert.fail('resolved the actor without a started encounter')});
+  assert.equal(await f.budget.record(f.message,f.game.user.id),false,combats);
+ }
+});
+for(const kind of ['item getter','self effect','glyph'])test(`${kind} reaction still records without a PF2e origin`,async()=>{
+ const f=fixture({managed:false,paid:false}),m=f.message;delete m.flags.pf2e.origin;delete m.flags[M];
+ if(kind==='self effect')m.flags.pf2e.context={type:'self-effect',item:'glimpse'};
+ if(kind==='glyph'){m.rolls=[{}];m.flavor='<span class="action-glyph">R</span>';delete m.item}
+ if(kind==='item getter'){const item=m.item;delete m.item;Object.defineProperty(m,'item',{get:()=>item})}
+ assert.equal(await f.budget.record(m,f.game.user.id),true);assert.equal(f.entries().length,1);assert.equal(m.flags[M].reactionBudget.epoch,'encounter:2');
+});
+test('a getter-only reaction is re-read after another reservation releases the actor',async()=>{
+ const f=fixture({managed:false,paid:false}),m=f.message;delete m.flags.pf2e.origin;delete m.flags[M];
+ let release;const gate=new Promise(done=>release=done);
+ const prior=withReactionReservation(f.actor,f.game,()=>gate);
+ const pending=f.budget.record(m,f.game.user.id);m.item=null;release();await prior;
+ assert.equal(await pending,false);assert.deepEqual(f.entries(),[]);
+});
 test('paid Glimpse card merges with its existing claim instead of charging twice',async()=>{
  const f=fixture();assert.equal(await f.budget.record(f.message,f.game.user.id),true);assert.equal(f.entries().length,1);assert.equal(f.entries()[0].msgId,'card');assert.equal(await f.budget.record(f.message,f.game.user.id),false);
 });

@@ -2,6 +2,8 @@ import {MODULE_ID as M} from './rules.mjs';
 import {isActiveGM} from './native-context.mjs';
 import {SerialActions} from './runtime.mjs';
 import {createDirtyMaintenance} from './maintenance-events.mjs';
+import {UserFacingError} from './errors.mjs';
+import {reportError} from './usage-events.mjs';
 export const SCAR_SLOWED='Compendium.pf2e.conditionitems.Item.xYTAsEpcJE1Ccni3';
 const values=c=>Array.from(c?.values?.()??c??[]),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const order=c=>c.turns.map(t=>({id:t.id,initiative:Number.isFinite(t.initiative)?t.initiative:null}));
@@ -15,7 +17,7 @@ export function spiritualScarExpiryFor(token,game){
 /** Player Core p426: round duration decreases at the creator's turn start.
  * Native duration compares world time, numeric initiative and viewed combat;
  * bind this source to its actual creator's persisted PF2e start-turn receipt. */
-export function createSpiritualScarExpiry({game,onError=error=>{console.error(M,error);globalThis.ui?.notifications?.warn?.(error.message)}}={}){
+export function createSpiritualScarExpiry({game,onError=reportError}={}){
  const queue=new SerialActions(),effects=new Map(),receipts=new Map(),effectReceipts=new Map();let installation,indexed=false,generation=0;
  const present=e=>e.actor?.items?.get(e.id)===e;
  const effectKey=e=>e?.uuid??(e?.actor?.uuid&&e.id?`${e.actor.uuid}.Item.${e.id}`:null);
@@ -48,8 +50,8 @@ export function createSpiritualScarExpiry({game,onError=error=>{console.error(M,
   if(!isActiveGM(game)||!present(effect))return;
   const initiative=r.order.find(t=>t.id===r.combatantId)?.initiative??null;
   const result=await effect.update({'system.duration':{value:1,unit:'rounds',expiry:'turn-start',sustained:false},'system.start':{value:r.startTime,initiative},[`flags.${M}.spiritualScarExpiry`]:{...r,status:'fallback',reason}});
-  if(result!==effect||effect.flags?.[M]?.spiritualScarExpiry?.status!=='fallback')throw Error('精神伤痕有限时长回退未保存，请核对这份缓慢。');
-  onError(Error(`精神伤痕原回合记录已改变（${reason}）；这份缓慢已恢复原始起点的有限一轮时长，请核对到期。`));
+  if(result!==effect||effect.flags?.[M]?.spiritualScarExpiry?.status!=='fallback')throw new UserFacingError('精神伤痕的时长没能改回，这份缓慢的持续时间待 GM 确认。');
+  onError(new UserFacingError(`精神伤痕的回合记录已改变（${reason}）；这份缓慢已改回从原起点算 1 轮，到期时间待 GM 确认。`));
  }
  async function settle(effect){const epoch=generation;return queue.run(effect.uuid,async()=>{
   const r=effect.flags?.[M]?.spiritualScarExpiry;if(epoch!==generation||!isActiveGM(game)||!present(effect)||!exact(effect,r))return;

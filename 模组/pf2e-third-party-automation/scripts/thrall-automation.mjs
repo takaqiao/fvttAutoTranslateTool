@@ -1,7 +1,8 @@
 import {MODULE_ID,hasSource} from './rules.mjs';
 import {SerialActions,requireOwner} from './runtime.mjs';
-import {isActiveGM,resolveMessageTargets} from './native-context.mjs';
+import {ChoiceCancelled,cancelledUsage,isActiveGM,resolveMessageTargets} from './native-context.mjs';
 import {getNativeCastEvents} from './amp-cast-events.mjs';
+import {AlreadyHandledError,UserFacingError} from './errors.mjs';
 
 export const CONSUME_THRALL_SOURCE='Compendium.pf2e.actionspf2e.Item.HW8FAK8Gp9GBrFUo';
 const values=value=>Array.from(value?.values?.()??value?.contents??value??[]);
@@ -42,10 +43,10 @@ export function createThrallAutomation({game,fromUuid=globalThis.fromUuid,choose
  const resolveAction=item=>hasSource(item,CONSUME_THRALL_SOURCE)?'thrall:consume':undefined;
  const gm=()=>{if(!isActiveGM(game))throw Error('吞噬奴仆必须由当前主GM结算。');};
  const updateState=(actor,key,value)=>{gm();return actor.update({[`flags.${MODULE_ID}.${key}`]:value});};
- const pick=async(actor,user,title,choices)=>{
-  if(!choices.length)throw Error('吞噬奴仆需要30尺内存活且属于自己的奴仆。');
-  const answer=choices.length===1?choices[0].value:await choose?.({actor,user,title,choices});
-  if(answer==null)throw Error('已取消吞噬奴仆。');
+ const pick=async(actor,user,title,prompt,choices)=>{
+  if(!choices.length)throw new UserFacingError('吞噬奴仆需要30尺内存活且属于自己的奴仆。');
+  const answer=choices.length===1?choices[0].value:await choose?.({actor,user,title,prompt,choices});
+  if(answer==null)throw new ChoiceCancelled('已取消吞噬奴仆。');
   if(!choices.some(choice=>choice.value===answer))throw Error('吞噬奴仆目标选择无效。');
   return answer;
  };
@@ -53,10 +54,10 @@ export function createThrallAutomation({game,fromUuid=globalThis.fromUuid,choose
  const remaining=item=>item.system.frequency?.value??item.system.frequency?.max??0;
  async function sourceFor(actor,message,user){
   const {scene,token}=message.speaker??{};
-  if(scene&&token){const source=await fromUuid(`Scene.${scene}.Token.${token}`);if(source?.actor?.uuid!==actor.uuid)throw Error('吞噬奴仆的使用者Token已改变。');return source;}
+  if(scene&&token){const source=await fromUuid(`Scene.${scene}.Token.${token}`);if(source?.actor?.uuid!==actor.uuid)throw new UserFacingError('吞噬奴仆的使用者Token已改变。');return source;}
   const tokens=values(actor.getActiveTokens?.(true,true)).map(tokenDocument).filter(t=>t?.actor?.uuid===actor.uuid);
-  if(!tokens.length)throw Error('吞噬奴仆需要场景中的使用者Token。');
-  const uuid=await pick(actor,user,'吞噬奴仆：选择使用者Token',tokens.map(t=>({value:t.uuid,label:t.name??actor.name})));
+  if(!tokens.length)throw new UserFacingError('吞噬奴仆需要场景中的使用者Token。');
+  const uuid=await pick(actor,user,'吞噬奴仆','选择使用者Token',tokens.map(t=>({value:t.uuid,label:t.name??actor.name})));
   return tokens.find(t=>t.uuid===uuid);
  }
  async function executeUsage(context){
@@ -74,7 +75,7 @@ export function createThrallAutomation({game,fromUuid=globalThis.fromUuid,choose
      gm();requireOwner(actor,user);
      if(game.user!==originalGM||game.users.activeGM!==originalGM||game.users.get(originalGM.id)!==originalGM)throw Error('吞噬奴仆的原始主GM文档已改变。');
      const input=message.flags?.[MODULE_ID]?.usageInput,stored=message.flags?.[MODULE_ID]?.usage?.frequencyReceipt;
-     if(game.users.get(user.id)!==user||!actor.isToken&&game.actors.get(actor.id)!==actor||actor.canAct!==true||actor.isDead===true||actor.items.get(item.id)!==item||item.actor!==actor||resolveAction(item)!==action||item.suppressed===true||item.isSuppressed||item.system?.suppressed||game.messages.get(message.id)!==message||(message.author?.id??message.user?.id??message.user)!==user.id||message.flags?.pf2e?.origin?.uuid!==item.uuid||message.flags.pf2e.origin.actor!==actor.uuid||JSON.stringify(message.flags.pf2e.origin)!==JSON.stringify(origin)||JSON.stringify(message.speaker)!==JSON.stringify(speaker)||input?.actualUse!==true||frequency.max!==1||frequency.per!=='day'||item.system.frequency?.max!==frequency.max||item.system.frequency?.per!==frequency.per)throw Error('吞噬奴仆的原始来源、权限或每日资源已改变。');
+     if(game.users.get(user.id)!==user||!actor.isToken&&game.actors.get(actor.id)!==actor||actor.canAct!==true||actor.isDead===true||actor.items.get(item.id)!==item||item.actor!==actor||resolveAction(item)!==action||item.suppressed===true||item.isSuppressed||item.system?.suppressed||game.messages.get(message.id)!==message||(message.author?.id??message.user?.id??message.user)!==user.id||message.flags?.pf2e?.origin?.uuid!==item.uuid||message.flags.pf2e.origin.actor!==actor.uuid||JSON.stringify(message.flags.pf2e.origin)!==JSON.stringify(origin)||JSON.stringify(message.speaker)!==JSON.stringify(speaker)||input?.actualUse!==true||frequency.max!==1||frequency.per!=='day'||item.system.frequency?.max!==frequency.max||item.system.frequency?.per!==frequency.per)throw new UserFacingError('吞噬奴仆的原始来源、权限或每日资源已改变。');
      if(JSON.stringify(input)!==JSON.stringify(inputProof)||[item.sourceId,item._stats?.compendiumSource,item.flags?.core?.sourceId].some((value,index)=>value!==sourceProof[index]))throw Error('吞噬奴仆的原始目标记录或能力来源已改变。');
      if(receiptProof&&(!receiptProof.id||input.frequencyReceiptId!==receiptProof.id||JSON.stringify(stored)!==JSON.stringify(receiptProof)))throw Error('吞噬奴仆的原始付款回执已改变。');
     };
@@ -82,33 +83,33 @@ export function createThrallAutomation({game,fromUuid=globalThis.fromUuid,choose
    const receipt=validReceipt(frequencyReceipt,item,user);
    if(frequencyReceipt&&!receipt)throw Error('吞噬奴仆每日次数回执无效。');
     const prior=state(actor).thrallUse;
-    if(prior?.id===message.id)throw Error('这条吞噬奴仆消息已经结算。');
-    if(prior&&['claimed','deleting','uncertain'].includes(prior.status))throw Error('上次吞噬奴仆的结果尚未确认，不会再次销毁奴仆。');
+    if(prior?.id===message.id)throw new AlreadyHandledError('这条吞噬奴仆消息已经结算。');
+    if(prior&&['claimed','deleting','uncertain'].includes(prior.status))throw new UserFacingError('上次吞噬奴仆的结果尚未确认，不会再次销毁奴仆。');
     let stage='validating',paid=receipt,transaction,nativeEntered=false;
     const samePending=phase=>{const pending=state(actor).thrallUse;return !!pending&&!!transaction&&Object.keys(pending).length===Object.keys(transaction).length&&Object.keys(transaction).every(key=>pending[key]===(key==='status'?phase:transaction[key]));};
    try{
-    if(!receipt&&remaining(item)<1)throw Error('吞噬奴仆每日可用次数已用完。');
-    if(Number(focus(actor)?.value)!==0||Number(focus(actor)?.max)<1)throw Error('吞噬奴仆要求聚能点为0，且存在可用聚能池。');
+    if(!receipt&&remaining(item)<1)throw new UserFacingError('吞噬奴仆每日可用次数已用完。');
+    if(Number(focus(actor)?.value)!==0||Number(focus(actor)?.max)<1)throw new UserFacingError('吞噬奴仆要求聚能点为0，且存在可用聚能池。');
      const source=await sourceFor(actor,message,user);assertBase();
      const scene=source?.parent,sourceActor=source?.actor;
      const assertSource=()=>{
       assertBase();
-      if(sourceActors.get(source)!==actor||sourceActor!==actor||!sourceBindings.get(source)?.current()||!scene||game.scenes.get(scene.id)!==scene||scene.tokens.get(source.id)!==source)throw Error('吞噬奴仆的原始使用者Token已改变。');
+      if(sourceActors.get(source)!==actor||sourceActor!==actor||!sourceBindings.get(source)?.current()||!scene||game.scenes.get(scene.id)!==scene||scene.tokens.get(source.id)!==source)throw new UserFacingError('吞噬奴仆的原始使用者Token已改变。');
      };
      assertSource();const targets=await resolveMessageTargets(message,{fromUuid});assertSource();
     const specified=message.flags?.[MODULE_ID]?.usageInput?.targetUuids??[];
-    if(specified.length&&!targets.length)throw Error('吞噬奴仆选中的目标已不存在。');
+    if(specified.length&&!targets.length)throw new UserFacingError('吞噬奴仆选中的目标已不存在。');
     const candidates=(targets.length?targets:values(source.parent?.tokens)).filter(t=>ownedLivingThrall(t,actor)&&inRange(source,t));
-    if(targets.length&&candidates.length!==targets.length)throw Error('吞噬奴仆选中的目标必须是30尺内属于自己的存活奴仆。');
-    const uuid=await pick(actor,user,'吞噬奴仆：选择摧毁的奴仆',candidates.map(t=>({value:t.uuid,label:t.name??t.actor.name})));
+    if(targets.length&&candidates.length!==targets.length)throw new UserFacingError('吞噬奴仆选中的目标必须是30尺内属于自己的存活奴仆。');
+    const uuid=await pick(actor,user,'吞噬奴仆','选择摧毁的奴仆',candidates.map(t=>({value:t.uuid,label:t.name??t.actor.name})));
      assertSource();
     const target=await fromUuid(uuid);
      const selected=candidates.find(candidate=>candidate.uuid===uuid),targetActor=targetActors.get(selected);
      const assertLive=(expectedFrequency,phase=null,deleted=false)=>{
       assertSource();
       if(phase&&!samePending(phase))throw Error('吞噬奴仆的待结算回执已改变。');
-      if(focus(actor)?.value!==0||focus(actor)?.max!==pool.max||!Number.isInteger(pool.max)||pool.max<1||remaining(item)!==expectedFrequency)throw Error('吞噬奴仆的聚能池或每日次数已经改变。');
-      if(!deleted&&(target!==selected||target?.actor!==targetActor||!targetBindings.get(selected)?.current()||target?.parent!==scene||scene.tokens.get(target.id)!==target||target.uuid!==uuid||!ownedLivingThrall(target,actor)||!inRange(source,target)))throw Error('所选奴仆已改变或不在30尺内。');
+      if(focus(actor)?.value!==0||focus(actor)?.max!==pool.max||!Number.isInteger(pool.max)||pool.max<1||remaining(item)!==expectedFrequency)throw new UserFacingError('吞噬奴仆的聚能池或每日次数已经改变。');
+      if(!deleted&&(target!==selected||target?.actor!==targetActor||!targetBindings.get(selected)?.current()||target?.parent!==scene||scene.tokens.get(target.id)!==target||target.uuid!==uuid||!ownedLivingThrall(target,actor)||!inRange(source,target)))throw new UserFacingError('所选奴仆已改变或不在30尺内。');
      };
      assertLive(receipt?0:1);
      transaction={id:message.id,userId:user.id,sourceTokenUuid:source.uuid,targetUuid:target.uuid,targetActorUuid:targetActor.uuid,itemUuid:item.uuid,frequencyReceiptId:receiptProof?.id??null,focusMax:pool.max,status:'claimed',createdAt:game.time?.worldTime??0};
@@ -121,7 +122,7 @@ export function createThrallAutomation({game,fromUuid=globalThis.fromUuid,choose
      nativeEntered=true;
     await target.delete();
      const surviving=await fromUuid(target.uuid);assertLive(0,'deleting',true);
-     if(surviving)throw Error('奴仆销毁尚未确认，不会发放聚能点。');
+     if(surviving)throw new UserFacingError('奴仆销毁尚未确认，不会发放聚能点。');
     stage='granting';
     await grant(actor,transaction);
      assertBase();if(!samePending('complete')||focus(actor)?.value!==1||focus(actor)?.max!==pool.max)throw Error('奴仆已销毁，但原始聚能发放回执尚未确认；不会重试。');
@@ -138,7 +139,7 @@ export function createThrallAutomation({game,fromUuid=globalThis.fromUuid,choose
     }
     throw error;
    }
-  });
+  }).catch(cancelledUsage);
  }
 
  async function grant(actor,transaction){
@@ -185,7 +186,7 @@ export function createThrallAutomation({game,fromUuid=globalThis.fromUuid,choose
   gm();
   const before=Number(focus(actor)?.value)||0;
   if(!graveSpell(item)&&before-reserved<cost){
-   throw Error('吞噬奴仆恢复的聚能点只能用于坟墓法术。');
+   throw new UserFacingError('吞噬奴仆恢复的聚能点只能用于坟墓法术。');
   }
   const pending={before,after:before-cost,reservedAfter:graveSpell(item)?Math.max(0,reserved-cost):reserved,committed:false};
   if(consumptions.has(actor.uuid))throw Error('聚能消耗发生重入，不会重复结算。');

@@ -1,17 +1,18 @@
 import {MODULE_ID} from './rules.mjs';
 import {showNativeChoice} from './native-context.mjs';
+import {isActualUseMessage} from './usage-events.mjs';
 import {EFFECTS,PILGRIM_FLAG,PILGRIM_SYNC,PilgrimError,activationOf,durationText,escapeHTML,values,rewardKey,usableReward,scarfBranch,serializeReward,sightBlocked,tokenDistance} from './sog-pilgrim-rules.mjs';
 import {SOG_PILGRIM_WORLDS} from './world-gates.mjs';
 
 const names={release:'灵魂连携 ◆◆',shift:'变型 ◆',tree:'余烬重生 ◆◆◆',restore:'恢复武器 ◇',scarf:'启动围巾 ◆',storm:'花瓣风暴 ◆◆'};
 const branches={ghost:'幽冥',astral:'星魂',ward:'护佑'};
 const frequencies={release:'PT1H',tree:'day',scarf:'day',storm:'day'};
-const HAUNT='wonton-ghost-scarf:haunt-context';
+
 const synced={[PILGRIM_SYNC]:true};
 const state=item=>item.flags?.[MODULE_ID]?.[PILGRIM_FLAG]??{};
 const own=doc=>doc.flags?.[MODULE_ID]?.[PILGRIM_FLAG];
 const unusable=item=>item.type==='equipment'?'请先佩戴并投资该物品。':'请先持用该武器。';
-export const playerError=error=>error instanceof PilgrimError?error.message:'启动未完成，请联系GM核对。';
+export const playerError=error=>error instanceof PilgrimError?error.message:'启动未完成，请联系 GM。';
 export function prepareScarfChoices(data,actor,templates) {
  const key=data?.flags?.world?.sogWontonNativeAutomation?.key;
  const branch=['ghost','astral','ward'].find(branch=>key&&templates?.get(EFFECTS[branch])?.flags?.world?.sogWontonNativeAutomation?.key===key);
@@ -32,7 +33,7 @@ export function hasPublishedUse(item,use,game) {
 }
 export function activationOperations(key) { return ({fan:['release'],branch:['shift','tree','restore'],scarf:['scarf'],hairpin:['storm']})[key]??[]; }
 export function assertAvailable(current,operation,now) {
- if(current.use?.status==='pending')throw new PilgrimError('上次启动尚待核对，请联系GM。');
+ if(current.use?.status==='pending')throw new PilgrimError('上次启动待 GM 确认，请联系 GM。');
  if(operation==='release'&&Number.isFinite(current.lastUse?.release)&&now-current.lastUse.release<3600)throw new PilgrimError('灵魂连携每小时只能使用一次。');
  if(['tree','scarf','storm'].includes(operation)&&current.spent)throw new PilgrimError('今日已经启动；完成每日休息后恢复。');
 }
@@ -40,7 +41,7 @@ export function assertAvailable(current,operation,now) {
 export function operationStatus(item,operation,{now,leaves=0,tree=false}) {
  const current=state(item),label=names[operation],blocked=(suffix,reason)=>({label:suffix?`${label} · ${suffix}`:label,reason});
  if(operation==='restore')return tree?{label}:blocked('','大杉枝已经处于武器形态。');
- if(current.use?.status==='pending')return blocked('待核对','上次启动尚待核对，请联系GM。');
+ if(current.use?.status==='pending')return blocked('待 GM 确认','上次启动待 GM 确认，请联系 GM。');
  if(!usableReward(item))return blocked('',unusable(item));
  if(operation==='shift'&&tree)return blocked('','请先将大杉枝恢复为武器。');
  if(operation==='release'){
@@ -100,19 +101,19 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
   const flavor=await foundry.applications.ux.TextEditor.enrichHTML(`<p><strong>${label}</strong>${save?` @Check[type:${save.type}|dc:${save.dc}|basic:true]`:''}</p>`,{async:true});
   const flags={pf2e:{origin:{uuid:item.uuid,actor:item.actor.uuid,type:item.type},context:{type:'damage-roll',options:[],...(target?{target:{actor:target.actor.uuid,token:target.uuid}}:{})}},[MODULE_ID]:{[PILGRIM_FLAG]:{generated:true,source:item.uuid,nonce}}};
   const DamageRoll=globalThis.CONFIG?.Dice?.rolls?.find(cls=>cls.name==='DamageRoll');
-  if(!DamageRoll)throw new PilgrimError('原生掷骰暂时不可用。');
+  if(!DamageRoll)throw new PilgrimError('掷骰暂时不可用。');
   const roll=new DamageRoll(formula);
   await roll.evaluate();
   await validate?.();
   const message=await roll.toMessage({speaker,flavor,flags,...gm?{whisper:ChatMessage.getWhisperRecipients('GM').map(u=>u.id)}:{}},{messageMode:gm?'gm':'public'});
-  if(!message?.id)throw new PilgrimError('启动尚未完成，请联系GM核对。');
+  if(!message?.id)throw new PilgrimError('启动尚未完成，请联系 GM。');
   return message;
  }
  /** A public notice of what an activation did, without any roll. */
  async function announce({item,nonce,text}) {
   const content=`<div class="sog-pilgrim-notice"><p><strong>${escapeHTML(item.actor.name)}</strong> · ${escapeHTML(item.name)}</p><p>${escapeHTML(text)}</p></div>`;
   const message=await ChatMessage.create({speaker:ChatMessage.getSpeaker({actor:item.actor}),content,flags:{[MODULE_ID]:{[PILGRIM_FLAG]:{announce:true,source:item.uuid,nonce}}}},{messageMode:'public'});
-  if(!message?.id)throw new PilgrimError('启动说明未能发布，请联系GM核对。');
+  if(!message?.id)throw new PilgrimError('启动说明未能发布，请联系 GM。');
   return message;
  }
  async function applyScarf({item,weapon,nonce,scene}) {
@@ -126,7 +127,7 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
   }
   data.system.start={value:game.time.worldTime,initiative:game.combat?.combatant?.initiative??null};
   const created=await item.actor.createEmbeddedDocuments('Item',[data]);
-  if(!created[0])throw new PilgrimError('启动尚未完成，请联系GM核对。');
+  if(!created[0])throw new PilgrimError('启动尚未完成，请联系 GM。');
   await quiet(()=>media.scarf(item,item.actor.rollOptions?.all?.['wonton-ghost-scarf:lit']===true));
   await quiet(()=>media.scarfCast(item,{scene}));
   await quiet(()=>announce({item,nonce,text:`围巾缠上${weapon.name}，获得${branches[branch]}效果，${durationText(data.system.duration)}。`}));
@@ -139,9 +140,13 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
  async function execute(payload,user) {
   if(!active())throw new PilgrimError('请等待GM在线后使用。');
   const item=await liveItem(payload.itemUuid,user),key=rewardKey(item),operation=payload.operation;
-  if(!activationOperations(key).includes(operation))throw new PilgrimError('该物品没有此项启动。');
+  if(!activationOperations(key).includes(operation)&&!(key==='branch'&&operation==='undo-shift'&&user.isGM))throw new PilgrimError('该物品没有此项启动。');
   return serializeReward(item.uuid,async()=>{
    if(operation==='restore')return areas.restore({item,user});
+   if(operation==='undo-shift'){
+    if(!user.isGM)throw new PilgrimError('只有 GM 可以恢复前一武器形态。');
+    await shift.undo(item);return {status:'done'};
+   }
    if(!usableReward(item))throw new PilgrimError(unusable(item));
    assertAvailable(state(item),operation,game.time.worldTime);
    const nonce=payload.nonce;
@@ -164,9 +169,20 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
     weapon=item.actor.items.get(payload.weaponId);
     if(weapon?.type!=='weapon'||weapon.system.equipped?.carryType==='dropped')throw new PilgrimError('请选择你携带的武器。');
    }else if(operation==='tree'){
-    within(origin,target,item.actor.getReach?.({action:'interact'})??5);
-    const traits=target.actor?.traits;
-    if(!(traits?.has('undead')||traits?.has('fiend'))||!target.actor.isDead)throw new PilgrimError('请选择触及内不死生物或魔族的尸体。');
+    const reach=item.actor.getReach?.({action:'interact'})??5;
+    if(payload.targetUuid){
+     within(origin,target,reach);
+     const traits=target.actor?.traits;
+     if(!(traits?.has('undead')||traits?.has('fiend'))||!target.actor.isDead)throw new PilgrimError('请选择触及内不死生物或魔族的尸体。');
+    }else{
+     areas.validatePlacement({item,source:origin,position:payload.position,range:reach});
+     const {x,y}=payload.position;
+     const confirmed=await showNativeChoice({title:'余烬重生',prompt:`${origin.parent.name??origin.parent.id}（${x}, ${y}）：请确认此处有触及内的尸体。`,choices:[{value:'cancel',label:'取消启动'},{value:'undead',label:'确认是不死生物尸体'},{value:'fiend',label:'确认是魔族尸体'}]});
+     if(!['undead','fiend'].includes(confirmed))return {status:'cancelled'};
+     if(!active()||await liveItem(payload.itemUuid,user)!==item||!usableReward(item))throw new PilgrimError('物品或操作者已改变，请重新启动。');
+     assertAvailable(state(item),operation,game.time.worldTime);
+     areas.validatePlacement({item,source:origin,position:payload.position,range:reach});
+    }
    }else if(operation==='storm')areas.validatePlacement({item,source:origin,position:payload.position,range:60});
    const use={nonce,operation,status:'pending',startedAt:game.time.worldTime};
    await item.update({[`flags.${MODULE_ID}.${PILGRIM_FLAG}.use`]:use});
@@ -198,12 +214,17 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
   if(!game.users.activeGM)throw new PilgrimError('请等待GM在线后使用。');
   const actor=item.actor;
   if(!actor?.isOwner)throw new PilgrimError('请使用你持有的物品。');
-  if(operation!=='restore'&&!usableReward(item))throw new PilgrimError(unusable(item));
-  if(operation!=='restore')assertAvailable(state(item),operation,game.time.worldTime);
+  if(!['restore','undo-shift'].includes(operation)){
+   if(!usableReward(item))throw new PilgrimError(unusable(item));
+   assertAvailable(state(item),operation,game.time.worldTime);
+  }
   const token=values(canvas?.tokens?.controlled).find(t=>t.actor?.uuid===actor.uuid)?.document??values(canvas?.scene?.tokens).find(t=>t.actor?.uuid===actor.uuid&&!t.hidden);
   const targets=values(game.user.targets).map(t=>t.document??t);
   const payload={itemUuid:item.uuid,operation,nonce:foundry.utils.randomID(),sourceUuid:token?.uuid};
-  if(['release','tree'].includes(operation)){
+  if(operation==='tree'&&!targets.length){
+   if(!token)throw new PilgrimError('请在场景中选择使用物品的角色。');
+   payload.position=await areas.pick({item,source:token,tree:true});if(!payload.position)return {status:'cancelled'};
+  }else if(['release','tree'].includes(operation)){
    if(targets.length!==1)throw new PilgrimError(operation==='tree'?'请先选中一具不死生物或魔族的尸体。':'请先选中一个目标。');
    if(targets[0].object?.isVisible===false)throw new PilgrimError('请选择你能看见的目标。');
    // This client has the scene drawn, so it judges walls for the GM.
@@ -215,7 +236,7 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
   }else if(operation==='scarf'){
    const weapons=values(actor.items).filter(i=>i.type==='weapon'&&i.system.equipped?.carryType!=='dropped');
    if(!weapons.length)throw new PilgrimError('需要一件携带的武器。');
-   payload.weaponId=await showNativeChoice({title:'选择围巾缠绕的武器',prompt:'选择围巾缠绕的武器，每项后面是武器会获得的效果。',choices:scarfWeaponChoices(weapons)});
+   payload.weaponId=await showNativeChoice({title:'启动围巾',prompt:'选择围巾缠绕的武器，每项后面是武器会获得的效果。',choices:scarfWeaponChoices(weapons)});
    if(!payload.weaponId)return {status:'cancelled'};
   }else if(operation==='storm'){
    if(!token)throw new PilgrimError('请在场景中选择使用物品的角色。');
@@ -231,7 +252,7 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
   try{return await request(item,operation,options);}catch(error){report(error);ui.notifications.warn(playerError(error));return null;}
  }
  async function clearPending(item) {
-  if(!game.user.isGM)throw new PilgrimError('只有GM可以清除待核对。');
+  if(!game.user.isGM)throw new PilgrimError('只有 GM 可以清除待确认状态。');
   return serializeReward(item.uuid,async()=>{
    const use=state(item).use;
    if(use?.status==='pending')await item.update({[`flags.${MODULE_ID}.${PILGRIM_FLAG}.use`]:{...use,status:'cleared'}});
@@ -255,7 +276,11 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
    node.disabled=!!status.reason;if(status.reason)wrap.dataset.tooltip=status.reason;
    wrap.append(node);return wrap;
   });
-  if(game.user.isGM&&state(item).use?.status==='pending')nodes.push(button('清除待核对',async()=>{try{await clearPending(item);}catch(error){report(error);ui.notifications.warn(playerError(error));}}));
+  if(game.user.isGM&&state(item).use?.status==='pending')nodes.push(button('清除待确认',async()=>{try{await clearPending(item);}catch(error){report(error);ui.notifications.warn(playerError(error));}}));
+  if(!bound&&game.user.isGM&&state(item).shiftBackup)nodes.push(button('撤销上次变型',()=>attempt(item,'undo-shift')));
+  if(!bound&&rewardKey(item)==='scarf'){
+   const help=document.createElement('small');help.textContent='GM 判定本次察觉或先攻适用时，使用角色卡的作祟情境开关；光辉可独立切换。';nodes.push(help);
+  }
   bar.replaceChildren(...nodes);
  }
  function controls(item,element,bound=null) {
@@ -269,18 +294,25 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
  }
  /** The client that posted an activation's own card starts it, as its TPA button would. */
  async function activated(message) {
-  const binding=activationOf(message?.item);
-  if(!binding||message.author?.id!==game.user?.id||message.flags?.pf2e?.origin?.uuid!==message.item.uuid||!/\baction-card\b/.test(message.content??''))return;
+  if(!message||message.author?.id!==game.user?.id||!isActualUseMessage(message)||!/\baction-card\b/.test(message.content??''))return;
+  // ChatMessagePF2e#item rebuilds the item on every read.
+  const item=message.item,binding=activationOf(item);
+  if(!binding||message.flags?.pf2e?.origin?.uuid!==item.uuid)return;
   await attempt(binding.reward,binding.operation);
  }
- /** An area placed from the hairpin's description becomes the storm at the same spot. */
+ /** Keep the native area until the player explicitly starts a storm there. */
  async function placed(region,userId) {
   const scene=region?.parent,shape=region?.shapes?.[0],origin=region?.flags?.pf2e?.origin?.uuid;
   if(userId!==game.user?.id||own(region)||typeof origin!=='string'||region.flags.pf2e.areaShape!=='burst'||region.shapes.length!==1||shape?.type!=='circle'||Math.abs(shape.radius-scene.grid.size*15/scene.grid.distance)>1)return;
   const source=await fromUuid(origin),binding=activationOf(source);
   const item=rewardKey(source)==='hairpin'?source:binding?.operation==='storm'?binding.reward:null;
-  if(!item)return;
-  const result=await attempt(item,'storm',{position:{x:shape.x,y:shape.y}});
+  if(!item?.actor?.isOwner||canvas?.scene!==scene)return;
+  const position={x:shape.x,y:shape.y},radius=shape.radius;
+  const choice=await showNativeChoice({title:'花瓣风暴',prompt:'保留模板量距，或在此处启动风暴并消耗今日次数。',cancel:'preview',
+   choices:[{value:'preview',label:'仅放模板'},{value:'activate',label:'启动并消耗今日次数'}]});
+  const current=region.shapes?.[0];
+  if(choice!=='activate'||canvas?.scene!==scene||scene.regions.get(region.id)!==region||region.shapes.length!==1||current?.type!=='circle'||current.x!==position.x||current.y!==position.y||current.radius!==radius)return;
+  const result=await attempt(item,'storm',{position});
   if(result?.status==='done')await region.delete();
  }
  function frequencyOf(item,operation) {
@@ -297,14 +329,7 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
    if(frequency&&(current?.max!==frequency.max||current.per!==frequency.per||current.value!==frequency.value))await action.update({'system.frequency':frequency},synced);
   }
  }
- /** The scarf's haunt bonus follows an encounter that includes a haunt. */
- async function haunted(combat,on) {
-  if(!active())return;
-  const actors=[...new Set(values(combat?.combatants).map(combatant=>combatant.actor).filter(Boolean))];
-  if(on&&!actors.some(actor=>actor.traits?.has?.('haunt')))return;
-  for(const actor of actors)for(const scarf of values(actor.items).filter(item=>rewardKey(item)==='scarf'&&(!on||usableReward(item))))
-   if((actor.rollOptions?.all?.[HAUNT]===true)!==on)await actor.toggleRollOption('all',HAUNT,scarf.id,on);
- }
+
  async function reconcile(actor) {
   index(actor);if(!active())return;
   await fan.reconcile(actor);await areas.reconcile(actor);
@@ -339,8 +364,8 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
   on('deleteChatMessage',message=>fan.recordDeleted(message));
   on('renderChatMessageHTML',(message,html)=>{
    if(message.isRoll||message.rolls?.length)return;
-   const binding=activationOf(message.item);
-   if(binding)controls(binding.reward,html?.[0]??html,binding.operation);else controls(message.item,html?.[0]??html);
+   const item=message.item,binding=activationOf(item);
+   if(binding)controls(binding.reward,html?.[0]??html,binding.operation);else controls(item,html?.[0]??html);
   });
   for(const event of ['renderItemSheetPF2e','renderItemSheetV2'])on(event,(app,html)=>controls(app.item??app.document,html?.[0]??html));
   on('createRegion',(region,_options,userId)=>placed(region,userId));
@@ -364,9 +389,7 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
    await quiet(()=>media.deleted(item));if(cosmeticChange(item))await quiet(()=>media.reconcile(item.actor));
   });
   for(const event of ['updateWorldTime','updateCombat','deleteCombat'])on(event,async()=>{refreshControls();if(active())for(const actor of tracked.values())await reconcile(actor);});
-  on('updateCombat',async(combat,changes)=>{if(changes?.round===1)await haunted(combat,true);});
-  on('createCombatant',async combatant=>{if(combatant.parent?.started&&combatant.actor?.traits?.has?.('haunt'))await haunted(combatant.parent,true);});
-  on('deleteCombat',combat=>haunted(combat,false));
+
   on('pf2e.restForTheNight',async actor=>{
    if(active()||!game.users.activeGM)await resetDaily(actor,game.user);
    else {const response=await socket.executeAsUser('pilgrim-rest',game.users.activeGM.id,{actorUuid:actor.uuid});if(!response.ok)throw new PilgrimError(response.error);}

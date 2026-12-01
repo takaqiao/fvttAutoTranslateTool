@@ -1,4 +1,5 @@
 import {MODULE_ID} from './rules.mjs';
+import {UserFacingError} from './errors.mjs';
 export const SALUBRIOUS_SOURCE='Compendium.pf2e.feats-srd.Item.Qg5M34t95rtT0sOp';
 export const TREAT_WOUNDS_SOURCE='Compendium.pf2e.actionspf2e.Item.1kGNdIIhuglAjIp9';
 export const TREAT_WOUNDS_IMMUNITY='Compendium.pf2e.feat-effects.Item.Lb4q2bBAgxamtix5';
@@ -7,11 +8,12 @@ export const values=collection=>Array.from(collection?.values?.()??collection??[
 export const kissState=doc=>doc?.flags?.[MODULE_ID]?.salubriousKiss??{};
 export const salubriousFeat=actor=>values(actor?.items).find(i=>i.type==='feat'&&sourceId(i)===SALUBRIOUS_SOURCE&&!i.suppressed&&!i.isSuppressed&&!i.system?.suppressed);
 const unsupported=new Set(['risky-surgery','mortal-healing','magic-hands','medic-dedication','continual-recovery','ward-medic']);
+export const unsupportedTreatmentFeat=actor=>values(actor.items).find(item=>item.type==='feat'&&!item.suppressed&&!item.isSuppressed&&!item.system?.suppressed&&unsupported.has(item.slug??item.system?.slug));
 export function treatmentTiers(actor,{rankPolicy='selected-skill'}={}){
- if(!salubriousFeat(actor))throw Error('没有当前仙露三吻专长。');
+ if(!salubriousFeat(actor))throw new UserFacingError('没有当前仙露三吻专长。');
  if(!['selected-skill','medicine-high-dc'].includes(rankPolicy))throw Error('Unknown treatment rank policy');
- const rank=actor.skills?.occultism?.rank;if(!Number.isInteger(rank)||rank<1||rank>4||actor.skills.occultism.proficient===false)throw Error('Occultism 必须至少受训。');
- const extra=values(actor.items).find(i=>i.type==='feat'&&unsupported.has(i.slug??i.system?.slug));if(extra)throw Error('此医疗变体尚未接入隔离草稿：'+(extra.slug??extra.system.slug));
+ const rank=actor.skills?.occultism?.rank;if(!Number.isInteger(rank)||rank<1||rank>4||actor.skills.occultism.proficient===false)throw new UserFacingError('Occultism 必须至少受训。');
+ const extra=unsupportedTreatmentFeat(actor);if(extra)throw new UserFacingError('请手动处理医疗专长「'+(extra.name??extra.slug??extra.system.slug)+'」与仙露三吻的组合。');
  // PF2e treat() uses the selected skill rank. The stricter optional table
  // ruling changes only high DC eligibility, never the actual Occultism roll.
  const maximum=rankPolicy==='selected-skill'?rank:Math.min(rank,Math.max(1,actor.skills?.medicine?.rank??0));

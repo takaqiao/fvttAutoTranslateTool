@@ -1,10 +1,11 @@
 import {MODULE_ID} from './rules.mjs';
 import {getSourceId,isActiveGM} from './native-context.mjs';
 import {SerialActions} from './runtime.mjs';
-import {FORTRESS_RULE_COMPAT_WORLDS,BOB2_AUTOMATION_WORLDS} from './world-gates.mjs';
+import {FORTRESS_RULE_COMPAT_WORLDS,FORTRESS_SPELL_RULE_WORLDS,BOB2_AUTOMATION_WORLDS} from './world-gates.mjs';
 
 const ALBATROSS='FTGjyYBZJ4JCpTZw',HANDS='fzUfZcstmQZGGwcJ';
 const OVERTURE='Compendium.pf2e.spell-effects.Item.ITErgFRfydm1xmnW';
+export const ALBATROSS_CURSE_SOURCE='Compendium.pf2e.spells-srd.Item.93SjFTGJUTTmAt6j';
 const values=collection=>Array.from(collection?.values?.()??collection??[]);
 const copy=value=>structuredClone(value),equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const sourceGroup=(group,id,source)=>group?.uuid===id&&group.source?.length===1&&group.source[0]===source;
@@ -16,10 +17,10 @@ export const fortressRuleCompatibilityEnabled=game=>FORTRESS_RULE_COMPAT_WORLDS.
  * upstream branches; custom predicates and enabled/disabled state survive. */
 export function buildFortressPatreonRepairs(original,{game}={}){
  const rules=copy(original),changes=[],patreon=game?.modules?.get('patreon-v3');
- if(!fortressRuleCompatibilityEnabled(game)||BOB2_AUTOMATION_WORLDS.has(game?.world?.id)||patreon?.active!==true)return {rules,changes};
+ if(game?.system?.id!=='pf2e'||!FORTRESS_SPELL_RULE_WORLDS.has(game.world?.id)||patreon?.active!==true)return {rules,changes};
  const change=(object,key,after,path,reason)=>{const before=copy(object[key]);object[key]=copy(after);changes.push({path,before,after:copy(after),reason})};
  const albatross=rules?.[ALBATROSS];
- if(sourceGroup(albatross,ALBATROSS,'Compendium.pf2e.spells-srd.Item.93SjFTGJUTTmAt6j')&&Array.isArray(albatross.complexRules)){
+ if(sourceGroup(albatross,ALBATROSS,ALBATROSS_CURSE_SOURCE)&&Array.isArray(albatross.complexRules)){
   const candidates=albatross.complexRules.map((rule,index)=>({rule,index})).filter(({rule})=>{
    const value=rule.values?.[0];
    return rule.type==='complex'&&rule.triggerType==='saving-throw'&&rule.target==='SelfEffect'&&includesAll(rule.predicate,['origin:item:albatross-curse','outcome:criticalFailure'])&&rule.values?.length===1&&equal(value?.conditions,[])&&equal(value?.effects,['Compendium.patreon-v3.effects.Item.xTHKw0VHuqu6SI93'])&&value.duration?.unit==='hours'&&Object.keys(value.duration).length===1;
@@ -34,7 +35,7 @@ export function buildFortressPatreonRepairs(original,{game}={}){
   const candidates=hands.baseRules.map((rule,index)=>({rule,index})).filter(({rule})=>rule.type==='base'&&rule.triggerType==='saving-throw'&&rule.target==='TargetEffect'&&rule.value==='Compendium.pf2e.spell-effects.Item.JhihziXQuoteftdd'&&includesAll(rule.predicate,['outcome:criticalFailure','item:slug:lay-on-hands','self:trait:undead'])&&rule.predicate.filter(p=>typeof p==='string'&&p.startsWith('outcome:')).length===1);
   if(candidates.length===1){
    const {rule,index}=candidates[0],path=`${HANDS}.baseRules.${index}`;
-   change(rule,'value','Compendium.pf2e.spell-effects.Item.lyLMiauxIVUM3oF1',`${path}.value`,'圣疗使用现行统一AC效果；原生受术者self:mode:undead把+2调整为-2。');
+   change(rule,'value','Compendium.pf2e.spell-effects.Item.lyLMiauxIVUM3oF1',`${path}.value`,'圣疗使用现行统一AC效果；受术者self:mode:undead把+2调整为-2。');
    change(rule,'target','SelfEffect',`${path}.target`,'圣疗豁免后的减值给予实际进行豁免的不死生物，不读取当前选中目标。');
    change(rule,'predicate',rule.predicate.map(p=>p==='outcome:criticalFailure'?{or:['outcome:failure','outcome:criticalFailure']}:p),`${path}.predicate`,'圣疗不死分支的普通失败和大失败均施加一轮AC减值。');
   }

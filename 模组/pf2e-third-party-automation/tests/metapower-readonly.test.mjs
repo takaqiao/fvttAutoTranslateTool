@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {submitDialog} from './eldamon-dialog-fixture.mjs';
 import {createMetapowerProvider} from '../scripts/metapower/provider.mjs';
 import {METAPOWER_SOURCES} from '../scripts/metapower/rules.mjs';
 import {MODULE_ID as ID,ledgerState} from '../scripts/metapower/lifecycle.mjs';
 
 async function fixture(t,options={}){
  const previousConfig=globalThis.CONFIG,previousFoundry=globalThis.foundry;
- globalThis.CONFIG={Actor:{sheetClasses:{character:{}}},Dice:{rolls:[class DamageRoll{}]}};
+ globalThis.CONFIG={Actor:{sheetClasses:{character:{}}},Dice:{rolls:options.diceClasses??[class DamageRoll{toMessage(){} alter(){}}]}};
  t.after(()=>{if(previousConfig===undefined)delete globalThis.CONFIG;else globalThis.CONFIG=previousConfig;if(previousFoundry===undefined)delete globalThis.foundry;else globalThis.foundry=previousFoundry});
  const clones=[],nativeClone=globalThis.structuredClone;
  t.mock.method(globalThis,'structuredClone',value=>{clones.push(value);return nativeClone(value)});
@@ -30,7 +31,7 @@ async function fixture(t,options={}){
  }
  function reset(){clones.length=0;counts.reads=counts.writes=counts.nativeCalls=0;requests.length=0;errors.length=0}
  reset();
- return {actor,game,gm,owner,documents,provider,buttons,counts,clones,errors,requests,wrappers,populate,reset,setRoute(value){route=value},render(){for(const callback of hooks.get('renderActorSheetPF2e'))callback({actor,isEditable:true},root)},button(name){return buttons.find(button=>button.className===name)}};
+ return {actor,game,gm,owner,documents,provider,hooks,buttons,counts,clones,errors,requests,wrappers,populate,reset,setRoute(value){route=value},render(){for(const callback of hooks.get('renderActorSheetPF2e'))callback({actor,isEditable:true},root)},button(name){return buttons.find(button=>button.className===name)}};
 }
 
 test('registered sheet render reads receipts once without cloning the ledger',async t=>{
@@ -59,7 +60,7 @@ test('malformed pending JSON remains an isolated render snapshot and missing rec
 
 for(const mode of ['idle','armed','pending'])test(`registered legacy alias checks ${mode} flags without cloning any ledger`,async t=>{
  const f=await fixture(t),state=f.populate(1024,{armed:mode==='armed'?{nonce:'armed'}:null,pending:mode==='pending'?'pending':null}),input={actors:[f.actor],callback(){}};
- if(mode==='idle')assert.equal(f.game.pf2e.actions.balance(input),input);else assert.throws(()=>f.game.pf2e.actions.balance(input),/旧式|原生动作/);
+ if(mode==='idle')assert.equal(f.game.pf2e.actions.balance(input),input);else if(mode==='armed')assert.equal(await f.game.pf2e.actions.balance(input),null);else assert.throws(()=>f.game.pf2e.actions.balance(input),/动作正在处理/);
  assert.equal(f.clones.filter(value=>value===state).length,0);assert.equal(f.counts.reads,0);assert.equal(f.counts.nativeCalls,mode==='idle'?1:0);assert.equal(f.counts.writes,0);
 });
 
@@ -74,10 +75,19 @@ for(const malformed of [false,true])test(`native selection freezes only armed ki
  let release,choicesSeen,kindSeen;
  const f=await fixture(t,{selectChoice:question=>{choicesSeen=question.choices;return new Promise(resolve=>{release=resolve})},beforeChannel:async({kind,selection})=>{kindSeen=kind;return selection}}),kind=malformed?{nested:{value:'old'}}:'siphoning',state=f.populate(1024,{armed:{kind}});
  const item={id:'power',uuid:'Actor.a.Item.power',actor:f.actor,type:'action',name:'Electric Surge',sourceId:'Compendium.battlezoo-eldamon-pf2e.powers.Item.hQOa1yaP9C6wajNn',system:{traits:{value:['electricity']}}};f.actor.items.set(item.id,item);
+ f.actor.items.set('charge',{sourceId:'Compendium.battlezoo-eldamon-pf2e.conditions.Item.Bi2aHykg6CZrQCnR',system:{badge:{value:1}}});
  const observed=f.provider.observe({actor:f.actor,item},async()=> 'native');assert.ok(choicesSeen);
  if(malformed)kind.nested.value='changed';else state.armed.kind='widen';release(JSON.stringify({discharge:false}));assert.equal(await observed,'native');
  assert.deepEqual(kindSeen,malformed?{nested:{value:'old'}}:'siphoning');if(malformed)assert.notEqual(kindSeen,kind);
  assert.equal(f.clones.filter(value=>value===state).length,0);assert.equal(f.counts.reads,0);assert.equal(f.counts.writes,0);
+});
+
+test('closing the branch choice enters no native action and writes nothing',async t=>{
+ const asked=[],f=await fixture(t,{selectChoice:async question=>{asked.push([question.title,question.prompt]);return null;}});f.populate(8,{armed:{kind:'siphoning'}});
+ const item={id:'power',uuid:'Actor.a.Item.power',actor:f.actor,type:'action',name:'Electric Surge',sourceId:'Compendium.battlezoo-eldamon-pf2e.powers.Item.hQOa1yaP9C6wajNn',system:{traits:{value:['electricity']}}};f.actor.items.set(item.id,item);
+ f.actor.items.set('charge',{sourceId:'Compendium.battlezoo-eldamon-pf2e.conditions.Item.Bi2aHykg6CZrQCnR',system:{badge:{value:1}}});
+ let native=0;assert.equal(await f.provider.observe({actor:f.actor,item},async()=>{native++;return 'native';}),null);
+ assert.deepEqual(asked,[['Electric Surge','选择本次使用的分支']]);assert.equal(native,0);assert.equal(f.counts.writes,0);assert.deepEqual(f.requests,[]);
 });
 
 test('ledgerState remains a full independent snapshot for mutations',()=>{
@@ -122,4 +132,49 @@ test('registered DamageRoll wrapper reads only original target and preserves one
  assert.equal(await wrapper.call(roll,native,d.data,{}),'original-card');assert.equal(await wrapper.call(roll,native,d.data,{}),'original-card');assert.equal(conversions,1);assert.equal(nativeCalls,2);assert.equal(roll.options[ID].metapowerShotFailure.nonce,'selected');
  assert.equal(f.clones.filter(value=>value===state).length,0);assert.equal(f.counts.reads,0);assert.equal(f.counts.writes,0);
  d.receipt.selection.targetUuids[0]='Scene.s.Token.changed';await assert.rejects(wrapper.call(roll,native,d.data,{}),/目标/);assert.equal(conversions,1);assert.equal(nativeCalls,2);
+});
+
+test('a second user sees the Electric Shot half instruction and only the permitted target name',async t=>{
+ const f=await fixture(t),state=f.populate(0),d=damageFixture(f,state);
+ const scene={tokens:new Map([['t',{...d.token,name:'Hidden opponent',playersCanSeeName:false}]])};f.game.scenes.set('s',scene);f.game.pf2e.settings={tokens:{nameVisibility:true}};
+ const data={isContentVisible:true,rolls:[d.damage],flags:{}},render=f.hooks.get('renderChatMessageHTML').at(-1);
+ function note(){const notes=[],root={querySelector:()=>null,ownerDocument:{createElement:()=>({dataset:{}})},append:x=>notes.push(x)};render(data,root);return notes[0]?.textContent;}
+ f.game.user=f.owner;assert.match(note(),/^目标.*已计失败半伤，按全额应用/);f.game.user=f.gm;assert.match(note(),/^Hidden opponent/);
+ data.isContentVisible=false;assert.equal(note(),undefined);
+});
+
+for(const [label,classes] of [['missing class',[]],['missing toMessage',[class DamageRoll {alter(){}}]]]){
+ test(`missing damage publication (${label}) keeps native action, check and receipt controls registered`,async t=>{
+  const f=await fixture(t,{diceClasses:classes});
+  assert.ok(f.wrappers.has('CONFIG.ChatMessage.documentClass.createDocuments'));
+  assert.ok(f.hooks.has('renderActorSheetPF2e'));assert.ok(f.hooks.has('renderChatMessageHTML'));
+  assert.ok(![...f.wrappers.keys()].some(p=>p.includes('Dice.rolls')));
+  const context={type:'attack-roll'};assert.equal(await f.provider.interceptCheck((_check,c)=>c,{},context),context);
+  const input={actors:[f.actor]};assert.equal(f.game.pf2e.actions.balance(input),input);
+ });
+}
+
+test('damage input cancels Reactive Chain before any action or payment and keeps a positive confirmation',async t=>{
+ const f=await fixture(t),item={id:'reaction',uuid:'Actor.a.Item.reaction',actor:f.actor,type:'action',name:'Chain',sourceId:'Compendium.battlezoo-eldamon-pf2e.powers.Item.fzV5Ly3a9nEsfcAJ',system:{traits:{value:['electricity']}}};
+ f.actor.items.set(item.id,item);
+ const use=()=>f.provider.observe({actor:f.actor,item},()=>{f.counts.nativeCalls++;return 'native'});
+ for(const [action,value]of [['cancel','12'],['close','12'],['use',''],['use','0'],['use','2.5']]){
+  globalThis.foundry.applications.api.DialogV2.wait=submitDialog(action,'triggerDamage',value);
+  assert.equal(await use(),null);assert.equal(f.counts.nativeCalls,0);assert.deepEqual(f.requests,[]);assert.deepEqual(f.errors,[]);
+ }
+ globalThis.foundry.applications.api.DialogV2.wait=submitDialog('use','triggerDamage','12');
+ assert.equal(await use(),'native');assert.equal(f.requests[0].payload.selection.triggerDamage,12);assert.equal(f.counts.nativeCalls,1);
+});
+
+test('recovery dialog runs only its explicit retry or GM acknowledgement',async t=>{
+ const f=await fixture(t),state=f.populate(0);
+ state.receipts.original={nonce:'original',status:'committed',delivery:{status:'pending'}};f.render();
+ const button=f.button('metapower-delivery-recovery');
+ for(const action of ['cancel','close','retry','manual']){
+  f.reset();globalThis.foundry.applications.api.DialogV2.wait=submitDialog({retry:'choice-0',manual:'choice-1'}[action]??action);
+  await button.click();
+  const expected=action==='retry'?['metapower:deliver']:action==='manual'?['metapower:ack-delivery']:[];
+  assert.deepEqual(f.requests.map(r=>r.name),expected);assert.deepEqual(f.errors,[]);assert.equal(f.counts.nativeCalls,0);
+  if(action==='manual')assert.equal(f.requests[0].payload.confirmation,'gm-manual-effects-settled');
+ }
 });

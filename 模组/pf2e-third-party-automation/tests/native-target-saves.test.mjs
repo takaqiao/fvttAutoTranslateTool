@@ -137,3 +137,27 @@ test('the actual PF2e saving-throw branch pins the roller token and foreign orig
  const rankExpression=source.match(/lete=c\?\.isOfType\(`spell`\)\?2\*c\.rank:c\?\.isOfType\(`physical`\)\?c\.level:f\?\.level\?\?m\.level/);assert.ok(rankExpression,'native incapacitation reads the reconstructed spell rank');
  const actualLevel=new Function('c','f','m',`${rankExpression[0].replace('lete=','let e=')};return e;`);assert.equal(actualLevel({rank:8,isOfType:type=>type==='spell'},null,{level:10}),16);
 });
+
+function paidBooming(f){
+ for(const {source,sourceActor,item}of f.realms){
+  item.sourceId='Compendium.pf2e.spells-srd.Item.DNvfKfDSs9DstDfT';
+  source.flags[ID]={spellCombinationUse:{kind:'booming',state:'started'},nativeCast:{id:'paid',actorUuid:sourceActor.uuid,itemUuid:item.uuid,userId:f.caster.id}};
+  sourceActor.flags={[ID]:{nativeCasts:[{id:'paid',state:'used',messageId:source.id,itemUuid:item.uuid,userId:f.caster.id}]}};
+ }
+ f.request.statistic='will';f.request.overlayIds=[];
+}
+
+test('Booming Blast takes each target player’s Will save from its own paid cast card',()=>setup({},async f=>{
+ paidBooming(f);const result=await f.run();await settled();
+ assert.equal(result.check.author.id,f.player.id);assert.equal(result.check.flags.pf2e.context.options.includes('check:statistic:will'),true);
+ assert.equal(f.calls.dice,1);assert.equal(f.state().status,'done');assert.equal((await f.run()).messageId,result.messageId);assert.equal(f.calls.dice,1);
+}));
+for(const changed of ['payment','origin','activity'])test('Booming Blast keeps the original '+changed+' binding for its area save',()=>setup({},async f=>{
+ paidBooming(f);
+ for(const r of f.realms){
+  if(changed==='payment')r.sourceActor.flags[ID].nativeCasts[0].messageId='different';
+  if(changed==='origin')r.item.sourceId='Compendium.external.Item.other';
+  if(changed==='activity')r.source.flags[ID].spellCombinationUse.kind='swipe';
+ }
+ await assert.rejects(f.run(),/改变/);assert.equal(f.calls.dice,0);
+}));

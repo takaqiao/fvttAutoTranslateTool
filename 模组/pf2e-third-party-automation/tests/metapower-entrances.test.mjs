@@ -34,11 +34,13 @@ test('validated original activity continuation is not admitted as a new action',
  api.installActionEntrances({game,eligible:()=>true,continuation:(_actor,value)=>value===marker,observe:()=>{admissions++;throw Error('not a new action')}});
  assert.equal(await variant.use({actors:[actor],'pf2e-third-party-automation':{metapowerContinuation:marker}}),'native');assert.equal(admissions,0);
 });
-test('legacy callback-only aliases cannot silently cross an armed activation',()=>{
- const actor={uuid:'a'},callback=()=>{},nativeCalls=[],actions={balance:options=>{nativeCalls.push(options);return undefined}},game={pf2e:{actions},user:{getActiveTokens:()=>[{actor}]}};let armed=true;
- api.installLegacyActionBoundary({game,blocked:a=>a===actor&&armed,onError:()=>{}});
- assert.throws(()=>actions.balance({actors:[actor],callback}),/legacy|原生动作/i);assert.equal(nativeCalls.length,0);
- armed=false;const options={actors:[actor],callback};assert.equal(actions.balance(options),undefined);assert.equal(nativeCalls[0],options);
+test('legacy aliases keep the callback and clear only the chosen activation before invoking native',async()=>{
+ const actor={uuid:'a'},callback=()=>{},options={actors:[actor],callback},calls=[],actions={balance:input=>{calls.push(input);return 'native'}},game={pf2e:{actions},user:{}};
+ let choice='cancel',armed={nonce:'activation'};
+ api.installLegacyActionBoundary({game,blocked:()=>({armed}),decide:async()=>choice,clear:async(a,{activationNonce})=>{assert.equal(a,actor);assert.equal(activationNonce,armed.nonce);armed=null;}});
+ assert.equal(await actions.balance(options),null);assert.equal(calls.length,0);assert.ok(armed);
+ choice='clear';assert.equal(await actions.balance(options),'native');assert.equal(calls[0],options);assert.equal(armed,null);
+ assert.equal(actions.balance(options),'native');assert.equal(calls.length,2);
 });
 test('supported source rows receive an idempotent native Use control without changing item resources',()=>{
  const added=[],items=[{id:'w'},{id:'medic'},{id:'unrelated'}],rows=items.map(item=>({dataset:{itemId:item.id},querySelector:selector=>selector.includes('use-action')?(added.find(b=>b.item===item.id)??null):{append:button=>added.push({...button,item:item.id})}}));

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createScareToDeath} from '../scripts/scare-to-death.mjs';
-import {SCARE_SOURCE} from '../scripts/scare-to-death-rules.mjs';
+import {SCARE_SOURCE,scareSensePair} from '../scripts/scare-to-death-rules.mjs';
+import {createScareDeathReview} from '../scripts/scare-to-death-review.mjs';
 import {MODULE_ID as ID} from '../scripts/rules.mjs';
 
 function assign(document, changes) {
@@ -11,7 +12,7 @@ function assign(document, changes) {
     current[keys.at(-1)] = structuredClone(value);
   }
 }
-function fixture({change, phase = 'claim', duplicates = false} = {}) {
+function fixture({change, phase = 'claim', duplicates = false, degrees = [2], sense=()=>({originSensesTarget:true,targetSensesOrigin:true,targetHearsOrigin:true}), choose} = {}) {
   const gm = {id: 'gm', isGM: true, active: true}, user = {id: 'owner', active: true}, saver = {id: 'saver', active: true};
   const users = Object.assign(new Map([gm, user, saver].map(user => [user.id, user])), {activeGM: gm});
   const writes = []; let changed = false, rolls = 0;
@@ -33,13 +34,118 @@ function fixture({change, phase = 'claim', duplicates = false} = {}) {
   const fromUuid = async uuid => uuid === target.uuid ? target : null;
   const executor = {async roll(claim) {
     rolls++;
-    const card = {id: 'original-check', author: user, actor, isCheckRoll: true, speaker: {actor: actor.id, scene: scene.id, token: origin.id}, rolls: [{_evaluated: true, total: 25, options: {degreeOfSuccess: 2}, toJSON: () => ({evaluated: true})}], flags: {pf2e: {origin: {actor: actor.uuid, uuid: item.uuid}, context: {origin: {actor: actor.uuid, token: origin.uuid}, target: {actor: claim.targetActorUuid, token: target.uuid}, type: 'skill-check', action: 'scare-to-death', dc: {slug: 'will', value: 20}, options: [`${ID}:scare:${claim.nonce}:intimidation`, 'item:trait:incapacitation'], outcome: 'success'}}}};
+    const save=rolls===2,degree=degrees[rolls-1],roller=save?original:actor,stage=save?'fortitude':'intimidation';
+    const card = {id: save?'original-save':'original-check', author: save?saver:user, actor:roller, isCheckRoll: true, speaker: {actor: roller.id, scene: scene.id, token: save?target.id:origin.id}, rolls: [{_evaluated: true, total: 25, options: {degreeOfSuccess: degree}, toJSON: () => ({evaluated: true})}], flags: {pf2e: {origin: {actor: actor.uuid, uuid: item.uuid}, context: {origin: {actor: actor.uuid, token: origin.uuid}, target: {actor: claim.targetActorUuid, token: target.uuid}, type: save?'saving-throw':'skill-check', action: 'scare-to-death', dc: {slug: save?'intimidation':'will', value: 20}, options: [`${ID}:scare:${claim.nonce}:${stage}`, 'item:trait:incapacitation'], outcome: ['criticalFailure','failure','success','criticalSuccess'][degree]}}}};
     game.messages.set(card.id, card); return card;
   }};
-  const provider = createScareToDeath({game, fromUuid, executor, sense: () => ({originSensesTarget: true, targetSensesOrigin: true, targetHearsOrigin: true}), makeEffect: data => data});
+  game.pf2e={settings:{iwr:true}};
+  const provider = createScareToDeath({game, fromUuid, executor, sense, choose, makeEffect: data => ({...data,getRollOptions:()=>data.system.traits.value.map(trait=>'item:trait:'+trait)})});
   const run = () => provider.executeUsage({actor, item, message: usage, user, action: 'scare-to-death'});
   return {...context, usage, provider, run, writes, rolls: () => rolls};
 }
+
+test('unresolved senses go only to the GM and their hearing ruling determines the owner penalty',async()=>{
+ let question;
+ const f=fixture({sense:scareSensePair,choose:async request=>{question=request;return 'unheard'}});
+ await f.run();
+ assert.equal(question.user,f.gm);
+ assert.equal(f.usage.flags[ID].scare.claim.penalty,-4);
+ assert.equal(f.rolls(),1);
+});
+
+test('declining mutual perception leaves both the native check and temporary immunity unused',async()=>{
+ const asked=[],f=fixture({sense:scareSensePair,choose:async request=>{asked.push([request.title,request.cancel]);return null;}});
+ assert.deepEqual(await f.run(),{status:'cancelled',result:'已取消肝胆俱裂。'});
+ assert.deepEqual(asked,[['肝胆俱裂','stop']]);
+ assert.equal(f.rolls(),0);assert.equal(f.original.items.size,0);assert.deepEqual(f.writes,[]);assert.equal(f.usage.flags[ID]?.scare,undefined);
+});
+test('public sound collisions confirm hearing; blocked sound leaves the other senses undecided',()=>{
+ const level={},scene={levels:new Map([['ground',level]])};
+ const token=x=>({parent:scene,level:'ground',object:{center:{x,y:0},distanceTo:()=>5},actor:{emitsSound:true,hasCondition:()=>false}});
+ const origin=token(0),target=token(5);
+ const CONFIG={Canvas:{polygonBackends:{sound:{testCollision:(a,_b,options)=>{assert.equal(options.level,level);return a.x===5;}}}}};
+ const canvas={get visibility(){assert.fail('unrelated scene visibility was read');}};
+ assert.deepEqual(scareSensePair(origin,target,{canvas,CONFIG}),{originSensesTarget:true,targetSensesOrigin:null,targetHearsOrigin:false});
+});
+
+async function deathFixture(t,options={}){
+ const f=fixture({degrees:[3,0]});
+ f.original.attributes={immunities:options.deathImmune?[{type:'death-effects',test:opts=>opts.has('item:trait:death')}]:[]};
+ f.original.isImmuneTo=()=>options.fearImmune===true;
+ f.usage.whisper=options.whisper??[f.gm.id];
+ const otherGM={id:'other',isGM:true,active:true};f.game.users.set(otherGM.id,otherGM);
+ const privateNotes=[],changes=[],choices=[];
+ f.original.statuses=new Set();
+ f.original.toggleStatusEffect=async(_status,{active})=>{changes.push(['dead',active]);if(active)f.original.statuses.add('dead');else f.original.statuses.delete('dead');};
+ const combat={id:'battle',combatants:new Map()};f.game.combats=new Map([[combat.id,combat]]);
+ const combatant=f.target.combatant={id:'t',uuid:'Combat.battle.Combatant.t',parent:combat,token:f.target,actor:f.original,defeated:false,async update({defeated}){changes.push(['defeated',defeated]);this.defeated=defeated;}};
+ combat.combatants.set(combatant.id,combatant);
+ const chat=globalThis.ChatMessage;
+ globalThis.ChatMessage={create:async data=>{
+  const note={...structuredClone(data),id:'review',author:f.gm,async update(changes){assign(this,changes);}};
+  f.game.messages.set(note.id,note);privateNotes.push(note);return note;
+ }};
+ t.after(()=>{globalThis.ChatMessage=chat;});
+ await f.run();
+ const death=createScareDeathReview({game:f.game,fromUuid:async()=>f.scene.tokens.get(f.target.id),choose:async()=>choices.shift()?.()});
+ death.register(()=>{});
+ const note=privateNotes[0];
+ return {...f,note,death,choices,changes,combatant,edit:revision=>death.edit(f.usage,note,revision)};
+}
+
+test('a lethal save records narrow GM evidence, then allows separate and repeat-safe marker corrections',async t=>{
+ const f=await deathFixture(t);
+ assert.equal(f.rolls(),2);assert.deepEqual(f.changes,[]);
+ assert.deepEqual(f.note.whisper,[f.gm.id]);assert.equal(f.original.items.size,1);
+ for(const key of ['result','deathImmune','fortitudeDegree','checkDegree'])assert.equal(key in f.usage.flags[ID].scare.claim,false);
+ const dom=()=>({dataset:{},children:[],append(child){this.children.push(child);},addEventListener(type,fn){this['on'+type]=fn;},querySelector(){return null;},ownerDocument:{createElement:()=>dom()}});
+ const root=dom(); f.death.render(f.usage,root); assert.match(root.children[0].textContent,/威吓大成功.*强韧大失败/);
+ assert.doesNotMatch(f.note.content,/@UUID|ChatMessage\./);
+ const noteRoot=dom();f.death.render(f.note,noteRoot);
+ const [link]=noteRoot.children;assert.equal(link.className,'message-buttons tpa-card-buttons');assert.equal(link.children[0].textContent,'查看专长卡');
+ const scrolled=[],ui=globalThis.ui;t.after(()=>{globalThis.ui=ui;});
+ globalThis.ui={chat:{rendered:true,activate(){},element:{querySelectorAll:()=>[{dataset:{messageId:f.usage.id},scrollIntoView:options=>scrolled.push(options)}]}}};
+ Object.assign(f.usage,{visible:true,isContentVisible:true});
+ assert.equal(await link.children[0].onclick(),true);assert.equal(scrolled.length,1);
+ f.choices.push(()=>({dead:true,defeated:true}));
+ await Promise.all([f.edit(0),assert.rejects(f.edit(0),/变化/)]);
+ assert.deepEqual(f.changes,[['dead',true],['defeated',true]]);
+ f.choices.push(()=>({dead:false,defeated:true}));await f.edit(2);
+ assert.deepEqual(f.changes,[['dead',true],['defeated',true],['dead',false]]);
+ await f.run();assert.equal(f.rolls(),2);assert.equal(f.original.items.size,1);
+ f.game.user=f.user;const hidden=dom();f.death.render(f.usage,hidden);assert.equal(hidden.children.length,0);
+});
+test('GM may keep markers unchanged; relinking during correction prevents both writes',async t=>{
+ const f=await deathFixture(t);
+ f.choices.push(()=>({keep:true}));await f.edit(0);assert.deepEqual(f.changes,[]);
+ f.choices.push(()=>{f.target.actor=f.replacement;return {dead:true,defeated:true};});
+ await assert.rejects(f.edit(1),/变化/);assert.deepEqual(f.changes,[]);
+});
+test('a partially written death marker is read back on correction without replaying it',async t=>{
+ const f=await deathFixture(t);
+ const update=f.combatant.update;f.combatant.update=async()=>{throw Error('disconnected');};
+ f.choices.push(()=>({dead:true,defeated:true}));await assert.rejects(f.edit(0),/disconnected/);
+ assert.deepEqual(f.changes,[['dead',true]]);assert.equal(f.note.flags[ID].scare.deathReview.status,'updating');
+ f.combatant.update=update;f.choices.push(()=>({dead:true,defeated:true}));await f.edit(1);
+ assert.deepEqual(f.changes,[['dead',true],['defeated',true]]);
+});
+test('replacement encounter combatants are never marked by an earlier death result',async t=>{
+ const f=await deathFixture(t);
+ const combat=f.combatant.parent;
+ f.target.combatant={...f.combatant,id:'replacement',uuid:'Combat.battle.Combatant.replacement'};
+ combat.combatants.delete(f.combatant.id);combat.combatants.set('replacement',f.target.combatant);
+ f.choices.push(()=>({dead:true}));await f.edit(0);
+ assert.deepEqual(f.changes,[['dead',true]]);assert.equal(f.target.combatant.defeated,false);
+});
+test('a changed native roll cannot authorize later GM marker edits',async t=>{
+ const f=await deathFixture(t);
+ f.game.messages.get('original-save').rolls[0].total++;
+ await assert.rejects(f.edit(0),/专长卡/);assert.deepEqual(f.changes,[]);
+});
+for(const [name,options,rolls] of [['fear immunity',{fearImmune:true},1],['death immunity',{deathImmune:true},2],['author-only origin',{whisper:['owner']},2]])test(name+' preserves immunity without creating a death review for unauthorized application',async t=>{
+ const f=await deathFixture(t,options);
+ assert.equal(f.rolls(),rolls);assert.equal(f.original.items.size,1);assert.equal(f.note,undefined);assert.deepEqual(f.changes,[]);
+});
 
 const changes = {
   relink: ({target, replacement}) => {target.actor = replacement;},

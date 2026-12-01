@@ -23,8 +23,8 @@ const stampEqual=(a,b)=>!!a&&!!b&&['schema','nonce','userId','actorUuid','checkI
  * No wrapper registration, additional HP writes, healing computation or IWR.
  * The input capability is private to the exact params and contextual receiver;
  * its final assertion validates the actual native params after provider awaits. */
-export function createSalubriousDamageGuard({game,messagePrivacy,getRollContext=()=>null,DamageRoll,isExplorationContext=()=>false,runExclusive=(key,operation)=>queue.run(key,operation)}={}){
- const grants=new WeakMap(),issued=new Set(),protectedIds=new Set(),explorationGrants=new WeakMap();
+export function createSalubriousDamageGuard({game,messagePrivacy,getRollContext=()=>null,DamageRoll,runExclusive=(key,operation)=>queue.run(key,operation)}={}){
+ const grants=new WeakMap(),issued=new Set(),protectedIds=new Set();
  const gm=()=>{if(!game.user?.isGM||!game.user.active||game.users.activeGM!==game.user||game.users.get(game.user.id)!==game.user)fail('当前客户端不是本次主 GM');return game.user;};
  const nativeRoll=()=>DamageRoll??game.pf2e?.DamageRoll??globalThis.CONFIG?.Dice?.rolls?.find(cls=>cls.name==='DamageRoll');
  function sourceIds(params){
@@ -49,11 +49,6 @@ export function createSalubriousDamageGuard({game,messagePrivacy,getRollContext=
  function inspect(request,params=request.params){
   const user=gm(),{reactor,actor,item,token,target,check,message}=request,claim=claimOf(reactor,request.nonce);
   if(!claim||claim.state!=='applying'||claim.actorUuid!==reactor?.uuid||claim.tokenUuid!==token?.uuid||claim.itemUuid!==item?.uuid||claim.targetUuid!==target?.uuid||claim.targetActorUuid!==target?.actor?.uuid||!/^[A-Za-z0-9_-]{1,80}$/.test(claim.nonce??'')||claim.skill!=='occultism'||!Number.isFinite(claim.startedAt)||game.time.worldTime<claim.startedAt||game.time.worldTime>=claim.startedAt+3600)fail('没有准确且仍有效的应用认领');
-  if(request.explorationScope!==undefined){
-   const {activity,ctx}=request.explorationScope??{};
-   if(!activity||!isExplorationContext(ctx,activity.id)||activity.id!==claim.nonce||activity.actorUUID!==claim.actorUuid||activity.patientUUIDs?.length!==1||activity.patientUUIDs[0]!==claim.targetActorUuid||activity.startedAt!==claim.startedAt||activity.providerId!=='refocus'||activity.options?.threePecks!==true||activity.source?.type!=='coordinator'||activity.source.manual||user.id!==claim.userId||game.time.worldTime!==activity.endsAt||game.combat?.started)fail('缺少本次已确认的私有探索恢复上下文');
-   ctx.validate();
-  }
   assertSource({game,actor:reactor,item,token,user:game.users.get(claim.userId),privacy:claim.privacy});assertPatient({game,actor:reactor,token,target,allowImmune:true,user:game.users.get(claim.userId)});assertClaimPrivacy({game,claim,token,item,target,user:game.users.get(claim.userId)});
   if(actor?.uuid!==target.actor.uuid||actor.id!==target.actor.id||!treatmentTiers(reactor).some(t=>t.tier===claim.tier&&t.dc===claim.dc))fail('接收上下文或原神秘档位不符');
   const application=claim.application,execution=reactor.flags?.[MODULE_ID]?.salubriousKissExecutions?.find(entry=>entry.nonce===claim.nonce),pending=kissState(target.actor).pending;
@@ -104,11 +99,6 @@ export function createSalubriousDamageGuard({game,messagePrivacy,getRollContext=
   });
  }
  async function applyDamage(actor,params,continuation){
-  const explorationGrant=explorationGrants.get(params);
-  if(explorationGrant){
-   explorationGrants.delete(params);explorationGrant.validate(actor,params);let entered=false;
-   return continuation(params,(nativeActor,finalParams)=>{if(entered)fail('探索治疗原生应用已进入一次');entered=true;explorationGrant.validate(nativeActor,finalParams)});
-  }
   const grant=params&&typeof params==='object'?grants.get(params):null;
   if(!grant){if(protectedApplication(params))fail('这张自动医疗卡只能由本次内部结算使用');return continuation(params,()=>{});}
   grants.delete(params); // consume synchronously before any provider/async wait
@@ -124,18 +114,5 @@ export function createSalubriousDamageGuard({game,messagePrivacy,getRollContext=
   }catch(error){if(!entered)throw markUnappliedDamageError(error);throw error;}
   finally{open=false;}
  }
- async function authorizeExploration(request){
-  const {ctx,activity,message,patient,params,stage,source,application}=request;
-  const savedRoll=message.rolls[0],before=JSON.stringify(savedRoll.toJSON());
-  const actualActor=request.recipient??patient;
-  const expected=params.damage,baseline=strings(params.rollOptions);
-  function validate(actor,current){
-   if(!isExplorationContext(ctx,activity.id))fail('没有私有探索完成上下文');ctx.validate();
-   const user=game.user;if(!user?.active||game.users.get(user.id)!==user||!patient.testUserPermission(user,'OWNER'))fail('当前客户端没有患者拥有者权限');
-   if(actor!==actualActor||game.time.worldTime<activity.endsAt||game.messages.get(message.id)!==message||message.rolls[0]!==savedRoll||JSON.stringify(savedRoll.toJSON())!==before||current.damage!==expected||current.token!==params.token||current.skipIWR!==(stage==='healing')||current.final!==false||current.outcome!==params.outcome||!strings(current.rollOptions).includes(source)||!strings(current.rollOptions).includes(application)||baseline.some(o=>!strings(current.rollOptions).includes(o)))fail('探索治疗实际原生来源已改变');
-  }
-  validate(actualActor,params);if(issued.has(application))fail('探索治疗应用已签发');issued.add(application);protectedIds.add(message.id);
-  explorationGrants.set(params,{validate});return()=>explorationGrants.delete(params);
- }
- return {authorize,authorizeExploration,applyDamage};
+ return {authorize,applyDamage};
 }

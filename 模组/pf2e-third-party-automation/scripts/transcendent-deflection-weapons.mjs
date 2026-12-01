@@ -3,6 +3,7 @@ import {SerialActions} from './runtime.mjs';
 import {isActiveGM} from './native-context.mjs';
 import {withReactionReservation} from './reaction-budget.mjs';
 import {deflectionBroken,eligibleDeflectionWeapon,getDeflectionSwapWeapons} from './transcendent-deflection-rules.mjs';
+import {UserFacingError} from './errors.mjs';
 const own=a=>a?.flags?.[MODULE_ID]?.transcendentDeflection??{},random=()=>globalThis.foundry?.utils?.randomID?.(16)??crypto.randomUUID().replaceAll('-','').slice(0,16);
 const claims=a=>own(a).reactions??[];
 const methodBrand=Symbol('deflection-weapon-guard');
@@ -23,10 +24,10 @@ export function createDeflectionWeapons({game}={}){
    if(current.weaponState==='broken'&&broken?.nonce===current.nonce)return weapon;
    if(current.weaponState||current.state!=='claimed')throw Error('武器结算不确定，不会重复拆分或破损。');
    const eligible=()=>eligibleDeflectionWeapon(weapon)||eligibleDeflectionWeapon(weapon,{melee:actor.system?.actions?.flatMap(s=>[s,...s.altUsages??[]]).find(s=>s.item?.uuid===weapon.uuid&&s.item.isMelee)?.item});
-   if(!eligible())throw Error('选择的武器已经不再合格。');
+   if(!eligible())throw new UserFacingError('选择的武器已经不再合格。');
    const quantity=weapon.system.quantity;if(!Number.isInteger(quantity)||quantity<1)throw Error('武器数量无效。');
    const hp=weapon.system.hp,max=hp?.max??0,bt=Math.floor(max/2);
-   if(max>0&&(bt<1||hp.value<=bt))throw Error('武器无法变为破损而保留实体。');
+   if(max>0&&(bt<1||hp.value<=bt))throw new UserFacingError('武器无法变为破损而保留实体。');
    const source=weapon.toObject(true),before=JSON.stringify(source),spare=quantity>1?structuredClone(source):null,spareId=spare?random():null;
    if(spare){spare._id=spareId;spare.system.quantity=quantity-1;spare.system.equipped={...spare.system.equipped,carryType:'worn',handsHeld:0};spare.system.containerId=null;delete spare.flags?.[MODULE_ID]?.transcendentDeflection;}
    // Reserve before every physical mutation. A rejected/unknown write never
@@ -45,12 +46,12 @@ export function createDeflectionWeapons({game}={}){
    const current=check(actor,weapon,claim);
    if(current.swap?.state==='done'&&current.swap.weaponUuid===replacement?.uuid)return replacement;
    if(current.state!=='done'||current.weaponState!=='broken'||deflectionBroken(weapon)?.nonce!==current.nonce||current.swap)throw Error('换持缺少已完成的确切防伤回执，或结果不确定。');
-   if(!getDeflectionSwapWeapons(actor).includes(replacement)||replacement===weapon)throw Error('只能换持随身合格的另一把武器。');
+   if(!getDeflectionSwapWeapons(actor).includes(replacement)||replacement===weapon)throw new UserFacingError('只能换持随身合格的另一把武器。');
    const hands=replacement.system.usage?.hands??1,released=weapon.system.equipped?.carryType==='held'?weapon.system.equipped.handsHeld:0,free=actor.handsReallyFree??actor.system?.attributes?.handsFree;
-   if(!Number.isInteger(hands)||hands<1||Number.isFinite(free)&&free+released<hands)throw Error('没有足够的手换持这把武器。');
+   if(!Number.isInteger(hands)||hands<1||Number.isFinite(free)&&free+released<hands)throw new UserFacingError('没有足够的手换持这把武器。');
    await save(actor,current.nonce,{swap:{state:'started',weaponUuid:replacement.uuid}});check(actor,weapon,claim);
    await actor.changeCarryType(weapon,{carryType:'worn',handsHeld:0});check(actor,weapon,claim);
-   if(!getDeflectionSwapWeapons(actor).includes(replacement))throw Error('换持期间备用武器已改变。');
+   if(!getDeflectionSwapWeapons(actor).includes(replacement))throw new UserFacingError('换持期间备用武器已改变。');
    await actor.changeCarryType(replacement,{carryType:'held',handsHeld:hands});check(actor,weapon,claim);
    await save(actor,current.nonce,{swap:{state:'done',weaponUuid:replacement.uuid}});return replacement;
   });
@@ -60,7 +61,7 @@ export function createDeflectionWeapons({game}={}){
    if(!s||seen.has(s))return;seen.add(s);
    const weapon=actor.items?.get(s.item?.id);
    if(weapon?.uuid===s.item?.uuid&&weapon.type==='weapon'){
-    const guard=()=>{if(deflectionBroken(actor.items?.get(weapon.id)))throw Error('这把武器已破损；请正常修理后使用。')};
+    const guard=()=>{if(deflectionBroken(actor.items?.get(weapon.id)))throw new UserFacingError('这把武器已破损；请正常修理后使用。')};
     if(deflectionBroken(weapon)){s.ready=false;s.canAttack=false;}
     const wrap=(object,key,formula=false)=>{const native=object?.[key];if(typeof native!=='function'||native[methodBrand])return;const wrapped=async function(params={},...rest){if(!(formula&&params.getFormula===true))guard();return native.call(this,params,...rest)};wrapped[methodBrand]=true;object[key]=wrapped};
     for(const variant of s.variants??[])wrap(variant,'roll');for(const key of ['attack','roll','damage','critical'])wrap(s,key,['damage','critical'].includes(key));

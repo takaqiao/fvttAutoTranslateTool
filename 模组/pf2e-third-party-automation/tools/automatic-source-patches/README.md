@@ -1,27 +1,34 @@
 # Automatic source patch maintenance
 
-The managed Linux startup entry restores the necessary PF2e and Patreon source observations before Foundry loads them. Matching original source is patched automatically. Package versions and full-file hashes describe the input; they do not authorize a patch. A changed critical seam is reported for adaptation.
+The Linux service checks one observation before starting Foundry. The check matches the relevant code and its helper bindings. Package versions and SHA-256 hashes identify the input and backup.
 
-The fixed targets under the configured Foundry data path are:
-
-| Group | File | Observation |
+| Capability in the startup log | Source | Evidence needed by the world |
 |---|---|---|
-| native | `Data/systems/pf2e/pf2e.mjs` | IWR continuation |
-| native | `Data/modules/pf2e-toolbelt/scripts/main.js` | none; read as a member of the group and never written |
-| patreon | `Data/modules/patreon-v3/src/index.js` | original world-time effects and treatment immunity completion |
+| `native-damage-iwr` | `Data/systems/pf2e/pf2e.mjs` | The original target, item and IWR result, plus the separate actor and shield amounts after hardness and before PF2e writes HP. |
 
-Only the PF2e file of the native group is written. Toolbelt stays a member so that a pending record from an earlier release, which can name both files, still recovers: its file has to be present and readable, and its contents no longer have to match a seam. Patreon is independent. Existing runtime hooks remain in this module. These file observations retain original input, returned Promises and private handlers that the public hooks do not expose reliably.
+The `pf2e-third-party-source-capabilities` log lists the state of the observation. `source-verified` means the file passed its source check. A browser must still load the same package and qualify its runtime API. A `manual` row names the file, reason and GM handoff. The per-file `pf2e-third-party-source-patches` entries also report changed hashes.
 
-Releases before 0.9.45 also wrote manual shared-pool patches into PF2e and Toolbelt. They are no longer written and are not removed: an installed one stays until its package updates, and this module no longer subscribes to it.
+When damage observation is unavailable, use the original damage card and adjudicate affected prevention or post-IWR abilities from the actor and shield results.
 
-Already patched source is skipped. Before replacing source, the entry saves original bytes in `Backups/pf2e-third-party-patches`, checks generated syntax and rechecks the source, package manifests and idle service guard. Replacements use temporary files in the source directory. A pending record contains only changed members of this fixed group. If a write fails or startup was interrupted between native replacements, the next idle start restores the known originals before rebuilding. An entirely installed pending group is finalized. Unknown later edits or corrupt backups stop that group's recovery and are preserved for inspection.
+Startup no longer reads or patches Patreon. A Patreon file patched by an earlier release keeps that patch until Patreon is updated or the original is restored from `Backups/pf2e-third-party-patches`; TPA no longer marks world-time advances for it or subscribes to its observers. TPA also no longer subscribes to historical shared-pool observers. Toolbelt is read only when an interrupted historical transaction explicitly names it.
 
-Logs use `pf2e-third-party-source-patches` with `patched`, `unchanged`, `needs-adaptation`, `unavailable` or `failed`, the affected file paths and reason. A patch failure leaves unrelated initialization available. A missing exclusive startup lock or a busy installation prevents startup maintenance and entry into Foundry.
+## Startup and recovery
 
-## Server connection
+The managed service holds `flock -n -E 78 -F <dataPath>/Config/.pf2e-iwr-startup.lock` across maintenance and the original Foundry process. The launcher imports `tools/automatic-source-patches/startup.mjs` and calls `runStartup(parseArguments(process.argv.slice(2)))`. Keep the original Node and Foundry arguments, working directory, PM2 container, five saved environment fields and legacy `--config-sha` diagnostic when updating the launcher. The idle check also verifies the owning process and open installation files.
 
-Browser clients cannot write these server files. The administrator connects this entry once to a Linux service that holds `flock -n -E 78 -F <dataPath>/Config/.pf2e-iwr-startup.lock` across maintenance and the original Foundry process. `startup.mjs` uses the existing managed startup config and original PM2 bootstrap. Keep the original Node arguments, Foundry arguments, working directory, PM2 container and five saved environment fields. The legacy `--config-sha` argument is retained as a diagnostic; normal updates do not require a new source hash or an approval prompt.
+The service saves changed source bytes in `Backups/pf2e-third-party-patches`, checks candidate syntax, then rechecks the source, manifest and idle guard before replacing the file. The next idle start checks a pending transaction against its saved hashes. A fully installed transaction is finalized. A partial historical PF2e/Toolbelt pair is restored together and rebuilt with the current targets. Preserve the pending record and originals when a hash or required file is missing. Changes made later by another package or administrator require inspection.
 
-The small service launcher imports `tools/automatic-source-patches/startup.mjs` from the installed module, then calls `runStartup(parseArguments(process.argv.slice(2)))`. The installed module must retain this whole tools directory, its observer components and their browser-side source qualification helpers. The module update supplies the next startup implementation. Do not execute the maintenance entry from an active Foundry process or replace the idle guard with an operator assertion.
+Use the normal service entry after a package update, inspect the capability row and refresh the clients. The historical standalone tools and their pinned inputs are available in their original release for offline restoration.
 
-Normal third-party updates are recovered on the next server start. Refresh browser clients afterward. Activity leases, rolls, world time, HP, immunities and settled or unknown results are not replayed by this entry. No paid third-party bundle is included in the release.
+## Verifying a public API replacement
+
+Use an isolated copy of the installation with the same package bytes and a GM and player client. Record the proposed public callback's arguments, invocation order and terminal result alongside the original observation for each case.
+
+- Apply damage with resistance, actor hardness and a raised shield. Compare actor HP, shield HP, target, item and native Undo. Check a prevention case and two simultaneous hits against the same actor. A pre-write prevention decision must arrive before the HP update.
+- With the authorized PF2e fixture paths set, run the source checkout tests below. In the isolated installation, restart again and check the files are byte-identical. Exercise a missing Toolbelt and an interrupted old transaction separately. Check the capability and its handoff in the startup log each time.
+
+```sh
+node --test tests/automatic-source-maintenance.test.mjs tests/automatic-source-startup.test.mjs tests/native-group-real-shapes.test.mjs tests/automatic-native-source-patches-870.test.mjs
+```
+
+A public hook can replace the observation once it supplies those results at the required point.

@@ -1,5 +1,6 @@
+import {UserFacingError} from './errors.mjs';
 export const PILGRIM_FLAG = 'sogPilgrim';
-export class PilgrimError extends Error {}
+export class PilgrimError extends UserFacingError {}
 export const REWARDS = Object.freeze({
  fan: {id:'c575e25b61e2bb47',key:'spirit-fan',type:'weapon'},
  branch: {id:'8c07e2ce6002e44d',key:'branch-of-the-great-sugi',type:'weapon'},

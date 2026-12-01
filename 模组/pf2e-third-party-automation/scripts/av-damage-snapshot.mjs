@@ -1,5 +1,6 @@
 import {MODULE_ID} from './rules.mjs';
-import {WAVE_SOURCE,isAvWaveSpell} from './av-wave-repair.mjs';
+import {WAVE_SOURCE,WAVE_SPELL_SOURCES,getAvWaveFeature,isAvWaveSpell} from './av-wave-repair.mjs';
+import {UserFacingError} from './errors.mjs';
 const clone=value=>globalThis.foundry?.utils?.deepClone?.(value)??structuredClone(value);
 const source=item=>item?.sourceId??item?._stats?.compendiumSource??item?.flags?.core?.sourceId??null;
 const ampOption=option=>option==='amp-spell'||option==='alternate-amp'||option.startsWith('alternate-amp:');
@@ -44,19 +45,15 @@ export function registerAvDamageSnapshot({game,libWrapper,interceptRollDamage}={
   if(contextual.has(this.actor))return wrapped(event,mapIncreases);
   const messageId=event?.target?.closest?.('[data-message-id]')?.dataset.messageId;
   const message=game.messages.get(messageId),cast=message?.flags?.[MODULE_ID]?.avCast,origin=message?.flags?.pf2e?.origin;
-  const isWave=isAvWaveSpell(this);
+  const savedWave=message?.flags?.[MODULE_ID]?.avWave;
+  const isWave=!!savedWave||cast?.wave===true||isAvWaveSpell(this);
   if((cast?.psiCantrip!==true&&!isWave)||cast?.itemUuid!==this.uuid||cast.sourceId!==source(this)||origin?.uuid!==this.uuid||origin.actor!==this.actor?.uuid||message.speaker?.actor!==this.actor?.id)return wrapped(event,mapIncreases);
   if(typeof cast.amped!=='boolean'||cast.alternateAmp==='unknown')throw Error('原施法卡缺少确定的增幅选择，无法重建此次伤害。');
   let wave;
   if(isWave){
-   // The card can render before the GM finishes its exact usage transaction.
-   // Wait only for this card; never infer energy from another cast or live state.
-   for(let n=0;n<300;n++){
-    const flags=game.messages.get(messageId)?.flags?.[MODULE_ID];wave=flags?.avWave;
-    if(wave||flags?.usage?.status==='error')break;
-    await new Promise(resolve=>setTimeout(resolve,100));
-   }
-   if(wave?.actorUuid!==this.actor.uuid||wave?.itemUuid!==this.uuid||wave?.sourceId!==source(this)||!['fire','cold'].includes(wave?.energy))throw Error('此次震荡波施法尚未成功结算，无法确定原卡伤害能量。');
+   wave=savedWave;
+   if(wave?.actorUuid!==this.actor.uuid||wave?.itemUuid!==this.uuid||wave?.sourceId!==source(this)||!WAVE_SPELL_SOURCES.includes(wave?.sourceId)||!['fire','cold'].includes(wave?.energy))throw new UserFacingError('此卡的热流谐摆能量尚未就绪，请等卡上显示能量后再掷伤害。');
+   if(!getAvWaveFeature(this.actor))throw new UserFacingError('卡上的能量已保存，但施法者当前缺少热流谐摆规则，请 GM 按卡上的能量结算伤害。');
   }
   const actor=this.actor.clone(buildAvDamageCloneChanges(this.actor,cast.psiCantrip?cast:null,wave),{keepId:true});contextual.add(actor);
   let spell=actor.items.get(this.id);if(!spell)throw Error('无法从原生临时角色恢复此心能戏法。');

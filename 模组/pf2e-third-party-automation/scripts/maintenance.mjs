@@ -1,10 +1,10 @@
 import {MODULE_ID} from './rules.mjs';
-import {buildRepairPlan} from './repairs.mjs';
+import {buildRepairPlan,needsAutomaticRepair} from './repairs.mjs';
 
 function needsRepair(actor){
   if(actor.type!=='character'||actor.flags?.[MODULE_ID]?.autoRepairDisabled)return false;
   const plan=buildRepairPlan(actor.toObject());
-  return plan.updates.length>0||plan.missingSpells.some(spell=>spell.spellcastingEntryId);
+  return needsAutomaticRepair(plan);
 }
 export function repairCandidates(game){
  return Array.from(game.actors?.party?.members??[]).filter(needsRepair);

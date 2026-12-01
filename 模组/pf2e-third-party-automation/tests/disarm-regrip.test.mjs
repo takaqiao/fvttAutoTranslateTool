@@ -20,11 +20,12 @@ function fixture({chooseOwner}={}){
  };
  const grasp=addGrasp('original-check'),fromUuid=async uuid=>docs.get(uuid),processor=createDisarmingBlock({game,fromUuid,canvas:{tokens:{placeables:[]}}});
  const provider=createDisarmRegrip({game,fromUuid,processor,chooseOwner:async request=>{choices.push(request);return chooseOwner?chooseOwner(request):weapon.uuid}});
- const captured=provider.captureUsage(item),card={id:'interact-card',uuid:'ChatMessage.interact-card',author:player,actor,speaker:{actor:actor.id},rolls:[],isRoll:false,flags:{pf2e:{origin:{uuid:item.uuid,type:'action',actor:actor.uuid}},[M]:captured}};
+ // Persisted item cards from before regrip moved to the weapon sheet.
+ const captured={disarmRegripInput:{nonce:'legacy-interact',mode:'item',source:INTERACT_SOURCE,actorUuid:actor.uuid,userId:player.id,itemUuid:item.uuid,candidates:[{weaponUuid:weapon.uuid,graspCheckId:'original-check'}]}},card={id:'interact-card',uuid:'ChatMessage.interact-card',author:player,actor,speaker:{actor:actor.id},rolls:[],isRoll:false,flags:{pf2e:{origin:{uuid:item.uuid,type:'action',actor:actor.uuid}},[M]:captured}};
  card.update=async changes=>{assign(card,changes);writes.push({type:'card',state:structuredClone(card.flags[M].disarmRegrip)});return card};
  game.messages.set(card.id,card);game.user=gm;
  const execute=()=>provider.executeUsage({actor,item,message:card,user:player});
- return {game,gm,player,actor,item,weapon,grasp,card,captured,provider,processor,writes,choices,addGrasp,execute,setOwned:value=>owned=value};
+ return {game,gm,player,actor,item,weapon,grasp,card,captured,provider,processor,fromUuid,writes,choices,addGrasp,execute,setOwned:value=>owned=value};
 }
 
 test('Disarm Interact captured by its Player clears the original grasp once through the real processor',async()=>{
@@ -62,4 +63,44 @@ test('Disarm processor rejects a claimed proof changed during the card update',a
 
 for(const [label,change]of [['a roll',f=>f.card.rolls.push({})],['a different origin',f=>f.card.flags.pf2e.origin.uuid='Actor.actor.Item.other'],['a replaced card',f=>f.game.messages.set(f.card.id,{...f.card})]])test(`Disarm Interact with ${label} rejects before offering or clearing`,async()=>{
  const f=fixture();change(f);await assert.rejects(f.execute());assert.deepEqual(f.writes,[]);assert.equal(f.choices.length,0);assert.equal(getWeakenedGrasp(f.actor,f.weapon.uuid),f.grasp);
+});
+
+test('a weapon sheet regrip publishes one native Interact and ordinary Interact keeps its original entry',async()=>{
+ const f=fixture(),hooks=new Map(),native=[],cards=[];
+ const variant={cost:1,traits:['manipulate'],async use(params){
+  native.push(params);
+  const source={flavor:'<h4 class="action"><span class="action-glyph">1</span></h4><span data-slug="manipulate"></span>',flags:{},speaker:{actor:f.actor.id}};
+  return [{actor:f.actor,message:{updateSource:c=>assign(source,c),toObject:()=>source}}];
+ }};
+ const action={toActionVariant:()=>variant},original=action.toActionVariant;
+ f.game.pf2e={actions:new Map([['interact',action]])};
+ const provider=createDisarmRegrip({game:f.game,processor:f.processor,fromUuid:u=>u===INTERACT_SOURCE?f.item:f.fromUuid(u),show:()=>assert.fail('the weapon was already chosen'),publish:async source=>{
+  const card={...source,id:'paid',actor:f.actor,author:f.gm,rolls:[],async update(change){assign(this,change)}};
+  f.game.messages.set(card.id,card);cards.push(card);return card;
+ }});
+ f.game.messages.delete('interact-card');
+ provider.register({Hooks:{on:(n,fn)=>hooks.set(n,fn),off(){}}});
+ assert.equal(action.toActionVariant,original);assert.equal(provider.resolveAction?.(f.item)??null,null);
+ await action.toActionVariant().use({actors:[f.actor]});assert.equal(cards.length,0);
+ const button={dataset:{},addEventListener(type,fn){this.click=fn}};
+ const root={querySelector:()=>null,ownerDocument:{createElement:()=>button},append(node){assert.equal(node,button)}};
+ hooks.get('renderItemSheetPF2e')({item:f.weapon},root);
+ assert.match(button.textContent,/1 动作/);
+ await Promise.all([button.click({preventDefault(){}}),button.click({preventDefault(){}})]);
+ assert.equal(cards.length,1);assert.equal(native.length,2);assert.equal(native[1].message.create,false);
+ assert.equal(cards[0].flags[M].disarmRegrip.result,'cleared');assert.equal(getWeakenedGrasp(f.actor,f.weapon.uuid),null);
+ f.addGrasp('new-check');
+ await assert.rejects(provider.regrip(f.actor,{weaponUuid:f.weapon.uuid,graspCheckId:'original-check'}),/已经结束/);
+ assert.equal(cards.length,1);assert.equal(getWeakenedGrasp(f.actor,f.weapon.uuid).flags[M].disarmingBlock.checkId,'new-check');
+});
+
+test('retrying an already published regrip after a lost reply settles that original card',async()=>{
+ const f=fixture();f.game.user=f.player;
+ f.game.pf2e={actions:new Map([['interact',{toActionVariant:()=>({cost:1,traits:['manipulate'],use:()=>assert.fail('already paid')})}]])};
+ const candidate={weaponUuid:f.weapon.uuid,graspCheckId:'original-check'};
+ Object.assign(f.card.flags[M].disarmRegripInput,{mode:'native-action',selected:f.weapon.uuid,candidates:[candidate]});
+ const provider=createDisarmRegrip({game:f.game,processor:f.processor,publish:()=>assert.fail('already published')});
+ const calls=[];provider.register({Hooks:{on(){},off(){}},socket:{register(){},async executeAsUser(name,gm,payload){calls.push({name,gm,payload});return {ok:true,value:'cleared'}}}});
+ assert.equal(await provider.regrip(f.actor,candidate),'cleared');
+ assert.deepEqual(calls,[{name:'disarm-regrip:process',gm:f.gm.id,payload:{cardId:f.card.id}}]);
 });

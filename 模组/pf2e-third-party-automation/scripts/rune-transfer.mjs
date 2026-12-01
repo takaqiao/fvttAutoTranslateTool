@@ -3,6 +3,8 @@ import {SerialActions,requireOwner} from './runtime.mjs';
 import {isEatFortuneProbe} from './eat-fortune.mjs';
 import {getSourceId} from './native-context.mjs';
 import {RUNE_TRANSFER_WORLDS} from './world-gates.mjs';
+import {UserFacingError,failedReply,replyError} from './errors.mjs';
+const transfersRunes=game=>RUNE_TRANSFER_WORLDS.has(game.world?.id);
 
 export const RUNE_TRANSFER_SOURCE='Compendium.pf2e.feats-srd.Item.pe8a7WDz0MIY45uO';
 export const RUNE_TRANSFER_KEY='ThirdPartyCuttingHeavenRunes';
@@ -48,7 +50,14 @@ function propertyPlan(actor,weapon,wraps,game){
 }
 export function runeTransferStatus(actor,game){
  const id=selectedRuneWeaponId(actor),weapon=eligibleUsage(get(actor,id)),wraps=handwraps(actor);
+ if(!transfersRunes(game))return {status:'disabled',selectedWeaponId:id};
  return id&&weapon&&wraps?{...propertyPlan(actor,weapon,wraps,game),selectedWeaponId:id}:{status:'inactive',selectedWeaponId:id};
+}
+
+export function runeTransferSummary(actor,game){
+ if(!feature(actor))return '';
+ const selected=get(actor,selectedRuneWeaponId(actor)),label=String(selected?.name??'未绑定').replace(/[&<>]/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[ch]));
+ return `<fieldset><legend>断天剑，碎地拳</legend><p>符文传递${transfersRunes(game)?'已启用':'已关闭'}。绑定武器：${label}。使用专长可重新选择。</p><p>拳头命中后，同一目标对下一次合格武器打击措手不及；绑定武器命中后，该目标对下一次拳头打击措手不及。机会持续至下个自己的回合结束。</p></fieldset>`;
 }
 
 export function selectedRuneWeaponId(actor){
@@ -58,7 +67,7 @@ export function selectedRuneWeaponId(actor){
 }
 
 export function buildRuneTransferEffect({actor,feat,selectedWeaponId=null,revision=0}){
- if(!activeFeature(actor,feat)||!values(actor?.items).includes(feat))throw Error('断天剑碎地拳需要角色实际持有的准确专长。');
+ if(!activeFeature(actor,feat)||!values(actor?.items).includes(feat))throw new UserFacingError('断天剑碎地拳需要角色实际持有的准确专长。');
  return {name:'断天剑·碎地拳：符文传递',type:'effect',img:feat.img??'icons/svg/aura.svg',system:{description:{value:'符文随当前投入的重拳缠手带自动更新；正常使用断天剑碎地拳可更换选定武器。'},level:{value:1},traits:{value:[],rarity:'common'},duration:{value:-1,unit:'unlimited',expiry:null,sustained:false},tokenIcon:{show:false},rules:[{key:RUNE_TRANSFER_KEY}]},flags:{[MODULE_ID]:{kind:KIND,runeTransfer:{version:1,source:RUNE_TRANSFER_SOURCE,featId:feat.id,selectedWeaponId,revision}}}};
 }
 
@@ -71,9 +80,10 @@ export function registerRuneTransferRuleElement(game){
  class CuttingHeavenRunes extends Base{
   constructor(data,options){super({...data,priority:1000},options)}
   beforePrepareData(){
-   if(this.ignored||!RUNE_TRANSFER_WORLDS.has(game.world?.id)||states(this.actor).length!==1||states(this.actor)[0]!==this.item)return;
+   if(this.ignored||states(this.actor).length!==1||states(this.actor)[0]!==this.item)return;
    const id=selectedRuneWeaponId(this.actor);if(!id)return;
    if(this.actor.rollOptions?.all)this.actor.rollOptions.all[`${MODULE_ID}:cutting-weapon:${id}`]=true;
+   if(!transfersRunes(game))return;
    const apply=weapon=>{
     if(weapon?.id!==id||selectedRuneWeaponId(this.actor)!==id||!isCuttingWeapon(weapon))return;
     const wraps=handwraps(this.actor);
@@ -101,7 +111,7 @@ export function registerRuneTransferRuleElement(game){
 export function createRuneTransfer({game,fromUuid,choose,onError=()=>{}}){
  const queue=new SerialActions(),readyMarker=Symbol('rune-transfer-ready');let socket,registered=false;
  const activeGM=()=>game.user?.isGM&&game.user.id===game.users?.activeGM?.id;
- const real=actor=>actor?.type==='character'&&RUNE_TRANSFER_WORLDS.has(game.world?.id)&&(actor.isToken?actor.token?.actor===actor:game.actors?.get?.(actor.id)===actor);
+ const real=actor=>actor?.type==='character'&&(actor.isToken?actor.token?.actor===actor:game.actors?.get?.(actor.id)===actor);
  const guard=(actor,user)=>{if(!activeGM())throw Error('符文选择必须由当前主GM处理。');if(!real(actor))throw Error('符文选择只能保存到实际角色。');if(user)requireOwner(actor,user)};
  const candidates=actor=>values(actor.items).filter(item=>!!eligibleUsage(item));
  const fingerprint=actor=>candidates(actor).map(i=>i.id).sort().join(',');
@@ -131,10 +141,10 @@ export function createRuneTransfer({game,fromUuid,choose,onError=()=>{}}){
    const options=candidates(actor),key=fingerprint(actor);
    if(!force&&state.declined===key)return effect;
    if(!options.length)return effect;
-   const id=options.length===1?options[0].id:await choose?.({actor,user,title:'断天剑·碎地拳：选择传递符文的武器',choices:options.map(i=>({value:i.id,label:i.name}))});
+   const id=options.length===1?options[0].id:await choose?.({actor,user,title:'断天剑·碎地拳',prompt:'选择传递符文的武器',choices:options.map(i=>({value:i.id,label:i.name}))});
    guard(actor,user);
    if(!id){await write(actor,effect,{[`flags.${MODULE_ID}.runeTransfer.declined`]:key},user);return effect}
-   if(!options.some(i=>i.id===id)||!eligibleUsage(get(actor,id))||!feature(actor)||states(actor)[0]!==effect)throw Error('选择期间武器或专长已经改变，请重新使用专长选择。');
+   if(!options.some(i=>i.id===id)||!eligibleUsage(get(actor,id))||!feature(actor)||states(actor)[0]!==effect)throw new UserFacingError('选择期间武器或专长已经改变，请重新使用专长选择。');
    await write(actor,effect,{[`flags.${MODULE_ID}.runeTransfer`]:{...state,selectedWeaponId:id,revision:state.revision+1,declined:null}},user);return effect;
   });
  }
@@ -144,9 +154,9 @@ export function createRuneTransfer({game,fromUuid,choose,onError=()=>{}}){
   const current=states(actor);if(current.length===1&&own(current[0]).runeTransfer?.declined===fingerprint(actor))return runeTransferStatus(actor,game);
   requireOwner(actor,user);
   if(activeGM()){await select(actor,user);return runeTransferStatus(actor,game)}
-  if(user.id!==game.user.id||!socket||!game.users?.activeGM?.id)throw Error('需要在线主GM来保存首次符文选择。');
+  if(user.id!==game.user.id||!socket||!game.users?.activeGM?.id)throw new UserFacingError('需要在线主GM来保存首次符文选择。');
   const response=await socket.executeAsUser('rune-transfer:ready',game.users.activeGM.id,{actorUuid:actor.uuid});
-  if(!response?.ok)throw Error(response?.error??'无法保存符文选择。');
+  if(!response?.ok)throw replyError(response,'无法保存符文选择。');
   const receipt=response.value;if(!receipt)return;
   const start=Date.now();
   while(!states(actor).some(e=>e.id===receipt.effectId&&(own(e).runeTransfer?.revision??-1)>=receipt.revision)){
@@ -156,7 +166,7 @@ export function createRuneTransfer({game,fromUuid,choose,onError=()=>{}}){
   return runeTransferStatus(actor,game);
  }
  function wrapStrike(strike,actor){
-  if(!feature(actor))return strike;
+  if(!feature(actor)||!eligibleUsage(strike?.item))return strike;
   for(const[index,variant]of (strike?.variants??[]).entries()){
    const native=variant.roll;if(typeof native!=='function'||native.runeTransferWrapped)continue;
    const wrapped=async(params={})=>{
@@ -173,15 +183,16 @@ export function createRuneTransfer({game,fromUuid,choose,onError=()=>{}}){
  }
  const resolveAction=item=>activeFeature(item?.actor,item)?'rune-transfer:select':null;
  async function executeUsage({actor,item,user,action}){
-  if(action!=='rune-transfer:select'||resolveAction(item)!==action||get(actor,item.id)!==item)throw Error('没有对应的符文选择专长。');
+  if(action!=='rune-transfer:select'||resolveAction(item)!==action||get(actor,item.id)!==item)throw new UserFacingError('没有对应的符文选择专长。');
   await select(actor,user,true);const status=runeTransferStatus(actor,game);
-  if(status.status==='capacity-conflict')return '已保存武器。属性符文合并超过容量，组合规则待裁定；保留原有属性符文，未自动覆盖或额外添加。基础符文仍按较高值生效。';
-  return selectedRuneWeaponId(actor)?`已保存符文传递武器；装备和符文变化会自动更新。${status.skipped?.length?`以下符文不符合此用法或尚不支持：${status.skipped.join('、')}。`:''}`:'没有更改符文传递武器。';
+  if(status.status==='disabled')return '本团已关闭符文传递。拳头命中可接合格武器，绑定武器命中可接拳头。';
+  if(status.status==='capacity-conflict')return '已保存武器。属性符文合并超过容量，组合规则待 GM 确认；保留原有属性符文，未自动覆盖或额外添加。基础符文仍按较高值生效。';
+  return selectedRuneWeaponId(actor)?`已保存符文传递武器；装备和符文变化会自动更新。${status.skipped?.length?`以下符文不符合此用法或尚不支持：${status.skipped.join('、')}。`:''}`:{status:'cancelled',result:'没有更改符文传递武器。'};
  }
  function register({Hooks,socket:socketApi}={}){
   if(registered)return ()=>{};registered=true;socket=socketApi;
   socket?.register('rune-transfer:ready',async function(payload){
-   try{if(typeof payload?.actorUuid!=='string')throw Error('角色来源无效。');const actor=await fromUuid(payload.actorUuid),user=game.users.get(this.socketdata.userId);guard(actor,user);const effect=await select(actor,user);return {ok:true,value:effect?{effectId:effect.id,revision:own(effect).runeTransfer.revision}:null}}catch(error){return {ok:false,error:error.message}}
+   try{if(typeof payload?.actorUuid!=='string')throw Error('角色来源无效。');const actor=await fromUuid(payload.actorUuid),user=game.users.get(this.socketdata.userId);guard(actor,user);const effect=await select(actor,user);return {ok:true,value:effect?{effectId:effect.id,revision:own(effect).runeTransfer.revision}:null}}catch(error){return failedReply(error)}
   });
   const ids=[];
   const on=(name,fn)=>ids.push([name,Hooks.on(name,(...args)=>Promise.resolve().then(()=>fn(...args)).catch(onError))]);
@@ -189,5 +200,5 @@ export function createRuneTransfer({game,fromUuid,choose,onError=()=>{}}){
   for(const name of ['createItem','updateItem','deleteItem'])on(name,itemChanged);
   return ()=>{for(const[name,id]of ids)Hooks.off(name,id);registered=false};
  }
- return {resolveAction,executeUsage,maintain,ensureReady,wrapStrike,register};
+ return {resolveAction,requiresActualUse:(_item,action)=>action==='rune-transfer:select',executeUsage,maintain,ensureReady,wrapStrike,register};
 }

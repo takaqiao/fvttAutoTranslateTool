@@ -1,7 +1,14 @@
 import {MODULE_ID} from './rules.mjs';
 
-const values=c=>Array.from(c?.values?.()??c??[]);
 const strikePath='CONFIG.PF2E.Actor.documentClasses.character.prototype.prepareStrike';
+
+function findAttackMessage(messages,checkContext){
+ const documents=messages?.values?.()??messages??[];
+ const values=documents[Symbol.iterator]?documents:Array.prototype.values.call(documents);
+ for(const message of values){
+  if(message?.isCheckRoll&&message.flags?.pf2e?.context===checkContext)return message;
+ }
+}
 
 /** The module's only character Strike wrapper. Native damage is tagged with the
  * attack card it follows, then wrapStrike lets each provider rewrite the Strike.
@@ -15,7 +22,7 @@ export function registerStrikeWrapper({game,libWrapper,wrapStrike}={}){
    strike[method]=async function(params={}){
     // Native PF2e chat buttons and Workbench pass this exact context object.
     // No search by most recent weapon, name, actor, or target is permitted.
-    const attack=params.checkContext&&values(game.messages).find(m=>m.isCheckRoll&&m.flags.pf2e.context===params.checkContext);
+    const attack=params.checkContext&&findAttackMessage(game.messages,params.checkContext);
     const options=new Set(params.options??[]);
     if(attack)options.add(`${MODULE_ID}:bear-attack:${attack.id}`);
     return native.call(this,{...params,options});

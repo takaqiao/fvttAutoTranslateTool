@@ -60,11 +60,25 @@ test('shift rebuilds a longsword and a dagger on the same reward without old wea
  assert.deepEqual(f.item._source.system.damage,{dice:1,die:'d4',damageType:'piercing',modifier:0});
  assert.deepEqual(f.item.system.traits.value,['agile','finesse','thrown-10','versatile-s','magical']);
  assert.equal(f.item.system.reload.value,'-');
- for(const key of ['_id','name','type','img','flags','_stats'])assert.deepEqual(f.item._source[key],identity[key],key);
+ for(const key of ['_id','name','type','img','_stats'])assert.deepEqual(f.item._source[key],identity[key],key);
+ const flags=clone(f.item.flags);delete flags[M].sogPilgrim.shiftBackup;assert.deepEqual(flags,identity.flags);
  for(const key of ['slug','description','publication','level','price','equipped','runes','specific','material'])assert.deepEqual(f.item._source.system[key],identity.system[key],key);
  assert.equal(f.item.system.traits.rarity,'rare');
  assert.deepEqual(f.item.system.traits.otherTags,['pilgrim']);
  assert.equal(f.writes.length,2);
+});
+
+test('undo restores only the most recent form and leaves other edits and runes alone',async()=>{
+ const f=fixture(),before=clone(f.item._source.system);
+ await f.shift.apply({item:f.item,formUuid:f.forms[0].uuid});
+ await f.item.update({'system.description.value':'桌面记录','system.runes.property':['frost']});
+ await f.shift.undo(f.item);
+ assert.deepEqual(f.item._source.system,{...before,description:{value:'桌面记录'},runes:{...before.runes,property:['frost']}});
+ assert.equal(f.item.flags[M].sogPilgrim.shiftBackup,undefined);
+ await f.shift.apply({item:f.item,formUuid:f.forms[0].uuid});
+ await f.item.update({'system.damage.die':'d12'});
+ await assert.rejects(f.shift.undo(f.item),/另行编辑/);
+ assert.equal(f.item._source.system.damage.die,'d12');
 });
 
 test('shift copies raw one-die damage rather than prepared striking dice',async()=>{

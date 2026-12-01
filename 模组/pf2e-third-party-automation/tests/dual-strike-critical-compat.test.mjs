@@ -8,9 +8,9 @@ const graph=JSON.parse(fs.readFileSync(`${captured}/snapshot/modules/pf2e-trigge
 const pf=fs.readFileSync(process.env.PF2E_NATIVE_861_BUNDLE??`${captured}/snapshot/system/pf2e.mjs`,'utf8');
 const Predicate=Function('M',`let Wn=${pf.match(/Wn = (class Predicate[\s\S]*?), AutomaticBonusProgression\$1 =/)[1]};return Wn;`)(x=>!!x&&typeof x==='object'&&!Array.isArray(x));
 const predicate=source=>JSON.parse(source.nodes.find(node=>node.id===NODE).inputs.predicate.value);
-function fixture({world='bob-2',patreon=true,gm=true,disabled=false,sources=[],enabled=[GRAPH],graphs=[graph]}={}){
+function fixture({mode='on',world='bob-2',patreon=true,gm=true,disabled=false,sources=[],enabled=[GRAPH],graphs=[graph]}={}){
  const user={id:gm?'gm':'player'},activeGM={id:'gm'},writes=[];
- const data=new Map([[SETTING,{enabled:structuredClone(enabled),disabled:disabled?[GRAPH]:[],folders:[{name:'My folder'}],sources:structuredClone(sources)}],['pf2e-third-party-automation.configurationBackups',[]],['patreon-v3.rulesV3',{uYv7S8tdeXXpmd8a:{isActive:patreon,handlerRules:[{triggerType:'damage-roll',value:'criticalSpecializationSword'}]}}]]);
+ const data=new Map([['pf2e-third-party-automation.dualStrikeSwordCompatibility',mode],[SETTING,{enabled:structuredClone(enabled),disabled:disabled?[GRAPH]:[],folders:[{name:'My folder'}],sources:structuredClone(sources)}],['pf2e-third-party-automation.configurationBackups',[]],['patreon-v3.rulesV3',{uYv7S8tdeXXpmd8a:{isActive:patreon,handlerRules:[{triggerType:'damage-roll',value:'criticalSpecializationSword'}]}}]]);
  const game={world:{id:world},system:{id:'pf2e'},user,users:{activeGM},modules:new Map(['patreon-v3','trigger-engine','pf2e-trigger-trove'].map(id=>[id,{active:true}])),settings:{get:(module,key)=>data.get(`${module}.${key}`),set:async(module,key,value)=>{data.set(`${module}.${key}`,structuredClone(value));writes.push({key:`${module}.${key}`,value:structuredClone(value)});}}};
  const initialize=async()=>api.createDualStrikeCriticalCompatibility?.({game,loadGraphs:async()=>structuredClone(graphs)}).initialize();
  return {game,data,writes,initialize};
@@ -24,9 +24,9 @@ test('the saved same-id world override excludes only marked Double Slice special
  const restored=structuredClone(after.sources[0]);restored.nodes.find(node=>node.id===NODE).inputs.predicate.value=graph.nodes.find(node=>node.id===NODE).inputs.predicate.value;
  assert.deepEqual(restored,original);assert.deepEqual(graph,original);
  assert.deepEqual({...after,sources:[]},before);
- assert.deepEqual(f.writes.map(write=>write.key),['pf2e-third-party-automation.configurationBackups',SETTING]);
+ assert.deepEqual(f.writes.map(write=>write.key),['pf2e-third-party-automation.configurationBackups',SETTING,'pf2e-third-party-automation.configurationBackups']);
  const backup=f.writes[0].value[0];assert.deepEqual(backup.changes[0].before,before);
- await f.initialize();assert.equal(f.writes.length,2);
+ await f.initialize();assert.equal(f.writes.length,3);
 });
 test('an existing same-id override keeps its customization and other graphs',async()=>{
  const custom=structuredClone(graph);custom.name='My sword rule';custom.nodes.find(node=>node.type==='create-condition').inputs.name={value:'My effect'};
@@ -38,7 +38,7 @@ test('a changed custom predicate is left untouched and reported',async()=>{
  const custom=structuredClone(graph);custom.nodes.find(node=>node.id===NODE).inputs.predicate.value='["my-custom-predicate"]';const f=fixture({sources:[custom]});
  await assert.rejects(f.initialize(),/专精|predicate/);assert.equal(f.writes.length,0);assert.deepEqual(f.data.get(SETTING).sources,[custom]);
 });
-for(const options of [{world:'-'},{patreon:false},{gm:false},{disabled:true}])test(`critical specialization compatibility leaves unrelated settings alone: ${JSON.stringify(options)}`,async()=>{
+for(const options of [{world:'-',mode:'existing'},{patreon:false},{gm:false},{disabled:true}])test(`critical specialization compatibility leaves unrelated settings alone: ${JSON.stringify(options)}`,async()=>{
  const f=fixture(options);await f.initialize();assert.equal(f.writes.length,0);
 });
 test('restoring sword metadata waits for the Trove exclusion when both consumers are enabled',async()=>{
@@ -116,9 +116,9 @@ test('initialize migrates the saved setting from the Trove file once',async()=>{
  const f=fixture({sources:[tpaOldCopy,others[0]],graphs:troveGraphs}),before=structuredClone(f.data.get(SETTING));
  await f.initialize();
  assert.deepEqual(f.data.get(SETTING),{...before,enabled:[NEW],sources:[tpaNewCopy,others[0]]});
- assert.deepEqual(f.writes.map(write=>write.key),['pf2e-third-party-automation.configurationBackups',SETTING]);
+ assert.deepEqual(f.writes.map(write=>write.key),['pf2e-third-party-automation.configurationBackups',SETTING,'pf2e-third-party-automation.configurationBackups']);
  assert.deepEqual(f.writes[0].value[0].changes[0].before,before);
- await f.initialize();assert.equal(f.writes.length,2);
+ await f.initialize();assert.equal(f.writes.length,3);
 });
 test('sword readiness follows whichever Critical Specialization graph can run',()=>{
  const ready=setting=>{const f=fixture();f.data.set(SETTING,setting);return api.dualStrikeSwordAutomationReady(f.game);};
@@ -126,7 +126,15 @@ test('sword readiness follows whichever Critical Specialization graph can run',(
  assert.equal(ready({enabled:[NEW],disabled:[],sources:[]}),false,'the new module graph runs without the exclusion');
  assert.equal(ready({enabled:[GRAPH,NEW],disabled:[],sources:[tpaOldCopy]}),false);
  assert.equal(ready({enabled:[NEW],disabled:[],sources:[tpaNewCopy]}),true);
- assert.equal(ready({enabled:[],disabled:[],sources:[]}),true);
+ assert.equal(ready({enabled:[],disabled:[],sources:[]}),false,'no Critical Specialization graph is found');
+});
+test('sword readiness recognises a Critical Specialization graph by its predicate node, whatever its id',()=>{
+ const ready=setting=>{const f=fixture();f.data.set(SETTING,setting);return api.dualStrikeSwordAutomationReady(f.game);};
+ const renamed=source=>({...structuredClone(source),id:'GmCopy0000000000'});
+ assert.equal(ready({enabled:[],disabled:[],sources:[renamed(current)]}),false,'a GM copy under a new id runs without the exclusion');
+ assert.equal(ready({enabled:[],disabled:[],sources:[renamed(tpaNewCopy)]}),true);
+ assert.equal(ready({enabled:[],disabled:[],sources:[tpaNewCopy,renamed(current)]}),false);
+ assert.equal(ready({enabled:[NEW],disabled:[NEW],sources:[tpaNewCopy]}),false,'a disabled world copy leaves the module graph running');
 });
 test('trigger-engine 1.38.0 runs one excluded graph with the axe branch after the migration',async()=>{
  const source=fs.readFileSync(process.env.TRIGGER_ENGINE_1380_SOURCE??`${work}/main-compat-20261108/live/modules/trigger-engine/scripts/main.js`,'utf8');
@@ -150,4 +158,30 @@ test('trigger-engine 1.38.0 runs one excluded graph with the axe branch after th
  assert.equal(application.inspect().events.filter(event=>[GRAPH,NEW].includes(event.data.id)).length,1);
  assert.equal(Predicate.test(predicate(crit()[0]),['check:outcome:critical-success','critical-specialization','item:group:axe']),true);
  assert.equal(Predicate.test(predicate(crit()[0]),['check:outcome:critical-success','critical-specialization',MARKER]),false);
+});
+const compatMode='pf2e-third-party-automation.dualStrikeSwordCompatibility';
+test('the explicit opt-out removes only the owned sword override even with category maintenance paused',async()=>{
+ const f=fixture({world:'other'}),before=structuredClone(f.data.get(SETTING));await f.initialize();
+ assert.equal(f.writes.at(-1).value.at(-1).state,'applied');
+ f.data.set('pf2e-third-party-automation.configurationAutoApply',false);
+ f.data.set('pf2e-third-party-automation.configurationPausedRules',[SETTING+'#pf2e-trigger-triggers']);
+ f.data.set(compatMode,'off');await f.initialize();
+ assert.deepEqual(f.data.get(SETTING),before);assert.equal(api.dualStrikeSwordAutomationReady(f.game),false);
+ const count=f.writes.length;await f.initialize();assert.equal(f.writes.length,count);
+});
+test('exit preserves edits made to the same world graph after installing the exclusion',async()=>{
+ const f=fixture();await f.initialize();const source=f.data.get(SETTING).sources[0];
+ source.name='GM choice';f.data.get(SETTING).folders.push({name:'GM folder'});f.data.set(compatMode,'off');await f.initialize();
+ assert.equal(f.data.get(SETTING).sources[0].name,'GM choice');assert.deepEqual(predicate(f.data.get(SETTING).sources[0]),predicate(graph));
+ assert.deepEqual(f.data.get(SETTING).folders.at(-1),{name:'GM folder'});
+});
+test('a manual predicate change after installation is left alone on exit',async()=>{
+ const f=fixture();await f.initialize();
+ f.data.get(SETTING).sources[0].nodes.find(node=>node.id===NODE).inputs.predicate.value='["my-new-rule"]';
+ f.data.set(compatMode,'off');const count=f.writes.length;await f.initialize();assert.equal(f.writes.length,count);
+});
+test('default upgrades a marked legacy install while a fresh world requires the GM to opt in',async()=>{
+ const legacy=fixture({mode:'existing',sources:[tpaOldCopy],graphs:troveGraphs}),fresh=fixture({mode:'existing',world:'bob-2'});
+ await legacy.initialize();assert.deepEqual(legacy.data.get(SETTING).sources,[tpaNewCopy]);
+ await fresh.initialize();assert.equal(fresh.writes.length,0);fresh.data.set(compatMode,'on');await fresh.initialize();assert.equal(fresh.data.get(SETTING).sources.length,1);
 });

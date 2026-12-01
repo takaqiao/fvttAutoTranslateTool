@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import {runDamagePipeline} from '../scripts/native-context.mjs';
 
 const source=fs.readFileSync(new URL('../scripts/main.mjs',import.meta.url),'utf8');
 function wrapperFixture(){
@@ -25,4 +26,29 @@ test('main registers no wrapper on ChatMessage creation',()=>{
  assert.equal(targets.length,source.split('libWrapper.register(').length-1);
  assert.ok(targets.includes('CONFIG.Actor.documentClass.prototype.applyDamage'));
  assert.deepEqual(targets.filter(target=>target.includes('ChatMessage')),[]);
+});
+test('damage reaches the native handler once and only qualifying providers receive its result',async()=>{
+ const actor={},params={damage:2},events=[];
+ const providers=[
+  {needsDamage:()=>false,beforeDamage:()=>assert.fail('unrelated ability')},
+  {needsDamage:()=>true,beforeDamage:()=>({params:{...params,damage:1},receipt:'one'}),
+   afterDamage:(id,outcome)=>events.push([id,outcome.applied])},
+  {async beforeDamage(_actor,next){assert.equal(next.damage,1);return null;}},
+ ];
+ const actual=await runDamagePipeline({actor,params,providers,apply:next=>{events.push(['native',next.damage]);return actor}});
+ assert.equal(actual,actor);
+ assert.deepEqual(events,[['native',1],['one',true]]);
+});
+test('a closed damage receipt is rejected before another ability can charge the actor',async()=>{
+ const actor={},params={damage:8},events=[];
+ const providers=[
+  {beforeDamage(){events.push('paid');return {receipt:'payment'};},
+   afterDamage(){events.push('settled');}},
+  {needsDamage:()=>false,assertDamageOpen(recipient,application){
+   assert.equal(recipient,actor);assert.equal(application,params);
+   throw Error('already applied');
+  }},
+ ];
+ await assert.rejects(runDamagePipeline({actor,params,providers,apply:()=>events.push('damage')}),/already applied/);
+ assert.deepEqual(events,[]);
 });

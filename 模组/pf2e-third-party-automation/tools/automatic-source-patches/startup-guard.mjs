@@ -15,7 +15,12 @@ export async function verifyHeldLock({lockPath,pid=process.pid,io=fs,procRoot='/
  throw Error('Startup process does not own the exact exclusive flock');
 }
 async function scanOnce({context,pid=process.pid,mainPath,io=fs,procRoot='/proc',signal}){
- const occupants=[],initial=(await io.readdir(procRoot)).filter(x=>/^\d+$/.test(x)),files=await Promise.all([context.bundlePath,context.manifestPath,context.systemDir].map(p=>io.stat(p,{bigint:true})));
+ const occupants=[],initial=(await io.readdir(procRoot)).filter(x=>/^\d+$/.test(x)),files=[];
+ // A missing PF2e package has no inode to compare. The lock, data paths,
+ // process identities and open installation files still have to be checked.
+ for(const filename of [context.bundlePath,context.manifestPath,context.systemDir]){
+  try{files.push(await io.stat(filename,{bigint:true}))}catch(error){if(error.code!=='ENOENT')throw error}
+ }
  for(const id of initial){if(Number(id)===pid)continue;signal?.throwIfAborted();const prefix=`${procRoot}/${id}`;let initialStat;
   try{initialStat=await io.readFile(prefix+'/stat','utf8');}catch(e){if(e.code==='ENOENT')continue;throw e;}
   const ticks=startTicks(initialStat);if(String(initialStat).slice(String(initialStat).lastIndexOf(')')+1).trim().startsWith('Z '))continue;

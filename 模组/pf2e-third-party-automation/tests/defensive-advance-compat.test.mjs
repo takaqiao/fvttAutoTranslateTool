@@ -7,6 +7,11 @@ import * as compatibility from '../scripts/defensive-advance-compat.mjs';
 const id='YmDi9KpCSdq3ATRP';
 const original=()=>({[id]:{uuid:id,source:[DEFENSIVE_ADVANCE_SOURCE],isActive:true,baseRules:[{type:'base',triggerType:'postInfo',target:'SelfEffect',value:RAISED_SHIELD_SOURCE,predicate:['origin:item:defensive-advance']}]},unrelated:{baseRules:[{predicate:['custom'],value:'other'}]}});
 
+test('missing Patreon selects the native PF2e shield effect',()=>{
+ const diagnostic=compatibility.defensiveAdvanceStartupCompatibility({game:{modules:new Map()},rules:null});
+ assert.equal(diagnostic.status,'native');
+});
+
 test('Defensive Advance keeps the exact upstream shield executor but requires actual Use and an unraised shield',()=>{
  const before=original(),result=buildDefensiveAdvancePatreonRepairs(before),rule=result.rules[id].baseRules[0];
  assert.deepEqual(before,original());assert.equal(rule.target,'SelfEffect');assert.equal(rule.value,RAISED_SHIELD_SOURCE);

@@ -1,5 +1,6 @@
 import {isActiveGM} from './native-context.mjs';
 import {SerialActions} from './runtime.mjs';
+import {failedReply,replyError} from './errors.mjs';
 
 const ID='pf2e-third-party-automation', TOOL='pf2e-toolbelt';
 const CLAIM='roaring-save:candidate', PROOF='roaring-save:proof';
@@ -120,7 +121,7 @@ export function createRoaringSaveEvidence({game,fromUuid=globalThis.fromUuid,loo
    defer(async()=>{
     const payload={originalMessageUuid:record.message.uuid,sourceNonce:record.source.sourceNonce,invocationId};
     const response=isActiveGM(game)?await accept(payload,game.user.id):await socket.executeAsUser(CLAIM,scope.gmId,payload);
-    if(response?.ok===false)throw Error(response.error);
+    if(response?.ok===false)throw replyError(response);
    });
   }catch(error){const task=manual(record,error.message);defer(()=>task);}
  }
@@ -161,7 +162,7 @@ export function createRoaringSaveEvidence({game,fromUuid=globalThis.fromUuid,loo
   const target=await fromUuid(record.source.targetUuid);
   if(target?.actor?.uuid!==record.source.targetActorUuid||target.actor.testUserPermission?.(user,'OWNER')!==true)throw Error('candidate-not-owner');
   const result=sender===game.user.id?{ok:true,value:await prove(payload,game.user.id)}:await socket.executeAsUser(PROOF,sender,payload);
-  if(!result?.ok)throw Error(result?.error??'candidate-proof-unavailable');
+  if(!result?.ok)throw replyError(result,'candidate-proof-unavailable');
   const proof=result.value;
   if(!isActiveGM(game)||!current(record)||proof?.rollerUserId!==sender||proof.gmId!==game.user.id||proof.invocationId!==payload.invocationId||!equal(proof.source,record.source))throw Error('candidate-proof-mismatch');
   // A failed/spoofed request must not mutate an authentic source, including its
@@ -195,8 +196,8 @@ export function createRoaringSaveEvidence({game,fromUuid=globalThis.fromUuid,loo
   if(installed)return cleanup;installed=true;generation++;Hooks=api;socket=rpc;
   const on=(name,fn)=>hooks.push([name,Hooks.on(name,fn)]);
   on('pf2e-toolbelt.rollSave',event=>capture(event));on('pf2e-toolbelt.rerollSave',event=>capture(event,true));on('updateChatMessage',observe);
-  socket.register(PROOF,async function(payload){try{return {ok:true,value:await prove(payload,this.socketdata?.userId)}}catch(error){return {ok:false,error:error.message}}});
-  socket.register(CLAIM,async function(payload){try{return await accept(payload,this.socketdata?.userId)}catch(error){return {ok:false,error:error.message}}});
+  socket.register(PROOF,async function(payload){try{return {ok:true,value:await prove(payload,this.socketdata?.userId)}}catch(error){return failedReply(error)}});
+  socket.register(CLAIM,async function(payload){try{return await accept(payload,this.socketdata?.userId)}catch(error){return failedReply(error)}});
   return cleanup;
  }
  function cleanup(){for(const[name,id]of hooks.splice(0))Hooks.off(name,id);installed=false;generation++;local.clear();records.clear();}

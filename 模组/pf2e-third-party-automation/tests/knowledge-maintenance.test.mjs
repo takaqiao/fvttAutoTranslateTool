@@ -6,6 +6,9 @@ import {runInNewContext} from 'node:vm';
 import {createKnowledgeAutomation,KNOWLEDGE_SOURCES} from '../scripts/knowledge-automation.mjs';
 import {MODULE_ID as M} from '../scripts/rules.mjs';
 
+const BASE_HOOKS=9;
+// Two authority listeners plus eight document-change recorders, installed with the first GM batch.
+const MAINTENANCE_HOOKS=10;
 function hooks(){
  const events=new Map();let id=0;
  return {on(name,fn){const rows=events.get(name)??new Map();events.set(name,rows);rows.set(++id,fn);return id},off(name,key){events.get(name)?.delete(key)},async emit(name,...args){await Promise.all([...events.get(name)?.values()??[]].map(fn=>fn(...args)))},count(){return [...events.values()].reduce((n,rows)=>n+rows.size,0)}};
@@ -67,7 +70,7 @@ test('cosmetic combat updates do not inspect actors or expire knowledge effects'
 test('registration defers world recovery until relevant maintenance on GM and player clients',()=>{
  for(const isGM of [true,false]){
   const f=fixture(100);if(!isGM)f.game.user={id:'player',isGM:false};f.reset();const release=f.provider.register({Hooks:f.Hooks});
-  try{assert.equal(f.scans,0);assert.equal(f.reads.size,0);assert.equal(f.Hooks.count(),20)}finally{release()}
+  try{assert.equal(f.scans,0);assert.equal(f.reads.size,0);assert.equal(f.Hooks.count(),BASE_HOOKS)}finally{release()}
   assert.equal(f.Hooks.count(),0);
  }
 });
@@ -89,24 +92,30 @@ for(const change of ['source replaced','synthetic rebound','recipient replaced',
  if(change==='GM changed')f.game.users.activeGM={id:'new-GM',isGM:true};
  resume(recipient);await pending;assert.deepEqual(f.deleted,[]);assert.deepEqual(f.updates,[]);assert.equal(source.flags[M].knowledge.strategistStates[0].cleanupDone,false);assert.deepEqual(f.errors,[]);release();
 });
-test('later turn maintenance visits the full cohort and expires current effects',async()=>{
- const f=fixture(100),target=f.game.actors.get('a0');f.effect(target);f.combat.round=1;const release=f.provider.register({Hooks:f.Hooks});await f.Hooks.emit('updateCombat',f.combat,{round:1});f.combat.round=2;f.reset();
+test('later turn maintenance revisits only actors that carried knowledge state and expires current effects',async()=>{
+ const f=fixture(100),target=f.game.actors.get('a0');f.effect(target);f.combat.round=1;const release=f.provider.register({Hooks:f.Hooks});await f.Hooks.emit('updateCombat',f.combat,{round:1});
+ assert.equal(f.scans,2);assert.equal(f.reads.size,100);f.combat.round=2;f.reset();
  await f.Hooks.emit('updateCombat',f.combat,{turn:0});
- assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);assert.equal(f.scans,2);
- assert.equal([...f.reads.keys()].filter(uuid=>uuid!==target.uuid).length,99);assert.equal(f.reads.size,100);for(const reads of f.reads.values())assert.equal(reads,1);assert.deepEqual(f.errors,[]);release();
+ assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);assert.equal(f.scans,0);assert.deepEqual([...f.reads.keys()],[target.uuid]);assert.equal(f.reads.get(target.uuid),1);
+ f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:1});assert.equal(f.scans,0);assert.equal(f.reads.size,0);assert.deepEqual(f.errors,[]);release();
+});
+test('turn maintenance reads only effect items when PF2e groups the inventory by type',async()=>{
+ const f=fixture(1),actor=f.game.actors.get('a0'),item=f.effect(actor);actor.itemTypes={effect:[item]};
+ const release=f.provider.register({Hooks:f.Hooks});f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});
+ assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.equal(f.reads.size,0);assert.deepEqual(f.errors,[]);release();
 });
 test('base actor changes discover new knowledge state on existing unlinked tokens',async()=>{
  const f=fixture(),base=f.game.actors.get('a0'),synthetic=f.actor('synthetic');synthetic.isToken=true;synthetic.uuid='Scene.scene.Token.token.Actor.a0';
  const token={id:'token',uuid:'Scene.scene.Token.token',actor:synthetic},scene={id:'scene',tokens:new Map([['token',token]])};token.parent=scene;synthetic.token=token;f.game.scenes.set(scene.id,scene);let dependents=0;base.getDependentTokens=()=>{dependents++;return [token]};
  const release=f.provider.register({Hooks:f.Hooks});await f.Hooks.emit('updateCombat',f.combat,{round:1});f.effect(synthetic);f.reset();await f.Hooks.emit('updateActor',base,{items:[]});
  assert.equal(f.reads.size,0);assert.equal(dependents,0);assert.equal(f.scans,0);f.reset();
- await f.Hooks.emit('updateCombat',f.combat,{round:2});assert.deepEqual(f.deleted,[[synthetic.uuid,'expiry']]);assert.equal(f.scans,2);release();
+ await f.Hooks.emit('updateCombat',f.combat,{round:2});assert.deepEqual(f.deleted,[[synthetic.uuid,'expiry']]);assert.equal(f.scans,0);assert.equal(dependents,1);release();
 });
 test('unknown combat fields remain conservative and preserve unresolved attack claims',async()=>{
  const f=fixture(),source=f.game.actors.get('a0');source.flags[M]={knowledge:{strategistStates:[{id:'state',status:'claimed',claim:'unresolved',combatId:f.combat.id,targetUuid:'Scene.scene.Token.enemy'}]}};
  source.items.set('stance-feat',{sourceId:KNOWLEDGE_SOURCES.stance});source.items.set('stance-effect',{sourceId:KNOWLEDGE_SOURCES.stanceEffect});
  const release=f.provider.register({Hooks:f.Hooks});await f.Hooks.emit('updateCombat',f.combat,{round:1});f.reset();await f.Hooks.emit('updateCombat',f.combat,{futureField:true});
- assert.equal(source.flags[M].knowledge.strategistStates[0].claim,'unresolved');assert.deepEqual(f.deleted,[]);assert.equal(f.scans,2);assert.deepEqual(f.errors,[]);release();
+ assert.equal(source.flags[M].knowledge.strategistStates[0].claim,'unresolved');assert.deepEqual(f.deleted,[]);assert.equal(f.scans,0);assert.deepEqual([...f.reads.keys()],[source.uuid]);assert.deepEqual(f.errors,[]);release();
 });
 test('unknown claims survive combat deletion without a stance or native result',async()=>{
  const f=fixture(1),source=f.game.actors.get('a0'),state={id:'state',status:'claimed',claim:'unknown',combatId:f.combat.id};source.flags[M]={knowledge:{strategistStates:[state]}};
@@ -170,14 +179,14 @@ for(const position of [0,49])test(`ordinary actor notification does no inventory
  f.combat.round=1;const release=f.provider.register({Hooks:f.Hooks});await f.Hooks.emit('updateCombat',f.combat,{round:1});f.reset();await f.Hooks.emit('updateActor',target,{});
  assert.equal(f.itemVisits.size,0);assert.equal(f.reads.size,0);assert.equal(f.scans,0);
  f.combat.round=2;f.reset();
- await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,2);assert.equal(f.reads.get(target.uuid),1);assert.equal(f.itemVisits.get(target.uuid),50);assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);assert.deepEqual(f.errors,[]);release();
+ await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,0);assert.equal(f.reads.get(target.uuid),1);assert.equal(f.itemVisits.get(target.uuid),50);assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);assert.deepEqual(f.errors,[]);release();
 });
 
 test('ordinary actor notification preserves an unknown claim without doing maintenance',async()=>{
  const f=fixture(1),target=f.game.actors.get('a0');target.flags[M]={knowledge:{strategistStates:[{id:'state',status:'claimed',claim:'unknown',combatId:f.combat.id}]}};
  f.combat.round=1;const release=f.provider.register({Hooks:f.Hooks});await f.Hooks.emit('updateCombat',f.combat,{round:1});f.reset();await f.Hooks.emit('updateActor',target,{});
  assert.equal(f.reads.size,0);assert.equal(target.flags[M].knowledge.strategistStates[0].claim,'unknown');
- f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,2);assert.equal(f.reads.get(target.uuid),1);assert.equal(target.flags[M].knowledge.strategistStates[0].claim,'unknown');assert.deepEqual(f.updates,[]);assert.deepEqual(f.errors,[]);release();
+ f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,0);assert.equal(f.reads.get(target.uuid),1);assert.equal(target.flags[M].knowledge.strategistStates[0].claim,'unknown');assert.deepEqual(f.updates,[]);assert.deepEqual(f.errors,[]);release();
 });
 
 for(const client of ['player','non-active-GM'])test(`${client} ordinary notifications do not inspect actors or dependent tokens`,async()=>{
@@ -196,13 +205,13 @@ for(const event of ['userConnected','updateUser'])test(`${event} loss and immedi
  f.game.users.activeGM=otherGM;const lost=f.Hooks.emit(event,otherGM,event==='userConnected'?true:{role:4});f.game.users.activeGM=f.gm;const regained=f.Hooks.emit(event,otherGM,event==='userConnected'?false:{role:1});await Promise.all([lost,regained]);
  assert.equal(f.scans,0);assert.equal(f.reads.size,0);assert.deepEqual(f.deleted,[]);
  f.combat.round=2;await f.Hooks.emit('updateCombat',f.combat,{round:2});assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);
- f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);assert.deepEqual(f.errors,[]);release();
+ f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,0);assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);assert.deepEqual(f.errors,[]);release();
 });
 
-test('user notifications with unchanged GM authority leave maintenance to the next full cohort',async()=>{
+test('user notifications with unchanged GM authority leave maintenance to the next turn',async()=>{
  const f=fixture(1),target=f.game.actors.get('a0');f.effect(target);f.combat.round=1;const release=f.provider.register({Hooks:f.Hooks});await f.Hooks.emit('updateCombat',f.combat,{round:1});f.reset();
  await f.Hooks.emit('updateUser',{id:'player',isGM:false},{name:'Renamed'});await f.Hooks.emit('userConnected',{id:'player',isGM:false},true);assert.equal(f.scans,0);assert.equal(f.reads.size,0);
- f.combat.round=2;await f.Hooks.emit('updateCombat',f.combat,{round:2});assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);assert.deepEqual(f.errors,[]);release();
+ f.combat.round=2;await f.Hooks.emit('updateCombat',f.combat,{round:2});assert.equal(f.scans,0);assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);assert.deepEqual(f.errors,[]);release();
 });
 
 test('a disabled combat request waits for a fresh cohort after GM authority returns',async()=>{
@@ -236,14 +245,14 @@ test('recovery observes scene imports and current synthetic replacements skipped
 
 for(const changes of [{futureField:true},{}])test(`active GM unknown actor changes discover new timing: ${JSON.stringify(changes)}`,async()=>{
  const f=fixture(1),target=f.game.actors.get('a0'),release=f.provider.register({Hooks:f.Hooks});await f.Hooks.emit('updateCombat',f.combat,{turn:0});f.effect(target);await f.Hooks.emit('updateActor',target,changes);f.reset();
- await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);assert.equal(f.scans,2);assert.deepEqual(f.errors,[]);release();
+ await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);assert.equal(f.scans,0);assert.deepEqual(f.errors,[]);release();
 });
 
 test('socket disconnect cancels its cohort and waits for a normal combat event',async()=>{
  const socket=connection(),f=fixture(1,{socket}),target=f.game.actors.get('a0');f.effect(target);f.combat.round=1;const release=f.provider.register({Hooks:f.Hooks});await f.Hooks.emit('updateCombat',f.combat,{round:1});f.reset();
  socket.emit('disconnect');socket.emit('connect');assert.equal(f.scans,0);assert.equal(f.reads.size,0);assert.deepEqual(f.deleted,[]);
  f.combat.round=2;await f.Hooks.emit('updateCombat',f.combat,{round:2});assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);assert.equal(socket.count('disconnect'),1);
- f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);release();assert.equal(socket.count('disconnect'),0);assert.equal(f.Hooks.count(),0);
+ f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,0);assert.deepEqual(f.deleted,[[target.uuid,'expiry']]);release();assert.equal(socket.count('disconnect'),0);assert.equal(f.Hooks.count(),0);
 });
 
 test('a repeated old release preserves new hooks and the new socket connection',async()=>{
@@ -276,7 +285,7 @@ test('maintenance reads truthy timing again before deciding expiry',async()=>{
  }finally{release()}
 });
 
-for(const mode of ['none','one','all'])test(`each scheduled cohort maintains every inventory once: ${mode}`,async()=>{
+for(const mode of ['none','one','all'])test(`the first cohort maintains every inventory once and later ones only timed actors: ${mode}`,async()=>{
  const f=fixture(10),timed=[],original=[];f.combat.round=1;
  for(const [actorIndex,actor]of [...f.game.actors.values()].entries()){
   actor.items.clear();for(let itemIndex=0;itemIndex<50;itemIndex++){
@@ -290,11 +299,11 @@ for(const mode of ['none','one','all'])test(`each scheduled cohort maintains eve
  for(const [actor,items]of original){assert.equal(f.reads.get(actor.uuid),1);assert.equal(f.itemVisits.get(actor.uuid),50);assert.deepEqual([...actor.items],items);for(const [id,item]of items)assert.equal(actor.items.get(id),item)}
  assert.deepEqual(f.deleted,[]);assert.deepEqual(f.updates,[]);assert.deepEqual(f.errors,[]);
  f.combat.round=2;f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});
- assert.equal(f.scans,2);assert.deepEqual(f.deleted,timed.map(actor=>[actor.uuid,'expiry']));
- assert.deepEqual([...f.reads.keys()],original.map(([actor])=>actor.uuid));assert.equal([...f.itemVisits.values()].reduce((sum,visits)=>sum+visits,0),500);
- for(const [actor]of original){assert.equal(f.reads.get(actor.uuid),1);assert.equal(f.itemVisits.get(actor.uuid),50)}
- f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,2);assert.equal([...f.itemVisits.values()].reduce((sum,visits)=>sum+visits,0),{none:500,one:499,all:490}[mode]);
- for(const [actor]of original)assert.equal(f.reads.get(actor.uuid),1);assert.deepEqual(f.deleted,timed.map(actor=>[actor.uuid,'expiry']));assert.deepEqual(f.errors,[]);release();
+ assert.equal(f.scans,0);assert.deepEqual(f.deleted,timed.map(actor=>[actor.uuid,'expiry']));
+ assert.deepEqual([...f.reads.keys()],timed.map(actor=>actor.uuid));assert.equal([...f.itemVisits.values()].reduce((sum,visits)=>sum+visits,0),50*timed.length);
+ for(const actor of timed){assert.equal(f.reads.get(actor.uuid),1);assert.equal(f.itemVisits.get(actor.uuid),50)}
+ f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,0);assert.equal(f.reads.size,0);
+ assert.deepEqual(f.deleted,timed.map(actor=>[actor.uuid,'expiry']));assert.deepEqual(f.errors,[]);release();
 });
 
 test('each cohort maintains a linked world actor inventory once',async()=>{
@@ -304,8 +313,8 @@ test('each cohort maintains a linked world actor inventory once',async()=>{
  const release=f.provider.register({Hooks:f.Hooks});f.reset();await f.Hooks.emit('updateCombat',f.combat,{round:1});
  assert.equal(f.itemVisits.get(actor.uuid),50);assert.equal(f.reads.get(actor.uuid),1);assert.equal(f.scans,2);assert.equal(actor.items.get('expiry'),effect);assert.deepEqual(f.deleted,[]);assert.deepEqual(f.updates,[]);
  f.combat.round=2;f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});
- assert.equal(f.scans,2);assert.equal(f.reads.get(actor.uuid),1);assert.equal(f.itemVisits.get(actor.uuid),50);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);
- f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,2);assert.equal(f.reads.get(actor.uuid),1);assert.equal(f.itemVisits.get(actor.uuid),49);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.deepEqual(f.errors,[]);release();
+ assert.equal(f.scans,0);assert.equal(f.reads.get(actor.uuid),1);assert.equal(f.itemVisits.get(actor.uuid),50);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);
+ f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,0);assert.equal(f.reads.size,0);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.deepEqual(f.errors,[]);release();
 });
 
 test('each cohort maintains only the last actor object with a shared UUID',async()=>{
@@ -319,7 +328,7 @@ test('each cohort maintains only the last actor object with a shared UUID',async
  actor.items.values=()=>{worldReads++;return worldValues()};replacement.items.values=()=>{syntheticReads++;return syntheticValues()};
  const release=f.provider.register({Hooks:f.Hooks});f.reset();await f.Hooks.emit('updateCombat',f.combat,{round:1});
  assert.equal(f.itemVisits.get(actor.uuid),50);assert.equal(worldReads,0);assert.equal(syntheticReads,1);assert.deepEqual(f.deleted,[]);assert.deepEqual(f.updates,[]);
- f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.reads.get(actor.uuid),1);assert.equal(f.itemVisits.get(actor.uuid),50);assert.equal(f.scans,2);assert.equal(worldReads,0);assert.equal(syntheticReads,2);
+ f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.reads.size,0);assert.equal(f.scans,0);assert.equal(worldReads,0);assert.equal(syntheticReads,1);
  scene.tokens.delete(token.id);await f.Hooks.emit('deleteToken',token);const linked={id:'new-linked',uuid:'Scene.scene.Token.new-linked',actor,parent:scene};scene.tokens.set(linked.id,linked);await f.Hooks.emit('createToken',linked);f.combat.round=2;f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});
  assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.equal(replacement.items.size,50);assert.deepEqual(f.errors,[]);release();
 });
@@ -358,35 +367,73 @@ test('fallback maintenance reads later actor timing after an earlier actor delet
  assert.deepEqual(f.deleted,[[first.uuid,'expiry'],[later.uuid,'expiry']]);assert.deepEqual(f.updates,[]);assert.deepEqual(f.errors,[]);release();
 });
 
-test('a maintenance write failure does not retry the business write',async()=>{
+test('a maintenance write failure goes to the console and does not retry the business write',async t=>{
  const f=fixture(1),actor=f.game.actors.get('a0'),effect=f.effect(actor),error=Error('expiry delete failed');let attempts=0;
+ const logged=t.mock.method(console,'error',()=>{});
  actor.deleteEmbeddedDocuments=async()=>{attempts++;throw error};const release=f.provider.register({Hooks:f.Hooks});
- await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(attempts,1);assert.deepEqual(f.errors,[error]);assert.deepEqual(f.deleted,[]);
+ await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(attempts,1);assert.deepEqual(f.errors,[]);assert.deepEqual(f.deleted,[]);
+ assert.deepEqual(logged.mock.calls.map(call=>call.arguments[1]),[error]);
  effect.flags[M].knowledge.timing.round=3;f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});
- assert.equal(f.scans,2);assert.equal(attempts,1);assert.deepEqual(f.errors,[error]);assert.deepEqual(f.updates,[]);release();
+ assert.equal(f.scans,0);assert.equal(f.reads.get(actor.uuid),1);assert.equal(attempts,1);assert.deepEqual(f.errors,[]);assert.equal(logged.mock.callCount(),1);assert.deepEqual(f.updates,[]);release();
 });
 
-test('registration installs only two authority listeners on the first relevant active GM request',async()=>{
+test('registration installs authority and change listeners only on the first relevant active GM request',async()=>{
  const socket=connection(),f=fixture(1,{socket}),release=f.provider.register({Hooks:f.Hooks});
  try{
-  assert.equal(f.Hooks.count(),20);assert.equal(socket.count('disconnect'),1);
-  await f.Hooks.emit('updateCombat',f.combat,{name:'Renamed'});assert.equal(f.Hooks.count(),20);
-  f.game.user={id:'player',isGM:false};await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.Hooks.count(),20);
-  f.game.user=f.gm;f.game.users.activeGM={id:'other',isGM:true};await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.Hooks.count(),20);
-  f.game.users.activeGM=f.gm;await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.Hooks.count(),22);
-  f.provider.register({Hooks:f.Hooks})();assert.equal(f.Hooks.count(),22);
-  f.game.users.activeGM={id:'other',isGM:true};await f.Hooks.emit('updateUser',f.game.users.activeGM,{role:4});assert.equal(f.Hooks.count(),22);
-  f.game.users.activeGM=f.gm;await f.Hooks.emit('userConnected',f.gm,true);await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.Hooks.count(),22);
+  assert.equal(f.Hooks.count(),BASE_HOOKS);assert.equal(socket.count('disconnect'),1);
+  await f.Hooks.emit('updateCombat',f.combat,{name:'Renamed'});assert.equal(f.Hooks.count(),BASE_HOOKS);
+  f.game.user={id:'player',isGM:false};await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.Hooks.count(),BASE_HOOKS);
+  f.game.user=f.gm;f.game.users.activeGM={id:'other',isGM:true};await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.Hooks.count(),BASE_HOOKS);
+  f.game.users.activeGM=f.gm;await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.Hooks.count(),BASE_HOOKS+MAINTENANCE_HOOKS);
+  f.provider.register({Hooks:f.Hooks})();assert.equal(f.Hooks.count(),BASE_HOOKS+MAINTENANCE_HOOKS);
+  f.game.users.activeGM={id:'other',isGM:true};await f.Hooks.emit('updateUser',f.game.users.activeGM,{role:4});assert.equal(f.Hooks.count(),BASE_HOOKS+MAINTENANCE_HOOKS);
+  f.game.users.activeGM=f.gm;await f.Hooks.emit('userConnected',f.gm,true);await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.Hooks.count(),BASE_HOOKS+MAINTENANCE_HOOKS);
   assert.deepEqual(f.deleted,[]);assert.deepEqual(f.updates,[]);assert.deepEqual(f.errors,[]);
  }finally{release()}
  assert.equal(f.Hooks.count(),0);assert.equal(socket.count('disconnect'),0);
 });
 
-test('direct item deletion and public maintenance do not activate scheduled maintenance',async()=>{
- const f=fixture(1),actor=f.game.actors.get('a0'),item={id:'removed',actor,type:'weapon'},release=f.provider.register({Hooks:f.Hooks});
+test('public maintenance stays direct while item deletion schedules maintenance of that actor only',async()=>{
+ const f=fixture(3),actor=f.game.actors.get('a0'),item={id:'removed',actor,type:'weapon'},release=f.provider.register({Hooks:f.Hooks});
  try{
-  await f.provider.maintain(actor);await f.Hooks.emit('deleteItem',item);
-  assert.equal(f.Hooks.count(),20);assert.equal(f.scans,0);assert.deepEqual(f.errors,[]);
+  await f.provider.maintain(actor);assert.equal(f.Hooks.count(),BASE_HOOKS);
+  f.effect(actor);f.reset();await f.Hooks.emit('deleteItem',item);
+  assert.equal(f.Hooks.count(),BASE_HOOKS+MAINTENANCE_HOOKS);assert.equal(f.scans,0);assert.deepEqual([...f.reads.keys()],[actor.uuid]);
+  assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.deepEqual(f.errors,[]);
+ }finally{release()}
+});
+
+test('item deletion during a maintenance write waits for that batch instead of deleting the same effect again',async()=>{
+ let resume,entered;const waiting=new Promise(resolve=>resume=resolve),started=new Promise(resolve=>entered=resolve);
+ const f=fixture(1),actor=f.game.actors.get('a0');f.effect(actor);
+ const remove=actor.deleteEmbeddedDocuments.bind(actor);actor.deleteEmbeddedDocuments=async(type,ids)=>{entered();await waiting;return remove(type,ids)};
+ const release=f.provider.register({Hooks:f.Hooks});
+ try{
+  const pending=f.Hooks.emit('updateCombat',f.combat,{turn:0});await started;f.reset();
+  const removed=f.Hooks.emit('deleteItem',{id:'native',actor,type:'effect'});await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.reads.size,0);
+  resume();await Promise.all([pending,removed]);
+  assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.deepEqual(f.errors,[]);
+ }finally{resume();release()}
+});
+
+for(const removeEffects of [true,false])test(`turn maintenance ${removeEffects?'leaves an expired knowledge effect to PF2e':'deletes an expired knowledge effect while PF2e keeps it'}`,async()=>{
+ const f=fixture(1),actor=f.game.actors.get('a0'),item=f.effect(actor);item.isExpired=true;
+ f.game.pf2e={settings:{automation:{removeEffects}}};
+ const release=f.provider.register({Hooks:f.Hooks});
+ try{
+  await f.Hooks.emit('updateCombat',f.combat,{turn:0});
+  assert.deepEqual(f.deleted,removeEffects?[]:[[actor.uuid,'expiry']]);assert.equal(actor.items.has('expiry'),removeEffects);assert.deepEqual(f.errors,[]);
+ }finally{release()}
+});
+
+test('combat deletion removes knowledge round effects PF2e leaves on an ended encounter',async()=>{
+ const f=fixture(1),actor=f.game.actors.get('a0'),item=f.effect(actor);item.remainingDuration={expired:true};
+ f.game.pf2e={settings:{automation:{removeEffects:true}}};
+ const release=f.provider.register({Hooks:f.Hooks});
+ try{
+  f.game.combat=null;await f.Hooks.emit('deleteCombat',f.combat);
+  assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.deepEqual(f.errors,[]);
  }finally{release()}
 });
 
@@ -419,8 +466,8 @@ test('ordinary Doc changes during discovery do not rerun the captured cohort',as
  try{
   await f.Hooks.emit('updateCombat',f.combat,{turn:0});
   assert.equal(notified,true);assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.deepEqual(f.errors,[]);
-  f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);
-  f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,2);assert.deepEqual(f.errors,[]);assert.deepEqual(f.updates,[]);
+  f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,0);assert.equal(f.reads.size,0);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);
+  f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,0);assert.deepEqual(f.errors,[]);assert.deepEqual(f.updates,[]);
  }finally{release()}
 });
 
@@ -444,7 +491,7 @@ for(const phase of ['world enumeration','UUID deduplication'])for(const change o
   assert.equal(changed,true);assert.deepEqual(f.deleted,[]);assert.deepEqual(f.updates,[]);assert.deepEqual(f.errors,[]);assert.equal(first.items.has('old'),true);
   f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});
   assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[current.uuid,'current'],[later.uuid,'later']]);assert.equal(first.items.has('old'),true);
-  f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,2);assert.deepEqual(f.errors,[]);assert.equal(socket.count('disconnect'),1);
+  f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.equal(f.scans,0);assert.deepEqual(f.errors,[]);assert.equal(socket.count('disconnect'),1);
  }finally{release()}
  assert.equal(f.Hooks.count(),0);assert.equal(socket.count('disconnect'),0);
 });
@@ -461,7 +508,7 @@ test('a synchronous state notification remains visible to the next fresh cohort'
   await f.Hooks.emit('updateCombat',f.combat,{turn:0});
   assert.equal(notified,true);assert.deepEqual(f.deleted,[]);assert.deepEqual(f.updates,[]);assert.deepEqual(f.errors,[]);
   f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});
-  assert.equal(f.scans,2);assert.equal(f.reads.get(actor.uuid),1);assert.deepEqual(knowledge.strategistStates,[state]);assert.deepEqual(f.errors,[]);
+  assert.equal(f.scans,0);assert.equal(f.reads.get(actor.uuid),1);assert.deepEqual(knowledge.strategistStates,[state]);assert.deepEqual(f.errors,[]);
  }finally{release()}
 });
 
@@ -470,18 +517,19 @@ for(const inventory of ['missing','contents fallback'])test(`a new cohort mainta
  const release=f.provider.register({Hooks:f.Hooks});
  try{
   await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.deepEqual(f.deleted,[]);assert.deepEqual(f.errors,[]);
-  actor.items=items;f.effect(actor);f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});
-  assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.equal(f.reads.get(actor.uuid),1);assert.deepEqual(f.errors,[]);assert.deepEqual(f.updates,[]);
+  // Without a collection the first pass cannot know the actor's state; a contents-only one was read in full.
+  actor.items=items;await f.Hooks.emit('createItem',f.effect(actor));f.reset();await f.Hooks.emit('updateCombat',f.combat,{turn:0});
+  assert.equal(f.scans,inventory==='missing'?2:0);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.equal(f.reads.get(actor.uuid),1);assert.deepEqual(f.errors,[]);assert.deepEqual(f.updates,[]);
  }finally{actor.items=items;release()}
 });
 
 test('native registration counts only provider listeners through lazy activation and release',async t=>{
  const f=fixture(1),native=attachNative(f,t),external=native.api.on('updateActor',()=>{}),baseline=native.count(),release=f.provider.register({Hooks:native.api});
  try{
-  assert.equal(native.count()-baseline,20);
-  native.callAll('updateCombat',f.combat,{name:'Renamed'});await native.drain();assert.equal(native.count()-baseline,20);
-  native.callAll('updateCombat',f.combat,{turn:0});await native.drain();assert.equal(native.count()-baseline,22);
-  native.callAll('updateCombat',f.combat,{turn:0});await native.drain();assert.equal(native.count()-baseline,22);assert.deepEqual(native.errors,[]);assert.deepEqual(f.errors,[]);
+  assert.equal(native.count()-baseline,BASE_HOOKS);
+  native.callAll('updateCombat',f.combat,{name:'Renamed'});await native.drain();assert.equal(native.count()-baseline,BASE_HOOKS);
+  native.callAll('updateCombat',f.combat,{turn:0});await native.drain();assert.equal(native.count()-baseline,BASE_HOOKS+MAINTENANCE_HOOKS);
+  native.callAll('updateCombat',f.combat,{turn:0});await native.drain();assert.equal(native.count()-baseline,BASE_HOOKS+MAINTENANCE_HOOKS);assert.deepEqual(native.errors,[]);assert.deepEqual(f.errors,[]);
  }finally{release()}
  assert.equal(native.count()-baseline,0);native.api.off('updateActor',external);assert.equal(native.count(),1);
 });
@@ -494,7 +542,7 @@ for(const placement of ['before','after'])test(`native world replacement ${place
   if(placement==='before')external();native.callAll('updateCombat',f.combat,{round:1});await native.drain();if(placement==='after')external();
   native.callAll('updateActor',old,{});assert.equal(f.game.actors.get(old.id),current);assert.equal(continued,1);await native.drain();
   f.combat.round=2;f.reset();native.callAll('updateCombat',f.combat,{turn:0});await native.drain();
-  assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[current.uuid,'current']]);assert.equal(old.items.has('old'),true);assert.deepEqual(f.updates,[]);
+  assert.equal(f.scans,0);assert.deepEqual(f.deleted,[[current.uuid,'current']]);assert.equal(old.items.has('old'),true);assert.deepEqual(f.updates,[]);
   native.callAll('updateActor',current,{});await native.drain();native.callAll('updateCombat',f.combat,{turn:0});await native.drain();
   assert.deepEqual(f.deleted,[[current.uuid,'current']]);assert.equal(old.items.has('old'),true);assert.deepEqual(native.errors,[]);assert.deepEqual(f.errors,[]);
  }finally{release()}
@@ -546,7 +594,7 @@ for(const placement of ['before','after'])test(`native combined token notificati
   if(placement==='before')external();native.callAll('updateCombat',f.combat,{round:1});await native.drain();if(placement==='after')external();
   token.actor=current;f.reset();native.callAll('updateToken',token,{actorId:'current',actorLink:false,delta:{items:[]}});
   assert.equal(continued,1);assert.equal(readsAtExternal,0);assert.equal(f.reads.size,0);assert.equal(f.scans,0);await native.drain();
-  f.combat.round=2;f.reset();native.callAll('updateCombat',f.combat,{turn:0});await native.drain();assert.equal(f.scans,2);assert.equal(f.reads.get(current.uuid),1);
+  f.combat.round=2;f.reset();native.callAll('updateCombat',f.combat,{turn:0});await native.drain();assert.equal(f.scans,0);assert.equal(f.reads.get(current.uuid),1);
   assert.deepEqual(f.deleted,[[current.uuid,'current']]);assert.equal(old.items.has('old'),true);assert.deepEqual(f.updates,[]);assert.deepEqual(native.errors,[]);assert.deepEqual(f.errors,[]);
  }finally{release()}
  assert.equal(native.count(),2);
@@ -560,8 +608,8 @@ test('native external timing error is isolated and the next cohort discovers the
   Object.defineProperty(knowledge,'timing',{configurable:true,get(){attempts++;throw error}});native.api.on('updateItem',()=>{void knowledge.timing});native.api.on('updateItem',()=>{continued++});
   native.callAll('updateItem',item,{});assert.equal(continued,1);assert.equal(attempts,1);assert.equal(native.errors.length,1);assert.equal(native.errors[0].cause,error);await native.drain();assert.deepEqual(f.errors,[]);
   Object.defineProperty(knowledge,'timing',{configurable:true,writable:true,value:timing});f.reset();native.callAll('updateCombat',f.combat,{turn:0});await native.drain();
-  assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.equal(attempts,1);assert.equal(native.errors.length,1);assert.deepEqual(f.errors,[]);
-  f.reset();native.callAll('updateCombat',f.combat,{turn:0});await native.drain();assert.equal(f.scans,2);assert.equal(f.reads.get(actor.uuid),1);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.deepEqual(f.updates,[]);
+  assert.equal(f.scans,0);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.equal(attempts,1);assert.equal(native.errors.length,1);assert.deepEqual(f.errors,[]);
+  f.reset();native.callAll('updateCombat',f.combat,{turn:0});await native.drain();assert.equal(f.scans,0);assert.equal(f.reads.size,0);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.deepEqual(f.updates,[]);
  }finally{release()}
  assert.equal(native.count(),3);
 });
@@ -578,8 +626,8 @@ test('native combined token external error cannot suppress later listeners or cu
   f.reset();native.callAll('updateToken',token,{actorId:'current',actorLink:false,delta:{items:[]}});
   assert.equal(attempts,2);assert.equal(continued,1);assert.equal(native.errors.length,1);assert.equal(native.errors[0].cause,error);assert.deepEqual(f.errors,[]);await native.drain();
   current.items.values=values;f.combat.round=2;f.reset();native.callAll('updateCombat',f.combat,{turn:0});await native.drain();
-  assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[current.uuid,'current']]);assert.equal(old.items.has('old'),true);assert.equal(native.errors.length,1);assert.deepEqual(f.errors,[]);
-  f.reset();native.callAll('updateCombat',f.combat,{turn:0});await native.drain();assert.equal(f.scans,2);assert.deepEqual(f.deleted,[[current.uuid,'current']]);assert.deepEqual(f.updates,[]);
+  assert.equal(f.scans,0);assert.deepEqual(f.deleted,[[current.uuid,'current']]);assert.equal(old.items.has('old'),true);assert.equal(native.errors.length,1);assert.deepEqual(f.errors,[]);
+  f.reset();native.callAll('updateCombat',f.combat,{turn:0});await native.drain();assert.equal(f.scans,0);assert.deepEqual(f.deleted,[[current.uuid,'current']]);assert.deepEqual(f.updates,[]);
  }finally{release()}
  assert.equal(native.count(),3);
 });
@@ -591,10 +639,10 @@ test('native partial authority installation removes only its new listeners and w
  native.api.on=(...args)=>{attemptedHookNames.push(args[0]);if(++attempts===2)throw error;return on(...args)};
  try{
   native.callAll('updateCombat',f.combat,{turn:0});await native.drain();
-  assert.deepEqual(f.errors,[error]);assert.equal(f.errors[0],error);assert.equal(attempts,2);assert.deepEqual(attemptedHookNames,['updateUser','userConnected']);assert.equal(native.count()-baseline,20);assert.equal(socket.count('disconnect'),1);
+  assert.deepEqual(f.errors,[error]);assert.equal(f.errors[0],error);assert.equal(attempts,2);assert.deepEqual(attemptedHookNames,['updateUser','userConnected']);assert.equal(native.count()-baseline,BASE_HOOKS);assert.equal(socket.count('disconnect'),1);
   assert.deepEqual(f.deleted,[]);assert.deepEqual(f.updates,[]);assert.deepEqual(native.errors,[]);
   native.api.on=on;native.callAll('updateCombat',f.combat,{turn:0});await native.drain();
-  assert.equal(native.count()-baseline,22);assert.equal(attempts,2);assert.deepEqual(f.errors,[error]);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.deepEqual(native.errors,[]);
+  assert.equal(native.count()-baseline,BASE_HOOKS+MAINTENANCE_HOOKS);assert.equal(attempts,2);assert.deepEqual(f.errors,[error]);assert.deepEqual(f.deleted,[[actor.uuid,'expiry']]);assert.deepEqual(native.errors,[]);
  }finally{native.api.on=on;release()}
  assert.equal(native.count()-baseline,0);assert.equal(socket.count('disconnect'),0);
 });

@@ -5,7 +5,7 @@ import {createFearAutomation,FEAR_SOURCES} from '../scripts/fear-automation.mjs'
 import {Predicate, adjustments as nativeAdjustments, degree as nativeDegree} from './knowledge-pf2e-860-fixture.mjs';
 const M='pf2e-third-party-automation';
 const update=async function(changes){for(const[path,value]of Object.entries(changes)){let at=this;const keys=path.split('.');for(const k of keys.slice(0,-1))at=at[k]??={};at[keys.at(-1)]=value;}return this;};
-function fixture(type='attack-roll'){
+function fixture(type='attack-roll',answer){
  const gm={id:'gm',isGM:true,active:true},player={id:'player',active:true,settings:{showCheckDialogs:false}},users=new Map([[gm.id,gm],[player.id,player]]);users.activeGM=gm;
  const actor={id:'pc',uuid:'Actor.pc',type:'character',items:new Map(),flags:{},skills:{intimidation:{rank:4}},testUserPermission:u=>u===gm||u===player,isAllyOf:()=>false,update};
  const feat={id:'feat',actor,type:'feat',sourceId:FEAR_SOURCES.battle};actor.items.set(feat.id,feat);
@@ -18,7 +18,7 @@ function fixture(type='attack-roll'){
  const handlers=new Map(),Hooks={on:()=>1,off(){}},ownerGame={...game,user:player,pf2e:{...game.pf2e,actions:new Map()}},ownerHandlers=new Map();
  const use=(client,variant)=>async args=>{calls.push({client,variant,args});const check={id:'native-check',author:player,speaker:{actor:actor.id},rolls:[{total:25}],flags:{pf2e:{context:{type:'skill-check',options:args.rollOptions,target:{actor:enemy.uuid,token:target.uuid}}}},update};game.messages.set(check.id,check);return [{message:check}]};
  game.pf2e.actions.set('demoralize',{toActionVariant:variant=>({use:use('gm',variant)})});ownerGame.pf2e.actions.set('demoralize',{toActionVariant:variant=>({use:use('player',variant)})});
- const provider=createFearAutomation({game,fromUuid:async uuid=>docs.get(uuid),choose:async request=>{requests.push(request);return target.uuid;}});
+ const provider=createFearAutomation({game,fromUuid:async uuid=>docs.get(uuid),choose:async request=>{requests.push(request);return answer===undefined?target.uuid:answer;}});
  const ownerProvider=createFearAutomation({game:ownerGame,fromUuid:async uuid=>docs.get(uuid),choose:()=>assert.fail('the owner only opens native UI')});
  ownerProvider.register({Hooks,socket:{register:(name,fn)=>ownerHandlers.set(name,fn)}});
  provider.register({Hooks,socket:{register:(name,fn)=>handlers.set(name,fn),executeAsUser:async(name,userId,payload)=>{assert.equal(userId,player.id);return ownerHandlers.get(name).call({socketdata:{userId:gm.id}},payload);}}});
@@ -35,6 +35,12 @@ for(const type of ['attack-roll','initiative'])test(`Battle Cry ${type} keeps it
  assert.ok(start>=0&&end>start);const eventParams=new Function('game',`${source.slice(start,end)};return eventToRollParams;`)(f.ownerGame);
  assert.equal(eventParams(f.calls[0].args.event,{type:'check'}).skipDialog,false,'the chosen reaction must await the author native check window');
  assert.equal(f.message.flags[M].fear.battleCry.status,'done');
+});
+
+test('closing the Battle Cry offer declines it without a check',async()=>{
+ const f=fixture('initiative',null);await f.provider.battleCry(f.message,f.player.id);
+ assert.deepEqual(f.requests.map(r=>[r.title,r.prompt,r.cancel]),[['战吼','先攻后的自由动作','decline']]);
+ assert.equal(f.calls.length,0);assert.equal(f.message.flags[M].fear.battleCry.status,'declined');
 });
 
 test('an unauthenticated native fear request cannot open a player check',async()=>{
@@ -100,4 +106,18 @@ test('closing a native Battle Cry check releases its unused reaction reservation
 test('relinking the native target during the check cannot settle Battle Cry on the replacement actor',async()=>{
  const f=fixture(),native=f.ownerGame.pf2e.actions.get('demoralize');f.ownerGame.pf2e.actions.set('demoralize',{toActionVariant:variant=>({use:async args=>{const result=await native.toActionVariant(variant).use(args);f.target.actor={uuid:'Actor.replacement',items:new Map(),testUserPermission:()=>false};return result}})});
  await assert.rejects(f.provider.battleCry(f.message,f.player.id),/目标|来源|改变/);assert.equal(f.calls.length,1);assert.notEqual(f.message.flags[M].fear.battleCry.status,'done');
+});
+
+test('Patreon owns initiative while TPA can still offer the original critical hit reaction',async()=>{
+ for(const type of ['initiative','attack-roll']){
+  const f=fixture(type);f.game.modules=new Map([['patreon-v3',{active:true}]]);
+  await f.provider.battleCry(f.message,f.player.id);
+  assert.equal(f.requests.length,type==='initiative'?0:1);
+  assert.equal(f.calls.length,type==='initiative'?0:1);
+ }
+});
+for(const context of [{type:'skill-check'},{type:'attack-roll',outcome:'success'},{type:'initiative',isReroll:true}])test(`Battle Cry ignores ${JSON.stringify(context)} without reading the actor`,async()=>{
+ const f=fixture();let reads=0;f.message.flags.pf2e.context={...context,target:f.message.flags.pf2e.context.target};
+ const actor=f.message.actor;Object.defineProperty(f.message,'actor',{get(){reads++;return actor}});
+ await f.provider.battleCry(f.message,f.player.id);assert.equal(reads,0);assert.equal(f.requests.length,0);assert.equal(f.message.flags[M],undefined);
 });

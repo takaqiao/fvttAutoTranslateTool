@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createPartyAutomation,PARTY_SOURCES} from '../scripts/party-automation.mjs';
-import {registerUsageEvents,USE_ACTION_OPTION} from '../scripts/usage-events.mjs';
+import {registerUsageEvents,usageStatusHTML,USE_ACTION_OPTION} from '../scripts/usage-events.mjs';
 import {MODULE_ID as ID} from '../scripts/rules.mjs';
 
 const targetError='使用此能力时请选中一个其他生物作为目标。';
@@ -71,6 +71,10 @@ for(const kind of Object.keys(names))test(`actual ${names[kind]} Use with anothe
 for(const targets of ['missing','self','multiple'])test(`actual Party Use still rejects ${targets} targets and identifies its source ability`,async t=>{
  const f=fixture(t),item=f.source.items.get('anoint'),targetUuids=targets==='missing'?[]:targets==='self'?[f.origin.uuid]:[f.origin.uuid,f.target.uuid],message=f.card(item,{actualUse:true,targets:targetUuids});await f.receive(message);
  assert.equal(f.dispatches.length,1);assert.equal(message.flags[ID].usage.status,'error');assert.equal(f.errors.length,1);assert.ok(f.errors[0].message.startsWith(targetError));assert.match(f.errors[0].message,/能力：符血点化/);assert.equal(f.writes.effects,0);assert.equal(f.writes.frequency,0);
+});
+test('a missing Party target is shown on the usage card as written',async t=>{
+ const f=fixture(t),message=f.card(f.source.items.get('anoint'),{actualUse:true,targets:[]});await f.receive(message);
+ const usage=message.flags[ID].usage;assert.equal(usage.status,'error');assert.equal(usage.userFacing,true);assert.equal(usage.error,`${targetError}能力：符血点化`);assert.ok(usageStatusHTML(usage).includes(usage.error));
 });
 
 for(const entry of ['native-sheet','HUD','hotbar'])test(`player ${entry} Party Use retains the original actual-use boundary`,async t=>{

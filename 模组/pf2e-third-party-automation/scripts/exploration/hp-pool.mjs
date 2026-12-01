@@ -1,12 +1,5 @@
 import {canonicalJSON} from './revision-codec.mjs';
 
-// No script calls this. It stays exported for tests/exploration/manual-pool-batch.test.mjs:
-// tools/native-manual-pool-static-receiver/patch.mjs pins that test file's hash and refuses to load when it changes.
-export function deduplicatePoolEffects(effects) {
-  const selected=new Map();
-  for(const e of effects){const key=JSON.stringify([e.poolUUID,e.effectId]);if(!selected.has(key)||selected.get(key).amount<e.amount)selected.set(key,e)}
-  return [...selected.values()];
-}
 const health=a=>a?.modules?.['pf2e-toolbelt']?.shareData?.data?.health===true;
 const changed=(changes,path)=>Object.hasOwn(changes??{},path)?changes[path]:path.split('.').reduce((v,p)=>v?.[p],changes);
 const hpFields=changes=>Object.fromEntries(['system.attributes.hp.value','system.attributes.hp.sp.value','system.attributes.hp.temp'].map(k=>[k,k in changes?changes[k]:k.split('.').reduce((v,p)=>v?.[p],changes)]).filter(([,v])=>v!==undefined));

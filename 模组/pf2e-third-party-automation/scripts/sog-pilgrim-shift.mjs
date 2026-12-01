@@ -29,21 +29,26 @@ function replaceObject(patch,path,before,after) {
  removed(before,after,path);
 }
 
+const read=(source,path)=>path.split('.').reduce((at,key)=>at?.[key],source);
+const summary=s=>[s.baseItem??s.slug,s.group,s.damage&&`${s.damage.dice}${s.damage.die} ${s.damage.damageType}`,...(s.traits?.value??[]),s.usage?.value].filter(Boolean).join(' · ');
+const equal=(a,b)=>a===b||a!==null&&b!==null&&typeof a==='object'&&typeof b==='object'&&Object.keys(a).length===Object.keys(b).length&&Object.keys(a).every(k=>Object.hasOwn(b,k)&&equal(a[k],b[k]));
+
 /** The reward provider owns permissions, serialization, and the action receipt. */
 export function createPilgrimShift({game,fromUuid=globalThis.fromUuid}={}) {
  let choices;
  const currentActor=actor=>actor?.isToken?
   actor.token?.actor===actor&&game.scenes?.get(actor.token.parent?.id)===actor.token.parent&&actor.token.parent?.tokens?.get(actor.token.id)===actor.token:
   !!actor&&game.actors?.get(actor.id)===actor;
- function source(item,actor=item?.actor) {
-  if(rewardKey(item)!=='branch'||item.actor!==actor||!currentActor(actor)||actor.items?.get(item.id)!==item||!usableReward(item))throw new PilgrimError('请先持握大杉枝。');
+ function source(item,actor=item?.actor,{held=true}={}) {
+  if(rewardKey(item)!=='branch'||item.actor!==actor||!currentActor(actor)||actor.items?.get(item.id)!==item)throw new PilgrimError('大杉枝或其持有者已经改变。');
+  if(held&&!usableReward(item))throw new PilgrimError('请先持握大杉枝。');
   if(values(actor.items).some(effect=>effect.type==='effect'&&effect.flags?.[M]?.[PILGRIM_FLAG]?.kind==='tree'&&effect.flags[M][PILGRIM_FLAG].source===item.uuid))throw new PilgrimError('请先将大杉枝恢复为武器。');
  }
  async function list() {
   if(!choices){
    const pack=game.packs?.get(PACK);
    if(!pack)throw new PilgrimError('无法读取武器目录，请联系主持人。');
-   choices=pack.getIndex({fields:indexFields}).then(index=>values(index).filter(baseWeapon).map(entry=>({value:`Compendium.${PACK}.Item.${entry._id}`,label:entry.name})).filter(choice=>formPattern.test(choice.value)).sort((a,b)=>a.label.localeCompare(b.label)));
+   choices=pack.getIndex({fields:indexFields}).then(index=>values(index).filter(baseWeapon).map(entry=>({value:`Compendium.${PACK}.Item.${entry._id}`,label:entry.name,details:summary(entry.system)})).filter(choice=>formPattern.test(choice.value)).sort((a,b)=>a.label.localeCompare(b.label)));
    choices.catch(()=>{choices=undefined});
   }
   return choices;
@@ -53,10 +58,10 @@ export function createPilgrimShift({game,fromUuid=globalThis.fromUuid}={}) {
   const options=await list();source(item,actor);
   if(!options.length)throw new PilgrimError('没有可变成的单手近战武器。');
   const selected=await globalThis.foundry.applications.api.DialogV2.wait({
-   window:{title:'大杉枝变型'},content:`<div class="form-group"><label for="sog-pilgrim-form">武器形态</label><select id="sog-pilgrim-form" name="formUuid">${options.map(option=>`<option value="${escapeHTML(option.value)}">${escapeHTML(option.label)}</option>`).join('')}</select></div>`,
-   buttons:[{action:'shift',label:'变型',default:true,callback:(_event,button)=>button.form.elements.formUuid.value},{action:'cancel',label:'取消',callback:()=>null}],rejectClose:false,
+   window:{title:'大杉枝变型'},content:`<p>当前形态：${escapeHTML(summary(item.toObject().system))}</p><p>变型会替换基础武器、武器组、基础伤害、特征与用法。物品符文保留，GM 可撤销最近一次变型。</p><div class="form-group"><label for="sog-pilgrim-form">新形态</label><select id="sog-pilgrim-form" name="formUuid">${options.map(option=>`<option value="${escapeHTML(option.value)}">${escapeHTML(option.label)} · ${escapeHTML(option.details)}</option>`).join('')}</select></div>`,
+   buttons:[{action:'shift',label:'变型',default:true,callback:(_event,button)=>button.form.elements.formUuid.value},{action:'cancel',label:'取消',callback:()=>false}],rejectClose:false,
   });
-  if(selected===null||selected===undefined||selected===false)return null;
+  if(!selected||selected==='cancel')return null;
   source(item,actor);
   if(!options.some(option=>option.value===selected))throw new PilgrimError('请选择目录中的单手近战武器。');
   return selected;
@@ -79,10 +84,28 @@ export function createPilgrimShift({game,fromUuid=globalThis.fromUuid}={}) {
   replaceObject(patch,'system.damage',before.damage,s.damage);
   replaceObject(patch,'system.traits.toggles',before.traits?.toggles,s.traits.toggles??{});
   replaceObject(patch,'system.traits.config',before.traits?.config,s.traits.config??{});
+  const original={system:before},fields=Object.entries(patch).filter(([path])=>!path.includes('.-=')).map(([path,after])=>{
+   const prior=read(original,path);return {path,...prior===undefined?{}:{before:prior},after};
+  });
+  patch[`flags.${M}.${PILGRIM_FLAG}.shiftBackup`]={formUuid,fields};
   await item.update(patch);source(item,actor);
   const saved=item.toObject().system;
-  if(saved.baseItem!==base||saved.category!==s.category||saved.group!==(s.group??null)||saved.damage.dice!==s.damage.dice||saved.damage.die!==s.damage.die||saved.damage.damageType!==s.damage.damageType)throw new PilgrimError('大杉枝的形态未能保存，请联系主持人核对。');
+  if(saved.baseItem!==base||saved.category!==s.category||saved.group!==(s.group??null)||saved.damage.dice!==s.damage.dice||saved.damage.die!==s.damage.die||saved.damage.damageType!==s.damage.damageType)throw new PilgrimError('大杉枝的形态未能保存，请联系 GM。');
   return item;
  }
- return {select,apply};
+ async function undo(item){
+  const actor=item?.actor;source(item,actor,{held:false});
+  const backup=item.flags?.[M]?.[PILGRIM_FLAG]?.shiftBackup,raw=item.toObject(),patch={};
+  if(!Array.isArray(backup?.fields)||!backup.fields.length)throw new PilgrimError('没有可恢复的变型。');
+  for(const field of backup.fields){
+   if(!field.path.startsWith('system.')||!equal(read(raw,field.path),field.after))throw new PilgrimError('变型字段已经另行编辑，请由 GM 手动恢复。');
+   if(!Object.hasOwn(field,'before')){
+    const parts=field.path.split('.'),key=parts.pop();patch[`${parts.join('.')}.-=${key}`]=null;
+   }else if(field.before&&typeof field.before==='object'&&!Array.isArray(field.before))replaceObject(patch,field.path,field.after,field.before);
+   else patch[field.path]=field.before;
+  }
+  patch[`flags.${M}.${PILGRIM_FLAG}.-=shiftBackup`]=null;
+  await item.update(patch);
+ }
+ return {select,apply,undo};
 }

@@ -1,7 +1,9 @@
 import {MODULE_ID as ID} from './rules.mjs';
 import {isActiveGM,getSourceId} from './native-context.mjs';
+import {VOLATILE_SPARK_SOURCES} from './volatile-spark.mjs';
 import {beforeNativeRoll} from './native-owner-operations.mjs';
 import {restrictNativePrivacy} from './manual-native-roll.mjs';
+import {UserFacingError} from './errors.mjs';
 
 const values=c=>Array.from(c?.values?.()??c??[]),author=m=>m?.author?.id??m?.user?.id??m?.user;
 const states=m=>m?.flags?.[ID]?.nativeTargetSaves??{},copy=x=>structuredClone(x);
@@ -14,11 +16,11 @@ export async function selectNativeTargetSaveOwner({game,actor,casterUser,choose}
  const owners=values(game.users).filter(user=>owns(actor,user));
  const bound=owners.filter(user=>(user.character?.uuid??user.character)===actor.uuid||user.character?.id===actor.id||user.character===actor.id);
  const candidates=bound.length?bound:owns(actor,casterUser)?[casterUser]:owners;
- if(!candidates.length)throw Error('目标角色的玩家不在线；尚未在GM端代投豁免。');
+ if(!candidates.length)throw new UserFacingError('目标角色的玩家不在线；尚未在GM端代投豁免。');
  if(candidates.length===1)return candidates[0];
- if(typeof choose!=='function')throw Error('目标角色有多名在线拥有者，需要明确选择本次投骰者。');
- const id=await choose({actor,user:game.user,title:'目标豁免 · 选择在线玩家',choices:candidates.map(user=>({value:user.id,label:user.name??user.id}))});
- const user=candidates.find(user=>user.id===id);if(!user)throw Error('已取消选择目标豁免玩家。');return user;
+ if(typeof choose!=='function')throw new UserFacingError('目标角色有多名在线拥有者，需要明确选择本次投骰者。');
+ const id=await choose({actor,user:game.user,title:'目标豁免',prompt:'选择本次投豁免的在线玩家',choices:candidates.map(user=>({value:user.id,label:user.name??user.id}))});
+ const user=candidates.find(user=>user.id===id);if(!user)throw new UserFacingError('已取消选择目标豁免玩家。');return user;
 }
 
 /** Target saves have their own authority binding. The source card's author and
@@ -30,7 +32,14 @@ export function createNativeTargetSaves({game,fromUuid=globalThis.fromUuid,choos
  const leader=user=>{if(!user?.isGM||user.active===false||game.users.get(user.id)!==user||game.users.activeGM?.id!==user.id)throw failure();};
  const save=(message,nonce,state)=>message.update({[`flags.${ID}.nativeTargetSaves.${nonce}`]:state});
  const sourceValid=(binding,source,item)=>{
-  if(scope==='spell-combination')return source.flags?.[ID]?.usageGenerated===true&&!!source.flags[ID].spellCombination?.activityMessageId&&source.flags?.pf2e?.origin?.uuid===item.uuid&&source.flags.pf2e.origin.actor===binding.sourceActorUuid;
+  if(scope==='spell-combination'){
+   const flags=source.flags?.[ID],origin=source.flags?.pf2e?.origin;
+   if(origin?.uuid!==item.uuid||origin.actor!==binding.sourceActorUuid)return false;
+   if(flags?.usageGenerated===true&&flags.spellCombination?.activityMessageId)return true;
+   const cast=flags?.nativeCast,use=flags?.spellCombinationUse;
+   if(getSourceId(item)!==VOLATILE_SPARK_SOURCES.booming||use?.kind!=='booming'||use.state!=='started'||!cast?.id||cast.actorUuid!==item.actor.uuid||cast.itemUuid!==item.uuid||cast.userId!==author(source))return false;
+   return item.actor.flags?.[ID]?.nativeCasts?.some(receipt=>receipt.id===cast.id&&receipt.state==='used'&&receipt.messageId===source.id&&receipt.itemUuid===item.uuid&&receipt.userId===cast.userId)===true;
+  }
   const proof=source.flags?.[ID]?.spiritualScarFollowup;
   return source.flags?.pf2e?.context?.type==='damage-taken'&&proof?.status==='rolling'&&proof.actorUuid===binding.sourceActorUuid&&proof.itemUuid===item.uuid&&proof.targetActorUuid===binding.targetActorUuid&&proof.targetTokenUuid===binding.targetUuid&&proof.damageMessageId===source.id;
  };
@@ -122,7 +131,7 @@ export function createNativeTargetSaves({game,fromUuid=globalThis.fromUuid,choos
   const docs=await resolve(binding);live(binding,docs);
   const key=`${source.id}:${binding.nonce}`;if(ownerPending.has(key))return ownerPending.get(key);
   if(operation.status==='done')return operation.cancelled?{status:'cancelled'}:{status:'rolled',messageId:operation.messageId};
-  if(operation.status!=='requested')throw Error('该目标豁免已经开始；不能再次投骰。');
+  if(operation.status!=='requested')throw new UserFacingError('该目标豁免已经开始；不能再次投骰。');
   const task=(async()=>{
    const guard=()=>{live(binding,docs);if(game.user.id!==binding.saveUserId||!['started','done'].includes(states(source)[binding.nonce]?.status))throw failure();};
    const send=(status,id)=>socket.executeAsUser(`native-target-save:${scope}:stage`,requester.id,{messageId:source.id,nonce:binding.nonce,status,messageIdResult:id});

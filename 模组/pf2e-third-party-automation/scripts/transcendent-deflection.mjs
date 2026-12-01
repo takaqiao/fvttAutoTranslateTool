@@ -1,11 +1,12 @@
 import {MODULE_ID} from './rules.mjs';
 import {SerialActions} from './runtime.mjs';
-import {isActiveGM,isCurrentSceneToken} from './native-context.mjs';
+import {isActiveGM,isCurrentSceneToken,markUnappliedDamageError} from './native-context.mjs';
 import {genericReactionAvailable,reactionEpoch,withReactionReservation} from './reaction-budget.mjs';
 import {deflectionFeat,deflectionBroken,getTranscendentDeflectionOptions,getDeflectionSwapWeapons} from './transcendent-deflection-rules.mjs';
 import {resolveDeflectionSource,validateDeflectionSource} from './transcendent-deflection-source.mjs';
 import {createDeflectionWeapons} from './transcendent-deflection-weapons.mjs';
 import {reactionPermitted} from './reaction-restriction.mjs';
+import {UserFacingError,failedReply,replyError} from './errors.mjs';
 const values=c=>Array.from(c?.values?.()??c??[]),own=a=>a?.flags?.[MODULE_ID]?.transcendentDeflection??{},author=m=>m?.author?.id??m?.user?.id??m?.user;
 const random=()=>globalThis.foundry?.utils?.randomID?.(24)??crypto.randomUUID(),brand=Symbol('native-deflection-plan');
 const sourceKey=s=>`${s.damageMessageId}:${s.rollIndex}:${s.tokenUuid}`;
@@ -50,31 +51,31 @@ export function createTranscendentDeflection({game,reactionRestriction,fromUuid=
  }
  function assertPaidChoice(option,context,claim,{broken=false}={}){
   const {actor,token,user}=option,weapon=actor.items.get(option.weapon.id);
-  if(!owner(actor,user)||!isCurrentSceneToken(token,game)||token.actor!==actor||token.parent!==context.token.parent||reactionEpoch(actor,game)!==claim.epoch||encounter()!==claim.encounter||!deflectionFeat(actor)||actor.canAct===false||actor.isDead||actor.hasCondition?.('unconscious')||!actor.isEnemyOf?.(context.attacker.actor)||actor.uuid!==context.actor.uuid&&!actor.isAllyOf?.(context.actor))throw Error('支付期间反应拥有者、触及或角色状态已改变。');
-  if(!broken){if(!getTranscendentDeflectionOptions({game,actor,token,attacker:context.attacker,victim:context.token}).some(o=>o.weaponUuid===claim.weaponUuid))throw Error('支付期间武器或触及已改变。');return;}
-  if(weapon?.uuid!==claim.weaponUuid||deflectionBroken(weapon)?.nonce!==claim.nonce||weapon.system.equipped?.carryType!=='held'||!(weapon.system.equipped.handsHeld>0))throw Error('破损后的确切武器持握已改变。');
+  if(!owner(actor,user)||!isCurrentSceneToken(token,game)||token.actor!==actor||token.parent!==context.token.parent||reactionEpoch(actor,game)!==claim.epoch||encounter()!==claim.encounter||!deflectionFeat(actor)||actor.canAct===false||actor.isDead||actor.hasCondition?.('unconscious')||!actor.isEnemyOf?.(context.attacker.actor)||actor.uuid!==context.actor.uuid&&!actor.isAllyOf?.(context.actor))throw new UserFacingError('消耗反应期间，反应拥有者、触及或角色状态已改变。');
+  if(!broken){if(!getTranscendentDeflectionOptions({game,actor,token,attacker:context.attacker,victim:context.token}).some(o=>o.weaponUuid===claim.weaponUuid))throw new UserFacingError('消耗反应期间武器或触及已改变。');return;}
+  if(weapon?.uuid!==claim.weaponUuid||deflectionBroken(weapon)?.nonce!==claim.nonce||weapon.system.equipped?.carryType!=='held'||!(weapon.system.equipped.handsHeld>0))throw new UserFacingError('破损后的确切武器持握已改变。');
   const strike=values(actor.system?.actions).flatMap(s=>[s,...values(s.altUsages)]).find(s=>s.item?.uuid===weapon.uuid&&(s.item.altUsageType??null)===option.usage),item=strike?.item;
   const reach=item&&actor.getReach?.({action:'attack',weapon:item}),distance=token.object.distanceTo?.(context.attacker.object,{reach}),point=context.attacker.getCenterPoint?.();
-  if(!item?.isMelee||item.isRanged||!Number.isFinite(reach)||!Number.isFinite(distance)||distance<0||distance>reach||!point||token.object.checkCollision?.(point,{type:'move',mode:'any'})!==false)throw Error('破损武器期间攻击者位置或反应触及已改变。');
+  if(!item?.isMelee||item.isRanged||!Number.isFinite(reach)||!Number.isFinite(distance)||distance<0||distance>reach||!point||token.object.checkCollision?.(point,{type:'move',mode:'any'})!==false)throw new UserFacingError('破损武器期间攻击者位置或反应触及已改变。');
  }
  async function request(payload,user){
   gm();const first=await authenticate(payload,user),key=sourceKey(first.snapshot);
   return queue.run(first.actor.uuid,async()=>{
    const context=await authenticate(payload,user);
-   if(application(context.actor,key))throw Error('本次攻击伤害已处理或结果不确定，不会重复执行。');
+   if(application(context.actor,key))throw new UserFacingError('本次攻击伤害已处理或结果不确定，不会重复执行。');
    if(context.incoming===0&&!context.persistent.length)return {status:'no-damage'};
    const initial=candidates(context);if(!initial.length)return {status:'ineligible'};
    await save(context.actor,state=>state.applications.push({sourceKey:key,scopeId:payload.scopeId,sourceUserId:user.id,snapshot:context.snapshot,status:'choosing'}));
    for(const actor of [...new Set(initial.map(c=>c.actor))]){
     let current=await authenticate(payload,user),options=candidates(current).filter(c=>c.actor.uuid===actor.uuid);
     if(!options.length)continue;
-    const chosenUser=options[0].user,epoch=reactionEpoch(actor,game),encounterId=encounter(),selected=await choose({actor,user:chosenUser,title:'靖涛定风剑：选择反应武器',choices:[...options.map(c=>({value:c.value,label:`${c.token.name??actor.name??actor.id}：${c.weapon.name}`})),{value:'decline',label:'不使用此反应'}]});gm();
+    const chosenUser=options[0].user,epoch=reactionEpoch(actor,game),encounterId=encounter(),selected=await choose({actor,user:chosenUser,title:'靖涛定风剑',prompt:'选择反应武器',cancel:'decline',choices:[...options.map(c=>({value:c.value,label:`${c.token.name??actor.name??actor.id}：${c.weapon.name}`})),{value:'decline',label:'不使用此反应'}]});gm();
     if(selected==null||selected==='decline')continue;
     current=await authenticate(payload,user);const option=candidates(current).find(c=>c.actor.uuid===actor.uuid&&c.value===selected);
-    if(!option||option.user.id!==chosenUser.id||reactionEpoch(actor,game)!==epoch||encounter()!==encounterId)throw Error('选择期间武器、触及、拥有者或反应回合已改变。');
+    if(!option||option.user.id!==chosenUser.id||reactionEpoch(actor,game)!==epoch||encounter()!==encounterId)throw new UserFacingError('选择期间武器、触及、拥有者或反应回合已改变。');
     const nonce=random(),claim={nonce,claimKey:`deflect:${nonce}`,actorUuid:actor.uuid,tokenUuid:option.token.uuid,weaponUuid:option.weaponUuid,usage:option.usage,userId:chosenUser.id,epoch,encounter:encounterId,sourceKey:key,sourceUserId:user.id,scopeId:payload.scopeId,source:current.snapshot,state:'claimed',usedAt:now(),incoming:current.incoming,persistentPrevented:current.persistent.length,shield:structuredClone(current.shield)};
     await withReactionReservation(actor,game,async()=>{
-     gm();if(!canPay(actor)||reactionEpoch(actor,game)!==epoch)throw Error('本次反应或十分钟频次已经消耗。');
+     gm();if(!canPay(actor)||reactionEpoch(actor,game)!==epoch)throw new UserFacingError('本次反应或十分钟频次已经消耗。');
      const state=structuredClone(own(actor));state.reactions??=[];state.reactions.push(claim);state.availableAt=claim.usedAt+600;
      await actor.update({[`flags.${MODULE_ID}.transcendentDeflection`]:state});gm();
     });
@@ -88,13 +89,28 @@ export function createTranscendentDeflection({game,reactionRestriction,fromUuid=
  }
  async function rpc(method,payload){
   if(isActiveGM(game))return method==='request'?request(payload,game.user):complete(payload,game.user);
-  const leader=game.users.activeGM?.id;if(!socket||!leader)throw Error('靖涛定风剑需要在线主GM。');
+  const leader=game.users.activeGM?.id;if(!socket||!leader)throw new UserFacingError('靖涛定风剑需要在线主GM。');
   const result=await socket.executeAsUser(`deflection:${method}`,leader,payload);
-  if(game.users.activeGM?.id!==leader||!result?.ok)throw Error(result?.error??'反应结算不确定。');return result.value;
+  if(game.users.activeGM?.id!==leader||!result?.ok)throw replyError(result,'反应结算不确定。');return result.value;
+ }
+ function existingApplication(actor,token,source){
+  if(!source?.messageId||!Number.isSafeInteger(source.rollIndex)||source.rollIndex<0||!token?.uuid||token.actor?.uuid!==actor?.uuid)return false;
+  const key=sourceKey({damageMessageId:source.messageId,rollIndex:source.rollIndex,tokenUuid:token.uuid});
+  const prior=application(token.actor,key);
+  return prior?.snapshot?.actorUuid===actor.uuid&&sourceKey(prior.snapshot)===key;
+ }
+ function canOffer(token){return nativeBridgeAvailable()&&values(token?.parent?.tokens).some(t=>deflectionFeat(t.actor));}
+ function needsDamage(actor,params){
+  const token=params.token?.document??params.token;
+  return existingApplication(actor,token,getRollContext?.(params.damage))||canOffer(token);
+ }
+ function assertDamageOpen(actor,params){
+  if(existingApplication(actor,params.token?.document??params.token,getRollContext?.(params.damage)))throw markUnappliedDamageError(new UserFacingError('本次攻击伤害已有靖涛定风剑结算记录，不能重复执行。'));
  }
  async function beforeDamage(actor,params){
-  if(!nativeBridgeAvailable()||!values((params.token?.document??params.token)?.parent?.tokens).some(t=>deflectionFeat(t.actor)))return {params};
-  const source=getRollContext?.(params.damage),binding=await resolveDeflectionSource({game,fromUuid,actor,params,source});if(!binding.verified)return {params};
+  const token=params.token?.document??params.token,source=getRollContext?.(params.damage);
+  assertDamageOpen(actor,params);if(!canOffer(token))return {params};
+  const binding=await resolveDeflectionSource({game,fromUuid,actor,params,source});assertDamageOpen(actor,params);if(!binding.verified)return {params};
   const plan={scopeId:random(),actor,source:snapshotCopy(binding.snapshot),damage:params.damage,token:params.token?.document??params.token,userId:game.user.id,leader:game.users.activeGM?.id,state:'prepared'};plans.add(plan);
   return {params:{...params,[brand]:plan},receipt:plan};
  }
@@ -148,8 +164,8 @@ export function createTranscendentDeflection({game,reactionRestriction,fromUuid=
   await save(context.actor,s=>Object.assign(s.applications.find(a=>a.sourceKey===key),{status:'done',receiptId:message.id}));
   const weapon=actor.items.get(claim.weaponUuid.split('.').at(-1)),options=getDeflectionSwapWeapons(actor),userChoice=game.users.get(claim.userId);
   if(options.length&&owner(actor,userChoice)){
-   const selected=await choose({actor,user:userChoice,title:'靖涛定风剑：是否立即换持武器？',choices:[...options.map(w=>({value:w.uuid,label:w.name})),{value:'decline',label:'不换持'}]});gm();
-   if(selected&&selected!=='decline'){const replacement=getDeflectionSwapWeapons(actor).find(w=>w.uuid===selected);if(!replacement)throw Error('换持武器已经改变。');await weapons.swapWeapon({actor,weapon,claim,replacement})}
+   const selected=await choose({actor,user:userChoice,title:'靖涛定风剑',prompt:'是否立即换持武器？',cancel:'decline',choices:[...options.map(w=>({value:w.uuid,label:w.name})),{value:'decline',label:'不换持'}]});gm();
+   if(selected&&selected!=='decline'){const replacement=getDeflectionSwapWeapons(actor).find(w=>w.uuid===selected);if(!replacement)throw new UserFacingError('换持武器已经改变。');await weapons.swapWeapon({actor,weapon,claim,replacement})}
   }return true;
  }
  async function afterDamage(plan,{applied,uncertain}){
@@ -159,11 +175,11 @@ export function createTranscendentDeflection({game,reactionRestriction,fromUuid=
  }
  function register({Hooks,socket:api}={}){
   if(installation)return unregister;socket=api;const id=Hooks.on('createChatMessage',capture);installation={Hooks,id};
-  for(const [name,fn]of [['request',request],['complete',complete]])socket?.register(`deflection:${name}`,async function(payload){try{return {ok:true,value:await fn(payload,game.users.get(this.socketdata.userId))}}catch(error){return {ok:false,error:error.message}}});
-  socket?.register('deflection:scope',function(payload){try{if(this.socketdata.userId!==game.users.activeGM?.id)throw Error('只有当前主GM可验证原生范围。');return {ok:true,value:scopeProof(payload,game.user)}}catch(error){return {ok:false,error:error.message}}});return unregister;
+  for(const [name,fn]of [['request',request],['complete',complete]])socket?.register(`deflection:${name}`,async function(payload){try{return {ok:true,value:await fn(payload,game.users.get(this.socketdata.userId))}}catch(error){return failedReply(error)}});
+  socket?.register('deflection:scope',function(payload){try{if(this.socketdata.userId!==game.users.activeGM?.id)throw Error('只有当前主GM可验证原生范围。');return {ok:true,value:scopeProof(payload,game.user)}}catch(error){return failedReply(error)}});return unregister;
  }
  function unregister(){if(installation)installation.Hooks.off('createChatMessage',installation.id);installation=null;live.clear();receipts.clear()}
  const hasNativePlan=(actor,params)=>{const plan=params?.[brand];return plans.has(plan)&&plan.actor?.uuid===actor?.uuid&&plan.damage===params.damage&&plan.token.uuid===(params.token?.document??params.token)?.uuid};
- return {beforeDamage,hasNativePlan,interceptNative:intercepted,afterDamage,register,unregister,wrapStrike:weapons.wrapStrike};
+ return {assertDamageOpen,needsDamage,beforeDamage,hasNativePlan,interceptNative:intercepted,afterDamage,register,unregister,wrapStrike:weapons.wrapStrike};
 }
 const snapshotCopy=structuredClone;

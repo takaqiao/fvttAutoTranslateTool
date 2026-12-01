@@ -4,10 +4,7 @@ import {createNativeCastEvents} from '../scripts/amp-cast-events.mjs';
 import {MODULE_ID as ID} from '../scripts/rules.mjs';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
-import {createForceBarrageBridge} from '../scripts/force-barrage.mjs';
-import {FORCE_BARRAGE_SOURCE} from '../scripts/force-barrage-rules.mjs';
-import {FORCE_BARRAGE_WORKBENCH_SOURCE} from '../scripts/force-barrage-workbench-compat.mjs';
-const barrageCommand=process.env.FVTT_FORCE_BARRAGE_MACRO?await readFile(process.env.FVTT_FORCE_BARRAGE_MACRO,'utf8'):null;
+import {COUNTER_PERFORMANCE_SOURCE,createCounterPerformance} from '../scripts/counter-performance.mjs';
 
 function fixture({detached=false,veto=false,noHook=false,lostReply=false,deferred=false}={}){
  const wrappers=new Map(),rpc=new Map(),hooks=new Map(),writes=[],docs=new Map(),gm={id:'gm',active:true},player={id:'player',active:true};
@@ -215,55 +212,6 @@ test('ordinary enrolled casts retain their existing untimed receipt shape',async
  assert.equal(Object.hasOwn(out.receipt,'completedWorldTime'),false);
 });
 
-async function barrageFixture({cancel=false}={}){
- const f=fixture();f.gm.isGM=true;f.game.world={id:'ujx5r8oipw7ercdr'};f.game.system={id:'pf2e',version:'8.6.1'};
- f.game.modules=new Map(['xdy-pf2e-workbench','pf2e-toolbelt'].map(id=>[id,{active:true}]));
- f.actor.isOwner=true;f.actor.itemTypes={feat:[],effect:[]};
- f.entry.system.tradition={value:'occult'};
- for(const slot of Object.values(f.entry.system.slots))slot.max=slot.value;
- f.item.sourceId=FORCE_BARRAGE_SOURCE;f.item.link='@UUID[Actor.pc.Item.spell]{Force Barrage}';
- Object.assign(f.item.system,{location:{value:f.entry.id,signature:false},level:{value:1},rules:[],overlays:{},traits:{value:['concentrate','force','manipulate']},range:{value:'120 feet'},area:null,duration:{value:'',sustained:false},damage:{0:{applyMod:false,category:null,formula:'1d4+1',kinds:['damage'],materials:[],type:'force'}}});
- const scene={id:'scene',uuid:'Scene.scene',tokens:new Map()};
- const token={id:'source',uuid:'Scene.scene.Token.source',documentName:'Token',parent:scene,actor:f.actor,actorLink:true};
- const target={id:'target',uuid:'Scene.scene.Token.target',documentName:'Token',parent:scene,actor:{type:'npc',isOwner:true},name:'Target',displayName:50};
- for(const doc of [token,target]){scene.tokens.set(doc.id,doc);f.docs.set(doc.uuid,doc);}
- f.game.scenes=new Map([[scene.id,scene]]);f.actor.getActiveTokens=()=>[token];
- const macro={uuid:FORCE_BARRAGE_WORKBENCH_SOURCE,documentName:'Macro',type:'script',command:barrageCommand};f.docs.set(macro.uuid,macro);
- let rolled=0,published=0;
- class DamageRoll{
-  constructor(formula){this.formula=formula}
-  evaluate(){rolled++;this.total=6;return this}
-  toJSON(){return {class:'DamageRoll',formula:this.formula,evaluated:true,total:this.total,terms:[{class:'NumericTerm',number:this.total,options:{flavor:'force'}}]}}
-  async toMessage(data){
-   if((f.hooks.get('preCreateChatMessage')??[]).some(fn=>fn(data)===false))return;
-   const id=`damage${++published}`,message={...data,id,uuid:`ChatMessage.${id}`,documentName:'ChatMessage',user:f.gm,isDamageRoll:true,rolls:[this]};
-   f.game.messages.set(id,message);f.docs.set(message.uuid,message);return message;
-  }
- }
- globalThis.CONFIG.Dice={rolls:[DamageRoll]};globalThis.ChatMessage={getSpeaker:()=>({actor:f.actor.id,scene:scene.id,token:token.id})};
- const bridge=createForceBarrageBridge({game:f.game,nativeCasts:f.casts,fromUuid:async uuid=>f.docs.get(uuid),getContext:()=>({token,targets:[target]}),
-  choose:async()=>cancel?null:{actions:3,allocations:[{targetUuid:target.uuid,count:3}]},manualDamageRoll:async({roll})=>roll.evaluate()});
- bridge.register({Hooks:f.Hooks,socket:f.socket});f.casts.addCastMiddleware(bridge.interceptCast);
- return {...f,damageCounts:()=>({rolled,published})};
-}
-
-test('non-signature Cast pays its first-rank native slot once and delivers the bound allocation',{skip:!barrageCommand},async()=>{
- const f=await barrageFixture();await f.cast();
- assert.deepEqual(f.counters(),{consumes:1,messages:1,castCalls:1});assert.deepEqual(f.damageCounts(),{rolled:1,published:1});
- assert.equal(f.entry.system.slots.slot1.value,2);assert.equal(f.entry.system.slots.slot3.value,2);assert.equal(f.item.system.location.signature,false);
- const state=f.actor.flags[ID],record=Object.values(state.forceBarrage.operations)[0],receipt=state.nativeCasts[0];
- assert.equal(record.status,'delivered');assert.equal(record.allocation.rank,1);assert.equal(record.targets[0].count,3);
- assert.equal(state.nativeCasts.length,1);assert.equal(receipt.slotCommit.cost,1);assert.equal(receipt.slotCommit.before,3);assert.equal(receipt.slotCommit.after,2);
- const replay=await f.rpc.get('native-cast-pay').call({socketdata:{userId:'gm'}},{...receipt,id:receipt.id});
- assert.equal(replay.ok,false);assert.equal(f.entry.system.slots.slot1.value,2);assert.equal(f.counters().consumes,1);
-});
-
-test('cancelling a non-signature allocation leaves native slots and cast receipts untouched',{skip:!barrageCommand},async()=>{
- const f=await barrageFixture({cancel:true});await f.cast();
- assert.deepEqual(f.counters(),{consumes:0,messages:0,castCalls:0});assert.deepEqual(f.damageCounts(),{rolled:0,published:0});
- assert.equal(f.entry.system.slots.slot1.value,3);assert.equal(f.actor.flags[ID],undefined);assert.equal(f.item.system.location.signature,false);
-});
-
 // pf2e-hud casts with {rank,slotId:<row index>}; PF2e ignores slotId for spontaneous entries.
 test('a spontaneous HUD row index is not a slot and pays like the sheet button',async()=>{
  const f=fixture();f.casts.addInvocationAdapter('force-barrage',f.adapter);f.enroll();
@@ -275,4 +223,35 @@ test('a spontaneous HUD row index is not a slot and pays like the sheet button',
 test('a prepared entry keeps its integer slot and is not enrolled',async()=>{
  const f=fixture();f.entry.isSpontaneous=false;f.entry.system.prepared.value='prepared';f.casts.addInvocationAdapter('force-barrage',f.adapter);f.enroll();
  await assert.rejects(f.cast(f.item,{rank:1,slotId:2}));assert.equal(f.counters().consumes,0);
+});
+
+test('owning Counter Performance leaves an unrelated cast, a private cast and an unsupported cast on the native entry',async()=>{
+ const f=fixture();f.game.world={id:'bob-2'};f.game.system={id:'pf2e'};f.item.sourceId=COUNTER_PERFORMANCE_SOURCE;
+ f.game.modules=new Map([['pf2e-toolbelt',{active:true}]]);f.game.users.activeGM=null;
+ const counter=createCounterPerformance({game:f.game,nativeCasts:f.casts,fromUuid:async uuid=>f.docs.get(uuid)});
+ f.casts.addMatcher(counter.matchCast);f.casts.addCastMiddleware(counter.interceptCast);f.casts.addCapture('counterPerformanceInput',counter.captureCast);
+ await f.cast(f.other,{rank:1});
+ await f.cast(f.item,{rank:1,messageMode:'blind'});
+ f.game.users.activeGM=f.gm;
+ await f.cast(f.item,{rank:1,messageMode:'public'});
+ assert.deepEqual(f.counters(),{consumes:3,messages:3,castCalls:3});assert.equal(f.actor.flags[ID],undefined);
+ assert.ok([...f.game.messages.values()].every(message=>!message.flags[ID]));
+});
+
+test('a preselected public Counter Performance still receives one bound native payment',async()=>{
+ const f=fixture();f.game.world={id:'bob-2'};f.game.system={id:'pf2e'};f.item.sourceId=COUNTER_PERFORMANCE_SOURCE;
+ f.game.modules=new Map([['pf2e-toolbelt',{active:true}]]);
+ const target={id:'a',uuid:'Scene.s.Token.a',actor:{uuid:'Actor.a'}};
+ f.docs.set(target.uuid,target);
+ const original={id:'trigger',uuid:'ChatMessage.trigger',blind:false,whisper:[],flags:{'pf2e-toolbelt':{targetHelper:{targets:[target.uuid],saveVariants:{
+  base:{dc:18,statistic:'will',saves:{a:{value:14,die:10,success:'failure',private:false,roll:JSON.stringify({class:'CheckRoll',options:{type:'saving-throw',degreeOfSuccess:1},total:14})}}}
+ }}}}};
+ f.game.messages.set(original.id,original);
+ const counter=createCounterPerformance({game:f.game,nativeCasts:f.casts,fromUuid:async uuid=>f.docs.get(uuid),chooseSetup:()=>({performance:'singing',targets:[target.uuid]})});
+ f.casts.addMatcher(counter.matchCast);f.casts.addCastMiddleware(counter.interceptCast);f.casts.addCapture('counterPerformanceInput',counter.captureCast);
+ await f.cast(f.item,{rank:1});
+ const card=f.game.messages.get('m1');assert.equal(counter.resolveAction(f.item,card),'counter-performance');
+ assert.deepEqual(f.counters(),{consumes:1,messages:1,castCalls:1});
+ await f.casts.ensurePaid({actor:f.actor,item:f.item,message:card,user:f.gm});
+ assert.equal(f.counters().consumes,1);assert.equal(f.actor.flags[ID].nativeCasts[0].state,'used');
 });

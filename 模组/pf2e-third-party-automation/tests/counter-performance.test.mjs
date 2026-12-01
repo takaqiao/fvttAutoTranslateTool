@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createNativeOwnerOperations} from '../scripts/native-owner-operations.mjs';
+import {createActivityResultLifecycle} from '../scripts/activity-result-lifecycle.mjs';
 
 const module=await import('../scripts/counter-performance.mjs').catch(error=>{
  if(error.code==='ERR_MODULE_NOT_FOUND')return {};
@@ -10,13 +11,13 @@ const ID='pf2e-third-party-automation',TOOL='pf2e-toolbelt';
 const SOURCE='Compendium.pf2e.spells-srd.Item.WILXkjU5Yq3yw10r';
 const clone=value=>structuredClone(value);
 function document(data){
- return {...data,async update(changes){for(const[path,value]of Object.entries(changes)){const keys=path.split('.'),key=keys.pop();let target=this;for(const part of keys)target=target[part]??={};target[key]=clone(value);}return this;}};
+ return {...data,async update(changes){for(const[path,value]of Object.entries(changes)){const keys=path.split('.'),key=keys.pop();let target=this;for(const part of keys)target=target[part]??={};if(key.startsWith('-='))delete target[key.slice(2)];else target[key]=clone(value);}return this;}};
 }
 function row(total,die=10,success='failure'){
  return {die,statistic:'will',value:total,success,private:false,rerolled:false,dosAdjustments:{},modifiers:[],notes:[],unadjustedOutcome:success,roll:JSON.stringify({class:'CheckRoll',total,evaluated:true,options:{type:'saving-throw',degreeOfSuccess:['criticalFailure','failure','success','criticalSuccess'].indexOf(success)},terms:[{class:'Die',faces:20,results:[{result:die,active:true}],total:die}]})};
 }
 const BOTH=['Scene.scene.Token.a','Scene.scene.Token.b'];
-function fixture({answers=[],setup={performance:'singing',targets:BOTH},itemTraits=[],total=25,die=12,applied={},cancelRoll=false}={}){
+function fixture({answers=[],setup={performance:'singing',targets:BOTH},itemTraits=[],total=25,die=12,applied={},cancelRoll=false,damageReceiptsFor}={}){
  assert.equal(typeof module.createCounterPerformance,'function','Counter Performance provider must expose its native Cast entry');
  const gm={id:'gm',isGM:true,active:true},user={id:'owner',isGM:false,active:true};
  const actor=document({id:'bard',uuid:'Actor.bard',name:'Bard',system:{resources:{focus:{value:2}}},items:new Map(),testUserPermission:u=>['gm','owner'].includes(u?.id)});
@@ -25,7 +26,8 @@ function fixture({answers=[],setup={performance:'singing',targets:BOTH},itemTrai
  const helper={type:'spell',item:'Actor.enemy.Item.spell',targets:[...tokens.keys()],private:false,applied,saveVariants:{null:{dc:22,basic:true,statistic:'will',saves:{a:row(17),b:row(29,18,'success')}}}};
  const source=document({id:'source',uuid:'ChatMessage.source',blind:false,whisper:[],content:'Enemy spell',flags:{[TOOL]:{targetHelper:helper}}});
  const message=document({id:'cast',uuid:'ChatMessage.cast',author:user,speaker:{actor:actor.id},blind:false,whisper:[],rolls:[],flags:{pf2e:{origin:{uuid:item.uuid,actor:actor.uuid,type:'spell'}},[ID]:{nativeCast:{id:'payment',actorUuid:actor.uuid,itemUuid:item.uuid,userId:user.id}}}});
- const messages=new Map([[source.id,source],[message.id,message]]),game={world:{id:'bob-2'},user,users:new Map([[gm.id,gm],[user.id,user]]),actors:new Map([[actor.id,actor]]),messages,system:{id:'pf2e',version:'8.6.1'},modules:new Map([[TOOL,{active:true,version:'3.59.2'}]])};game.users.activeGM=gm;
+ const messages=new Map([[source.id,source],[message.id,message]]),game={settings:{get:()=> 'public'},world:{id:'bob-2'},user,users:new Map([[gm.id,gm],[user.id,user]]),actors:new Map([[actor.id,actor]]),messages,system:{id:'pf2e',version:'8.6.1'},modules:new Map([[TOOL,{active:true,version:'3.59.2'}]])};game.users.activeGM=gm;
+ game.scenes=new Map([['scene',{tokens:new Map([...tokens.values()].map(token=>[token.id,token]))}]]);
  const items=new Map([['Actor.enemy.Item.spell',{name:'恐惧术 Fear',system:{traits:{value:itemTraits}}}]]);
  const rolls=[],payments=[],casts=[],choices=[],setups=[];
  const nativeCasts={async ensurePaid(context){payments.push(context);return {id:'payment'};}};
@@ -35,7 +37,7 @@ function fixture({answers=[],setup={performance:'singing',targets:BOTH},itemTrai
   const check=document({id:'performance',uuid:'ChatMessage.performance',author:user,speaker:{actor:actor.id},blind:false,whisper:[],flags:{pf2e:{context:{type:'skill-check',options:['check:statistic:performance']}}},rolls:[roll]});messages.set(check.id,check);return {status:'rolled',check};
  };
  let executeNative=runNative;
- const provider=module.createCounterPerformance({game,nativeCasts,runNative:(...args)=>executeNative(...args),fromUuid:async uuid=>tokens.get(uuid)??items.get(uuid)??messages.get(uuid.split('.').at(-1)),chooseCast:async options=>{choices.push(options);return answers.shift();},chooseSetup:async options=>{setups.push(options);return typeof setup==='function'?setup(options):clone(setup);}});
+ const provider=module.createCounterPerformance({game,nativeCasts,damageReceiptsFor,runNative:(...args)=>executeNative(...args),fromUuid:async uuid=>tokens.get(uuid)??items.get(uuid)??messages.get(uuid.split('.').at(-1)),chooseCast:async options=>{choices.push(options);return answers.shift();},chooseSetup:async options=>{setups.push(options);return typeof setup==='function'?setup(options):clone(setup);}});
  const ctx={actor,item,entry,user,message};
  const cast=async()=>provider.interceptCast({item,entry,options:{}},async()=>{casts.push('cast');actor.system.resources.focus.value--;message.flags[ID].counterPerformanceInput=provider.captureCast(item);return message;});
  const execute=async()=>{game.user=gm;return provider.executeUsage(ctx);};
@@ -45,31 +47,63 @@ function fixture({answers=[],setup={performance:'singing',targets:BOTH},itemTrai
 test('one save card skips the card chooser and the form names the trigger, not a message ID',async()=>{
  const f=fixture();f.actor.isAllyOf=actor=>actor.id==='a';await f.cast();
  assert.equal(f.choices.length,0);assert.equal(f.setups.length,1);
- const form=f.setups[0];
+ const [form]=f.setups[0].sources;
  assert.match(form.trigger,/恐惧术 Fear/);assert.match(form.trigger,/意志豁免/);assert.doesNotMatch(form.trigger,/source/);
  assert.deepEqual(form.targets.map(row=>[row.uuid,row.checked]),[['Scene.scene.Token.a',true],['Scene.scene.Token.b',false]]);
- assert.match(form.targets[0].label,/原豁免 17，失败/);assert.match(form.targets[1].label,/不是盟友/);
+ assert.match(form.targets[0].label,/原豁免 17，失败/);assert.match(form.targets[1].label,/仅在确认为盟友时勾选/);
  assert.equal(form.performances.length,9);assert.equal(f.casts.length,1);
 });
 
 test('an auditory trigger lists only auditory performances and refuses a visual one',async()=>{
  const f=fixture({itemTraits:['auditory','mental'],setup:{performance:'dance',targets:BOTH}});
  await assert.rejects(f.cast(),/不符/);
- const values=f.setups[0].performances.map(choice=>choice.value);
- assert.ok(values.includes('singing'));assert.ok(!values.includes('dance'));assert.match(f.setups[0].hint,/听觉/);
+ const [source]=f.setups[0].sources;
+ const values=source.performances.map(choice=>choice.value);
+ assert.ok(values.includes('singing'));assert.ok(!values.includes('dance'));assert.match(source.hint,/听觉/);
  assert.equal(f.casts.length,0);
 });
 
 test('several save cards are offered by name and the chosen one is bound',async()=>{
- const f=fixture({answers:['second:null']});
+ const f=fixture({setup:{source:'second:null',performance:'singing',targets:BOTH}});
  const helper=structuredClone(f.source.flags[TOOL].targetHelper);helper.saveVariants.null.statistic='reflex';
  const second={...f.source,id:'second',uuid:'ChatMessage.second',flags:{[TOOL]:{targetHelper:helper}}};
  f.game.messages.set(second.id,second);
  await f.cast();
- const labels=f.choices[0].choices.map(choice=>choice.label);
+ assert.equal(f.choices.length,0);assert.equal(f.setups.length,1);
+ const labels=f.setups[0].sources.map(source=>source.trigger);
  assert.ok(labels.every(label=>!/source|second/.test(label)),labels.join(' | '));
  assert.match(labels[0],/反射豁免/);assert.match(labels[1],/意志豁免/);
  assert.equal(f.message.flags[ID]?.counterPerformanceInput?.sourceMessageId,'second');
+});
+
+test('same-name sources show the chat time and distinguish repeated casts in the same second or without timestamps',async()=>{
+ const f=fixture({setup:{source:'source:null',performance:'singing',targets:BOTH}});
+ f.source.timestamp=Date.UTC(2026,10,28,9,17,20);
+ for(const [id,timestamp] of [['later',f.source.timestamp+10000],['same',f.source.timestamp+10500],['older',undefined],['undated',undefined]]){
+  f.game.messages.set(id,{...f.source,id,uuid:`ChatMessage.${id}`,timestamp});
+ }
+ await f.cast();
+ assert.equal(f.choices.length,0);
+ const labels=f.setups[0].sources.map(source=>source.trigger);
+ assert.equal(new Set(labels).size,5);
+ for(const label of labels.slice(-3))assert.match(label,/\d\d:\d\d:\d\d/);
+ assert.equal(f.message.flags[ID].counterPerformanceInput.sourceMessageId,'source');
+});
+
+test('one form binds only public sources and validates its source, targets and performance before casting',async()=>{
+ for(const setup of [{source:'private:null',performance:'singing',targets:BOTH},{source:'other:null',performance:'singing',targets:[BOTH[1]]},{source:'other:null',performance:'dance',targets:[BOTH[0]]}]){
+  const f=fixture({setup});
+  const helper=clone(f.source.flags[TOOL].targetHelper);helper.targets=[BOTH[0]];helper.traits=['auditory'];
+  f.game.messages.set('other',{...f.source,id:'other',uuid:'ChatMessage.other',flags:{[TOOL]:{targetHelper:helper}}});
+  f.game.messages.set('private',{...f.source,id:'private',whisper:['gm'],alias:'secret'});
+  await assert.rejects(f.cast(),/来源|不在|不符/);assert.equal(f.casts.length,0);assert.equal(f.payments.length,0);
+  assert.deepEqual(f.setups[0].sources.map(source=>source.key),['other:null','source:null']);
+ }
+});
+
+test('an unseen target cannot be bound if it becomes hidden before confirmation',async()=>{
+ const f=fixture({setup:()=>{f.tokens.get(BOTH[0]).hidden=true;return {targets:[BOTH[0]],performance:'singing'};}});
+ await assert.rejects(f.cast(),/改变/);assert.equal(f.casts.length,0);
 });
 
 test('the next cast preselects the performance used last time',async()=>{
@@ -78,7 +112,7 @@ test('the next cast preselects the performance used last time',async()=>{
  assert.equal(f.setups[1].performance,'strings');
 });
 
-test('native Cast binds selected original saves, rolls Performance once and updates only the lower total',async()=>{
+test('native Cast binds selected original saves, rolls Performance once and offers a replacement without editing either save',async()=>{
  const f=fixture(),before=clone(f.source.flags[TOOL].targetHelper.saveVariants.null.saves);
  await f.cast();await f.execute();await f.execute();
  assert.equal(f.actor.system.resources.focus.value,1);
@@ -86,9 +120,7 @@ test('native Cast binds selected original saves, rolls Performance once and upda
  assert.equal(f.rolls[0].statistic,'performance');assert.equal(f.rolls[0].type,'check');
  assert.ok(f.rolls[0].traits.includes('auditory'));assert.ok(f.rolls[0].options.includes('action:perform:singing'));
  const saves=f.source.flags[TOOL].targetHelper.saveVariants.null.saves;
- assert.equal(saves.a.value,25);assert.equal(saves.a.success,'success');
- assert.equal(saves.a.roll,before.a.roll);assert.equal(saves.a.die,before.a.die);
- assert.deepEqual(saves.b,before.b);
+ assert.deepEqual(saves,before);
  const record=f.source.flags[ID].counterPerformance.cast;
  assert.equal(record.performanceMessageUuid,'ChatMessage.performance');
  assert.equal(record.results[0].targetUuid,'Scene.scene.Token.a');
@@ -96,6 +128,9 @@ test('native Cast binds selected original saves, rolls Performance once and upda
  assert.equal(record.results[0].effectiveTotal,25);
  assert.equal(record.results[1].effectiveTotal,29);
  assert.equal(f.message.flags[ID].counterPerformance.status,'done');
+ assert.equal(f.message.flags[ID].counterPerformance.results,undefined);
+ assert.equal(f.message.flags[ID].counterPerformanceInput.targets,undefined);
+ assert.equal(f.message.flags[ID].counterPerformanceInput.source,undefined);
 });
 
 test('closing the form or ticking nobody never calls native Cast',async()=>{
@@ -114,11 +149,11 @@ test('original natural 20 success is not worsened by a higher Performance total'
 test('Performance natural 20 and natural 1 use their own dice with original save adjustments',async()=>{
  for(const [total,die,want]of [[22,20,'criticalSuccess'],[32,1,'success']]){
   const f=fixture({total,die});await f.cast();await f.execute();
-  assert.equal(f.source.flags[TOOL].targetHelper.saveVariants.null.saves.a.success,want);
+  assert.equal(f.source.flags[ID].counterPerformance.cast.results[0].success,want);
   assert.equal(f.source.flags[TOOL].targetHelper.saveVariants.null.saves.a.die,10);
  }
  const f=fixture({total:18,die:20});await f.cast();await f.execute();
- assert.equal(f.source.flags[TOOL].targetHelper.saveVariants.null.saves.a.success,'success');
+ assert.equal(f.source.flags[ID].counterPerformance.cast.results[0].success,'success');
 });
 
 test('visual performance uses current native variant and traits, and only explicitly selected targets change',async()=>{
@@ -167,7 +202,83 @@ test('an applied target retains applied flags and gets an explicit Undo and BUFF
  const f=fixture({applied:{a:{0:true}}});await f.cast();await f.execute();
  assert.deepEqual(f.source.flags[TOOL].targetHelper.applied,{a:{0:true}});
  const result=f.source.flags[ID].counterPerformance.cast.results[0];assert.equal(result.damageAlreadyApplied,true);
- const html=f.provider.resultHTML(f.message);assert.match(html,/Undo/);assert.match(html,/BUFF/);assert.match(html,/source/);assert.match(html,/performance/);
+ const html=f.provider.resultHTML(f.source);assert.match(html,/撤销/);assert.match(html,/状态/);
+ assert.match(html,/data-counter-performance-message="performance"/);assert.doesNotMatch(html,/data-counter-performance-message="source"/);
+});
+
+test('each original target follows live Toolbelt application and Undo without rewriting its comparison',async()=>{
+ const f=fixture({applied:{b:{0:true}}});await f.cast();await f.execute();
+ const records=clone(f.source.flags[ID]),helper=f.source.flags[TOOL].targetHelper;
+ const notices=()=>Array.from(f.provider.resultHTML(f.source).matchAll(/<li>(.*?)<\/li>/gs),([,text])=>text.includes('Toolbelt 已标记'));
+ assert.deepEqual(notices(),[false,true]);
+ helper.applied={a:{0:false,1:true},b:{0:false}};assert.deepEqual(notices(),[true,false]);
+ helper.applied={};assert.deepEqual(notices(),[false,false]);
+ helper.applied={a:[false,true],b:{0:false}};assert.deepEqual(notices(),[true,false]);
+ f.game.user=f.user;f.tokens.get(BOTH[0]).hidden=true;assert.deepEqual(notices(),[false]);
+ assert.deepEqual(f.source.flags[ID],records);assert.equal(f.rolls.length,1);assert.equal(f.payments.length,1);
+});
+
+test('an unavailable Toolbelt applied map only supports a historical notice from a recorded application',async()=>{
+ const f=fixture({applied:{a:{0:true}}});await f.cast();await f.execute();
+ const helper=f.source.flags[TOOL].targetHelper,record=f.source.flags[ID].counterPerformance.cast;
+ delete record.settlement;delete record.results[1].damageAlreadyApplied;
+ const history=clone(record);
+ for(const applied of [undefined,null,{a:{0:'unknown'}}]){
+  helper.applied=applied;
+  const html=f.provider.resultHTML(f.source);
+  assert.match(html,/结算时已标记伤害/);assert.doesNotMatch(html,/如需更正先 Undo/);
+  assert.equal((html.match(/结算时已标记伤害/g)??[]).length,1);
+ }
+ helper.applied={};assert.doesNotMatch(f.provider.resultHTML(f.source),/撤销|结算时已标记伤害/);
+ assert.deepEqual(record,history);
+});
+
+test('native Undo refreshes the exact target receipt while the Toolbelt mark stays set',async()=>{
+ let lifecycle;
+ const f=fixture({applied:{a:{0:true}},damageReceiptsFor:source=>lifecycle.damageReceiptsFor(source)});
+ const events=new Map(),refreshed=[];
+ lifecycle=createActivityResultLifecycle({game:f.game,refresh:source=>refreshed.push(source.id)});
+ lifecycle.register({Hooks:{on:(event,hook)=>events.set(event,hook)}});
+ f.source.logged=true;await f.cast();await f.execute();
+ const receipt={id:'receipt',uuid:'ChatMessage.receipt',blind:false,whisper:[],speaker:{actor:'a',scene:'scene',token:'a'},
+  flags:{pf2e:{appliedDamage:{uuid:'Actor.a',isHealing:false},context:{type:'damage-taken',options:[ID+':source:source:0']}}}};
+ const html=()=>f.provider.resultHTML(f.source),history=clone(f.source.flags[ID]);
+ f.game.messages.set(receipt.id,receipt);await events.get('createChatMessage')(receipt);
+ assert.match(html(),/data-counter-performance-message="receipt">伤害结果<\/a>上使用撤销/);
+ receipt.flags.pf2e.appliedDamage.isReverted=true;events.get('updateChatMessage')(receipt);
+ assert.match(html(),/伤害结果<\/a>已撤销/);assert.doesNotMatch(html(),/使用撤销/);
+ assert.deepEqual(refreshed,['source','source']);assert.equal(f.source.flags[TOOL].targetHelper.applied.a[0],true);
+ const other={...receipt,id:'other',uuid:'ChatMessage.other',speaker:{...receipt.speaker,token:'other'}};
+ f.game.messages.set(other.id,other);await events.get('createChatMessage')(other);
+ assert.match(html(),/伤害结果<\/a>已撤销/);assert.doesNotMatch(html(),/message="other"/);
+ for(const speaker of [{...receipt.speaker}, {actor:'a'}]){
+  other.speaker=speaker;assert.doesNotMatch(html(),/message="(receipt|other)"|已撤销/);
+ }
+ f.game.messages.delete(other.id);events.get('deleteChatMessage')(other);
+ for(const change of [{whisper:['gm']},{visible:false},{isContentVisible:false}]){
+  Object.assign(receipt,change);f.game.user=f.user;
+  assert.doesNotMatch(html(),/message="receipt"|已撤销/);Object.assign(receipt,{whisper:[],visible:true,isContentVisible:true});
+ }
+ Object.assign(receipt,{whisper:['gm'],visible:true,isContentVisible:true});f.game.user=f.gm;
+ assert.match(html(),/data-counter-damage-receipt data-counter-performance-message="receipt">伤害结果<\/a>已撤销/);
+ receipt.flags.pf2e.context.options.push(ID+':source:other:0');assert.doesNotMatch(html(),/message="receipt"|已撤销/);
+ f.game.messages.delete(receipt.id);events.get('deleteChatMessage')(receipt);
+ assert.match(html(),/Toolbelt 已标记/);assert.deepEqual(f.source.flags[ID],history);
+});
+
+test('a receipt change refreshes the open source popout even when the historical source is outside the chat log',async t=>{
+ const f=fixture();await f.cast();await f.execute();f.source.logged=false;
+ const renders=[],events=new Map(),old=globalThis.CONFIG;
+ t.after(()=>{globalThis.CONFIG=old;});
+ class Popout{constructor(message,rendered=true){Object.assign(this,{message,rendered});}render(){renders.push(this.message);}}
+ globalThis.CONFIG={ChatMessage:{popoutClass:Popout}};
+ f.source.apps={source:new Popout(f.source),closed:new Popout(f.source,false),other:new Popout(f.message),sheet:{message:f.source,rendered:true,render(){assert.fail('unrelated source sheet');}}};
+ const lifecycle=createActivityResultLifecycle({game:f.game,refresh:()=>assert.fail('historical source is outside the log')});
+ lifecycle.register({Hooks:{on:(event,fn)=>events.set(event,fn)}});
+ const receipt={id:'receipt',flags:{pf2e:{appliedDamage:{uuid:'Actor.a',isReverted:true},context:{type:'damage-taken',options:[ID+':source:source:0']}}}};
+ events.get('updateChatMessage')(receipt);assert.deepEqual(renders,[f.source]);
+ delete f.source.flags[ID].counterPerformance;events.get('updateChatMessage')(receipt);
+ assert.deepEqual(renders,[f.source]);
 });
 
 test('original save changes while the player selects or rolls prevent overwrite and automatic retry',async()=>{
@@ -183,24 +294,25 @@ test('cancelling Performance after accepted Cast records the spent spell without
  assert.equal(f.source.flags[TOOL].targetHelper.saveVariants.null.saves.a.value,17);
 });
 
-test('another Toolbelt version still updates the selected original save',async()=>{
+test('another Toolbelt version can supply original saves for a separate comparison',async()=>{
  for(const version of ['3.61.3','4.0.0']){
   const f=fixture();f.game.modules.get(TOOL).version=version;await f.cast();await f.execute();
-  assert.equal(f.casts.length,1);assert.equal(f.source.flags[TOOL].targetHelper.saveVariants.null.saves.a.value,25);
+  assert.equal(f.casts.length,1);assert.equal(f.source.flags[ID].counterPerformance.cast.results[0].effectiveTotal,25);assert.equal(f.source.flags[TOOL].targetHelper.saveVariants.null.saves.a.value,17);
  }
 });
 
-test('private saves, an inactive Toolbelt and missing original dice cannot be selected',async()=>{
+test('private saves, an inactive Toolbelt and missing original dice allow one native manual cast',async()=>{
  for(const change of [f=>f.source.blind=true,f=>f.game.modules.get(TOOL).active=false,f=>f.source.flags[TOOL].targetHelper.saveVariants.null.saves={}]){
-  const f=fixture();change(f);await assert.rejects(f.cast(),/豁免|Toolbelt/);assert.equal(f.casts.length,0);
+  const f=fixture();change(f);await f.cast();assert.equal(f.casts.length,1);assert.equal(f.setups.length,0);assert.equal(f.provider.captureCast(f.item),undefined);
  }
 });
 
-test('render hook gives both original result and Performance links without a second roll button',async()=>{
+test('the cast points to the original save and leaves the comparisons and roll link on that save',async()=>{
  const f=fixture();await f.cast();await f.execute();const events=new Map();
  const stop=f.provider.register({Hooks:{on:(name,fn)=>(events.set(name,fn),name),off:name=>events.delete(name)}});
  let html='';events.get('renderChatMessageHTML')(f.message,{querySelector:()=>null,insertAdjacentHTML:(_position,value)=>html=value});
- assert.match(html,/data-counter-performance-message="source"/);assert.match(html,/data-counter-performance-message="performance"/);assert.doesNotMatch(html,/button/);stop();assert.equal(events.size,0);
+ assert.match(html,/data-counter-performance-message="source"/);assert.doesNotMatch(html,/data-counter-performance-message="(?:performance|cast)"|<li>|<select|17|25|29|撤销/);
+ stop();assert.equal(events.size,0);
 });
 
 test('result links open the exact saved native chat message',async()=>{
@@ -213,6 +325,8 @@ test('result links open the exact saved native chat message',async()=>{
   f.provider.register({Hooks:{on:(name,fn)=>hooks.set(name,fn)}});
   hooks.get('renderChatMessageHTML')(f.message,{querySelector:()=>null,insertAdjacentHTML(){},querySelectorAll:()=>[node]});
   assert.equal(typeof listeners.get('click'),'function');listeners.get('click')({preventDefault(){}});
+  assert.deepEqual(opened,[f.source]);
+  f.source.isContentVisible=false;listeners.get('click')({preventDefault(){}});
   assert.deepEqual(opened,[f.source]);
  }finally{globalThis.CONFIG=old;}
 });
@@ -243,8 +357,66 @@ test('the real owner operation runs one native Performance on the casting player
  try{
   globalThis.CONFIG={ChatMessage:{documentClass:Message}};
   await f.cast();await f.execute();await f.execute();assert.equal(nativeRolls,1);
-  assert.equal(f.source.flags[TOOL].targetHelper.saveVariants.null.saves.a.value,25);
+  assert.equal(f.source.flags[ID].counterPerformance.cast.results[0].effectiveTotal,25);assert.equal(f.source.flags[TOOL].targetHelper.saveVariants.null.saves.a.value,17);
   const operation=Object.values(f.message.flags[ID].nativeOwnerOperations)[0];assert.equal(operation.status,'done');assert.equal(operation.scope,'counter-performance');assert.equal(operation.userId,'owner');
   assert.equal(f.game.messages.get('performance').flags[ID].nativeOwnerOperation.activityMessageId,'cast');
  }finally{globalThis.CONFIG=old;}
+});
+
+test('private Cast or explicit manual settlement never starts a public Performance or claims the spell again',async()=>{
+ for(const chooseManual of [true,false]){
+  const f=fixture({setup:'manual'});if(!chooseManual)f.game.settings.get=()=>'blind';
+  await f.cast();await f.execute();assert.equal(f.casts.length,1);assert.equal(f.setups.length,chooseManual?1:0);assert.equal(f.rolls.length,0);assert.equal(f.payments.length,0);
+  assert.equal(f.provider.matchCast(f.item),false);assert.equal(f.provider.resolveAction(f.item,f.message),null);
+ }
+});
+
+test('GM can record a manual choice on the original without changing its Toolbelt outcome, damage or dice',async()=>{
+ const f=fixture({applied:{a:{0:true}}});const helper=clone(f.source.flags[TOOL]);
+ await f.cast();await f.execute();const hooks=new Map(),listeners=new Map();
+ const select={dataset:{counterCast:'cast',counterToken:'a'},value:'performance',addEventListener:(key,fn)=>listeners.set(key,fn)};
+ f.provider.register({Hooks:{on:(key,fn)=>hooks.set(key,fn)}});
+ hooks.get('renderChatMessageHTML')(f.source,{querySelector:()=>null,insertAdjacentHTML(){},querySelectorAll:key=>key.startsWith('select')?[select]:[]});
+ await listeners.get('change')();assert.equal(f.source.flags[ID].counterPerformance.cast.selections.a,'performance');
+ assert.deepEqual(f.source.flags[TOOL],helper);assert.equal(f.rolls.length,1);
+ f.game.user=f.user;assert.match(f.provider.resultHTML(f.source),/已选：表演/);assert.doesNotMatch(f.provider.resultHTML(f.source),/<select/);
+ assert.doesNotMatch(f.provider.resultHTML(f.message),/已选|<li>|17|25|29/);
+});
+
+test('private or unavailable source and roll cards never expose their comparison on another card',async()=>{
+ const f=fixture();await f.cast();await f.execute();f.game.user=f.user;
+ const check=f.game.messages.get('performance');
+ for(const field of ['visible','isContentVisible','blind','whisper']){
+  const value=f.source[field];f.source[field]={visible:false,isContentVisible:false,blind:true,whisper:['gm']}[field];
+  assert.doesNotMatch(f.provider.resultHTML(f.message),/data-counter-performance-message|<li>|17|25|29/);
+  assert.equal(f.provider.resultHTML(f.source),'');f.source[field]=value;
+ }
+ f.source.flags[TOOL].targetHelper.private=true;
+ assert.doesNotMatch(f.provider.resultHTML(f.message),/data-counter-performance-message|17|25|29/);
+ assert.equal(f.provider.resultHTML(f.source),'');f.source.flags[TOOL].targetHelper.private=false;
+ check.isContentVisible=false;
+ assert.doesNotMatch(f.provider.resultHTML(f.source),/performance|17|25|29/);
+ check.isContentVisible=true;
+ f.message.blind=true;assert.equal(f.provider.resultHTML(f.source),'');f.message.blind=false;
+ f.tokens.get(BOTH[0]).hidden=true;
+ assert.doesNotMatch(f.provider.resultHTML(f.source),/原豁免 17/);
+ assert.match(f.provider.resultHTML(f.source),/原豁免 29/);
+ f.source.flags[TOOL].targetHelper.saveVariants.null.saves.b.private=true;
+ assert.doesNotMatch(f.provider.resultHTML(f.source),/原豁免 29/);
+ f.game.messages.delete(f.source.id);
+ assert.doesNotMatch(f.provider.resultHTML(f.message),/data-counter-performance-message|17|25|29/);
+});
+
+test('old completed cast snapshots use the source link and historical settlements keep their recorded outcome',async()=>{
+ const f=fixture();await f.cast();await f.execute();
+ const record=f.source.flags[ID].counterPerformance.cast;
+ delete record.settlement;
+ Object.assign(f.message.flags[ID].counterPerformance,clone(record),{result:'旧版重复说明'});
+ f.game.user={id:'second-gm',isGM:true};
+ assert.doesNotMatch(f.provider.resultHTML(f.message),/旧版重复说明|原豁免 17|<li>|<select/);
+ assert.match(f.provider.resultHTML(f.source),/此前卡上已按 25（成功）结算/);
+ record.settlement='manual';
+ assert.doesNotMatch(f.provider.resultHTML(f.source),/<select/);
+ f.source.isContentVisible=false;
+ assert.doesNotMatch(f.provider.resultHTML(f.message),/data-counter-performance-message|17|25|29/);
 });

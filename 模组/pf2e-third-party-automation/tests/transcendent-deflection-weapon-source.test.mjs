@@ -2,6 +2,26 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createDeflectionWeapons} from '../scripts/transcendent-deflection-weapons.mjs';
 import {MODULE_ID as M} from '../scripts/rules.mjs';
+import {createTranscendentDeflection} from '../scripts/transcendent-deflection.mjs';
+import {createCycleAutomation} from '../scripts/cycle-automation.mjs';
+import {isUnappliedDamageError,runDamagePipeline} from '../scripts/native-context.mjs';
+
+test('a deflection application remains closed after the feat or scene is gone, only for its target and roll',async()=>{
+ const actor={id:'recipient',uuid:'Actor.recipient',items:new Map(),flags:{}};
+ const token={id:'target',uuid:'Scene.old.Token.target',actor,parent:{tokens:new Map()}},origin={damageMessageId:'damage',rollIndex:0,actorUuid:actor.uuid,tokenUuid:token.uuid};
+ const key='damage:0:'+token.uuid;actor.flags[M]={transcendentDeflection:{applications:[{sourceKey:key,status:'done',snapshot:origin}]}};
+ const cycle=createCycleAutomation({onClaim:async()=>null}),roll={instances:[]},second={instances:[]},unrelated={instances:[]};
+ const first={id:'damage',isDamageRoll:true,rolls:[roll,second]},other={id:'different',isDamageRoll:true,rolls:[unrelated]};
+ cycle.recordDamageMessage(first);cycle.recordDamageMessage(other);
+ const game={messages:new Map([[first.id,first],[other.id,other]])},provider=createTranscendentDeflection({game,getRollContext:cycle.getRollContext,nativeBridgeAvailable:()=>false});
+ let calls=0;const run=(damage,recipient=token)=>runDamagePipeline({actor:recipient.actor,params:{damage,token:recipient},providers:[provider],apply:()=>++calls});
+ await assert.rejects(run(roll),isUnappliedDamageError);
+ const altered=cycle.alterDamageRoll(roll,()=>({instances:[]}));
+ await assert.rejects(run(altered),isUnappliedDamageError);
+ assert.equal(calls,0);
+ await run(second);await run(unrelated);await run({instances:[]});await run(roll,{...token,uuid:'Scene.old.Token.other'});
+ assert.equal(calls,4);
+});
 
 function patch(document,changes){
  for(const [path,value]of Object.entries(changes)){

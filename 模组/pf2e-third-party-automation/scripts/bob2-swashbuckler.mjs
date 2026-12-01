@@ -2,6 +2,7 @@ import {MODULE_ID as ID} from './rules.mjs';
 import {getSourceId,isActiveGM} from './native-context.mjs';
 import {SerialActions} from './runtime.mjs';
 import {BOB2_AUTOMATION_WORLDS} from './world-gates.mjs';
+import {checkReactionAvailable,rollWithNativeCheckChoice} from './native-check-choice.mjs';
 
 export const BOB2_SWASHBUCKLER_SOURCES=Object.freeze({
  panache:'Compendium.pf2e.feat-effects.Item.uBJsxCzNhje8m8jj',
@@ -21,17 +22,54 @@ const optionsOf=m=>new Set(m.flags?.pf2e?.context?.options??[]);
 const author=m=>m.author?.id??m.user?.id??m.user;
 const own=m=>m.flags?.[ID]?.swashbuckler;
 
-/** Toolbelt owns the native ChoiceSet selfEffect. Keep all other saved rules. */
-export function buildBob2SwashbucklerPatreonRepairs(original,{game}={}){
+/** PF2e prepares Riposte's AdjustStrike before Check.roll. Compare the
+ * same Strike without that one rule so other sources of bravado survive. */
+function riposteTrait(context,action){
+ const trait='bravado',option='self:action:trait:bravado';
+ const hasTrait=context.traits?.includes(trait),hasOption=new Set(context.options).has(option);
+ if(!hasTrait&&!hasOption)return null;
+ const actor=context.origin?.actor??context.actor,weapon=context.origin?.item??context.item;
+ if(!weapon?.id||!Array.isArray(actor?._source?.items)||typeof actor.clone!=='function')return null;
+ const items=copy(actor._source.items),source=items.find(i=>i._id===action.id),rules=source?.system?.rules;
+ if(!Array.isArray(rules))return null;
+ const native=rule=>rule.key==='AdjustStrike'&&rule.property==='traits'&&rule.mode==='add'&&rule.value===trait&&equal(rule.definition,['item:melee'])&&equal(rule.predicate,['opportune-riposte']);
+ if(rules.filter(native).length!==1)return null;
+ source.system.rules=rules.filter(rule=>!native(rule));
+ const comparison=actor.clone({items},{keepId:true});
+ const strikes=values(comparison.system.actions).flatMap(s=>[s,...s.altUsages??[]]).filter(s=>s.item?.id===weapon.id&&s.item.isMelee&&s.item.altUsageType===weapon.altUsageType);
+ if(strikes.length!==1||!Array.isArray(strikes[0].traits)||strikes[0].traits.some(t=>(t.name??t)===trait))return null;
+ return (use,options,ctx)=>{
+  if(hasOption){if(use)options.add(option);else options.delete(option);}
+  if(hasTrait){
+   const traits=ctx.traits??[];
+   if(use&&!traits.includes(trait))ctx.traits=[...traits,trait];
+   if(!use&&traits.includes(trait))ctx.traits=traits.filter(t=>t!==trait);
+  }
+ };
+}
+
+const obsoleteParry=r=>r?.type==='base'&&r.triggerType==='postInfo'&&r.target==='SelfEffect'&&r.value==='Compendium.pf2e.feat-effects.Item.1nCwQErK6hpkNvfw'&&equal(r.predicate,['origin:item:extravagant-parry'])&&r.range==null&&r.extend==null&&(!Object.hasOwn(r,'values')||equal(r.values,[]))&&Object.keys(r).every(key=>['type','triggerType','target','value','predicate','range','extend','values'].includes(key));
+export function inspectBob2Parry(rules,{game}={}){
+ const result=(status,reason)=>({name:'奢华拨挡',status,reason});
+ if(!enabled(game))return result('skipped','本世界未启用奢华拨挡修复。');
+ if(!game.modules?.get('patreon-v3')?.active)return result('skipped','Patreon 未启用。');
+ const group=rules?.[PARRY];
+ if(!group)return result('skipped','没有奢华拨挡规则组。');
+ if(group.uuid!==PARRY||!equal(group.source,['Compendium.pf2e.feats-srd.Item.WcY7H7mRiK2VDquV'])||!Array.isArray(group.baseRules))return result('review','规则来源或结构已改变，待 GM 确认。');
+ const candidates=group.baseRules.filter(r=>r?.value==='Compendium.pf2e.feat-effects.Item.1nCwQErK6hpkNvfw'||r?.predicate?.includes?.('origin:item:extravagant-parry')||r?.triggerType==='postInfo'&&r.target==='SelfEffect');
+ if(candidates.length===0)return result('applied','未配置固定自身效果，使用 PF2e 的 +1／+2 持握选项。');
+ if(candidates.length===1&&obsoleteParry(candidates[0]))return result('pending','匹配已知的固定 +2 映射，可移除。');
+ return result('review','自身效果规则有自定义或重复分支，待 GM 确认。');
+}
+
+/** PF2e handles Parry's self-effect. The GM can remove the old fixed +2 mapping from the maintenance panel. */
+export function buildBob2SwashbucklerPatreonRepairs(original,{game,includeParry=true}={}){
  const rules=copy(original),changes=[];
  if(!enabled(game)||game.modules?.get('patreon-v3')?.active!==true)return {rules,changes};
  const parry=rules?.[PARRY];
- if(parry?.uuid===PARRY&&equal(parry.source,['Compendium.pf2e.feats-srd.Item.WcY7H7mRiK2VDquV'])&&Array.isArray(parry.baseRules)){
-  const obsolete=r=>r.type==='base'&&r.triggerType==='postInfo'&&r.target==='SelfEffect'&&r.value==='Compendium.pf2e.feat-effects.Item.1nCwQErK6hpkNvfw'&&equal(r.predicate,['origin:item:extravagant-parry'])&&r.range==null&&r.extend==null&&equal(r.values,[]);
-  if(parry.baseRules.filter(obsolete).length===1){
-   const before=copy(parry.baseRules);parry.baseRules=parry.baseRules.filter(r=>!obsolete(r));
-   changes.push({path:PARRY+'.baseRules',before,after:copy(parry.baseRules),reason:'奢华拨挡由原生自效果选择 +1/+2，移除旧固定 +2 的 Dueling Parry 映射。'});
-  }
+ if(includeParry&&inspectBob2Parry(rules,{game}).status==='pending'){
+  const before=copy(parry.baseRules);parry.baseRules=parry.baseRules.filter(r=>!obsoleteParry(r));
+  changes.push({path:PARRY+'.baseRules',before,after:copy(parry.baseRules),reason:'奢华拨挡改用 PF2e 自身效果选择 +1/+2，移除旧的固定 +2 Dueling Parry 映射。'});
  }
  const panache=rules?.[PANACHE];
  if(panache?.uuid===PANACHE&&equal(panache.source,[S.feature])&&Array.isArray(panache.handlerRules)){
@@ -49,8 +87,9 @@ export function buildBob2SwashbucklerPatreonRepairs(original,{game}={}){
 
 /** Patreon owns skill bravado and all finisher consumption; Trove owns Parry
  * misses and Unbalancing Finisher. Only explicit reaction checks grant here. */
-export function createBob2SwashbucklerProvider({game,fromUuid=globalThis.fromUuid,choose,onError=()=>{},randomId=()=>globalThis.foundry?.utils?.randomID?.()??globalThis.crypto.randomUUID()}={}){
- const scopes=new Map(),queue=new SerialActions();
+export function createBob2SwashbucklerProvider({game,fromUuid=globalThis.fromUuid,reactionRestriction,onError=()=>{},randomId=()=>globalThis.foundry?.utils?.randomID?.()??globalThis.crypto.randomUUID()}={}){
+ const scopes=new Map(),pending=new Set(),queue=new SerialActions();
+ let hooks;
  const managed=actor=>enabled(game)&&actor?.type==='character'&&!!feature(actor,S.feature);
  const panaches=actor=>values(actor.items).filter(i=>i.type==='effect'&&[S.panache,S.temporary].includes(getSourceId(i)));
  const temporary=(item,actor)=>item.system.duration?.unit!=='encounter'||getSourceId(actor.items.get(item.flags?.pf2e?.grantedBy?.id))===S.temporary;
@@ -64,19 +103,27 @@ export function createBob2SwashbucklerProvider({game,fromUuid=globalThis.fromUui
   if(!managed(actor)||actor.testUserPermission?.(game.user,'OWNER')!==true||context.isReroll)return native(check,context,event,callback);
   const kind=context.type==='saving-throw'&&options.has('charmed-life')?'charmed':context.type==='attack-roll'&&context.domains?.includes('strike-attack-roll')&&options.has('item:melee')&&options.has('opportune-riposte')?'riposte':null;
   const item=kind&&feature(actor,S[kind]);if(!item)return native(check,context,event,callback);
-  const option=kind==='charmed'?'charmed-life':'opportune-riposte';let marker;
+  const option=kind==='charmed'?'charmed-life':'opportune-riposte';
+  const setTrait=kind==='riposte'?riposteTrait(context,item):null;
+  setTrait?.(false,options,context);context.options=options;
+  const armed=()=>managed(actor)&&actor.testUserPermission(game.user,'OWNER')&&actor.items.get(item.id)===item&&getSourceId(item)===S[kind]&&item.system.rules?.some(r=>r.key==='RollOption'&&r.option===option&&r.value===true);
+  // Reflexive Riposte can use a dedicated reaction outside the general budget.
+  const available=()=>armed()&&checkReactionAvailable(actor,game,reactionRestriction,{dedicated:kind==='riposte'&&actor.rollOptions?.all?.['feat:reflexive-riposte']});
+  if(!available()||pending.has(item.uuid)){
+   options.delete(option);context.options=options;return native(check,context,event,callback);
+  }
+  const marker=MARKER+randomId();let selected=false,rolled=false;pending.add(item.uuid);
+  scopes.set(marker,{actorUuid:actor.uuid,itemUuid:item.uuid,kind});
   try{
-   const answer=await choose({actor,user:game.user,title:kind==='charmed'?'快乐人生：本次豁免':'适时反击：本次近战打击',choices:[{value:'use',label:kind==='charmed'?'使用快乐人生反应（本次豁免 +2 环境加值）':'确认本次打击使用适时反击反应'},{value:'decline',label:'正常掷骰，不使用本次反应'}]});
-   if(answer==='use'){
-    marker=MARKER+randomId();scopes.set(marker,{actorUuid:actor.uuid,itemUuid:item.uuid,kind});options.add(marker);
-   }else options.delete(option);
-   // PF2e Check.roll recalculates predicates using these options, then runs its
-   // normal modifiers dialog, roll, message and caller callback exactly once.
-   context.options=options;
-   return await native(check,context,event,callback);
+   const result=await rollWithNativeCheckChoice({game,Hooks:hooks,check,context,event,native,option,available,
+    callback:callback&&((...args)=>{rolled=true;return callback(...args);}),
+    label:kind==='charmed'?'使用快乐人生反应，本次豁免获得 +2 环境加值':'使用适时反击，确认触及内的敌人刚对你打击大失败，且反应可用',
+    onChange:(value,active,ctx)=>{selected=value;setTrait?.(value,active,ctx);if(value)active.add(marker);else active.delete(marker);}});
+   rolled||=result!=null;return result;
   }finally{
-   if(marker)scopes.delete(marker);
-   try{await clearToggle(actor,item,option)}catch(error){onError(error)}
+   scopes.delete(marker);
+   try{if(selected&&rolled&&armed())await clearToggle(actor,item,option)}catch(error){onError(error)}
+   finally{pending.delete(item.uuid)}
   }
  }
  function captureCheck(message,_data,_options,userId){
@@ -139,6 +186,7 @@ export function createBob2SwashbucklerProvider({game,fromUuid=globalThis.fromUui
  }
  function register({Hooks}){
   if(!enabled(game))return()=>{};
+  hooks=Hooks;
   const handles=[['preCreateChatMessage',Hooks.on('preCreateChatMessage',captureCheck)],['createChatMessage',Hooks.on('createChatMessage',message=>processCheck(message).catch(onError))],['deleteCombat',Hooks.on('deleteCombat',combat=>endEncounter(combat).catch(onError))]];
   return()=>{for(const[name,id]of handles)Hooks.off(name,id);scopes.clear()};
  }

@@ -1,0 +1,18 @@
+.tpa-world-automation .tpa-world-automation-body {
+ overflow-y:auto;
+ min-height:0;
+ flex:1;
+}
+.tpa-world-automation .tpa-automation-row {margin-block:6px}
+.tpa-world-automation .tpa-automation-row label {
+ display:flex;
+ align-items:center;
+ gap:4px;
+ font-weight:bold;
+}
+.tpa-world-automation .tpa-automation-row p {margin:2px 0 0 26px}
+.tpa-world-automation .tpa-automation-holders {color:var(--color-text-emphatic)}
+#tpa-world-maintenance .tpa-maintenance {
+ overflow:auto;
+ min-height:0;
+}

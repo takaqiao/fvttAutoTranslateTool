@@ -1,5 +1,6 @@
 import {MODULE_ID as ID} from './rules.mjs';
 import {getSourceId} from './native-context.mjs';
+import {UserFacingError,failedReply,replyError} from './errors.mjs';
 
 const sessions=new WeakMap(),author=message=>message?.author?.id??message?.user?.id??message?.user;
 const operation=(message,kind)=>message?.flags?.[ID]?.fearNative?.[kind];
@@ -25,7 +26,7 @@ export function createFearOwner({game,context,execute,syncTimeoutMs=15000}={}){
   const ctx=await context(message,game.user,payload.kind);
   const guard=()=>{
    authority(requester);const current=operation(message,payload.kind);
-   if(game.messages.get(message.id)!==message||!game.user.active||!ctx.actor.testUserPermission(game.user,'OWNER')||ctx.actor.items.get(ctx.item.id)!==ctx.item||getSourceId(ctx.item)!==saved.itemSourceId||current?.nonce!==saved.nonce||current.userId!==game.user.id||current.actorUuid!==ctx.actor.uuid||current.itemUuid!==ctx.item.uuid||current.targetUuid!==ctx.target.uuid||ctx.target.actor?.uuid!==saved.targetActorUuid||ctx.target.parent?.tokens.get(ctx.target.id)!==ctx.target)throw Error('本次恐惧能力的操作者、来源或目标已改变。');
+   if(game.messages.get(message.id)!==message||!game.user.active||!ctx.actor.testUserPermission(game.user,'OWNER')||ctx.actor.items.get(ctx.item.id)!==ctx.item||getSourceId(ctx.item)!==saved.itemSourceId||current?.nonce!==saved.nonce||current.userId!==game.user.id||current.actorUuid!==ctx.actor.uuid||current.itemUuid!==ctx.item.uuid||current.targetUuid!==ctx.target.uuid||ctx.target.actor?.uuid!==saved.targetActorUuid||ctx.target.parent?.tokens.get(ctx.target.id)!==ctx.target)throw new UserFacingError('本次恐惧能力的操作者、来源或目标已改变。');
   };
   guard();const key=`${message.id}:${payload.kind}:${saved.nonce}`;if(pending.has(key))return pending.get(key);
   if(saved.status==='done')return saved.result;if(saved.status!=='requested')throw Error('原生恐惧检定已经开始，不能重复投骰。');
@@ -44,7 +45,7 @@ export function createFearOwner({game,context,execute,syncTimeoutMs=15000}={}){
  }
  async function run(ctx,kind,data={}){
   authority(game.user);const {actor,item,message,user,target}=ctx;
-  if(!user?.active||!actor.testUserPermission(user,'OWNER')||author(message)!==user.id||game.messages.get(message.id)!==message)throw Error('原恐惧能力操作者或消息已改变。');
+  if(!user?.active||!actor.testUserPermission(user,'OWNER')||author(message)!==user.id||game.messages.get(message.id)!==message)throw new UserFacingError('原恐惧能力操作者或消息已改变。');
   if(user.id!==game.user.id&&!socket?.executeAsUser)throw Error('缺少原操作者连接，未在GM端代投。');
   if(operation(message,kind))throw Error('本次恐惧能力原生执行已经开始，不能重放。');
   const nonce=globalThis.foundry?.utils?.randomID?.()??globalThis.crypto.randomUUID(),saved={nonce,kind,userId:user.id,actorUuid:actor.uuid,itemUuid:item.uuid,itemSourceId:getSourceId(item),targetUuid:target.uuid,targetActorUuid:target.actor.uuid,status:'requested'};
@@ -53,7 +54,7 @@ export function createFearOwner({game,context,execute,syncTimeoutMs=15000}={}){
   let response,error;try{response=user.id===game.user.id?{ok:true,value:await ownerExecute(payload,game.user)}:await socket.executeAsUser('fear:execute',user.id,payload);}catch(caught){error=caught;}
   authority(game.user);let final=operation(message,kind);
   if(final?.status!=='done'){
-   if(!response?.ok)throw error??Error(response?.error??'原操作者结果尚未确认。');
+   if(!response?.ok)throw error??replyError(response,'原操作者结果尚未确认。');
    final=await waitFor(()=>operation(message,kind)?.status==='done'&&operation(message,kind));
   }
   if(final.nonce!==nonce||response?.ok&&JSON.stringify(response.value)!==JSON.stringify(final.result))throw Error('恐惧能力执行回复与原卡记录不符。');
@@ -62,6 +63,6 @@ export function createFearOwner({game,context,execute,syncTimeoutMs=15000}={}){
   if(author(check)!==user.id||check.speaker?.actor!==actor.id||check.rolls?.length!==1||!Number.isFinite(check.rolls[0].total)||pf?.type!=='skill-check'||pf.isReroll||pf.target?.token!==target.uuid||pf.target?.actor!==saved.targetActorUuid||target.actor?.uuid!==saved.targetActorUuid||target.parent?.tokens.get(target.id)!==target||!pf.options?.includes(`${ID}:fear:${nonce}`)||proof?.nonce!==nonce||proof.messageId!==message.id||proof.kind!==kind||proof.userId!==user.id)throw Error('恐惧能力检定卡与本次操作者、来源或目标不符。');
   return {status:'rolled',check};
  }
- function register({socket:api,Hooks:hooks}={}){socket=api;Hooks=hooks;socket?.register?.('fear:execute',async function(payload){try{return {ok:true,value:await ownerExecute(payload,game.users.get(this.socketdata?.userId))}}catch(error){return {ok:false,error:error.message}}});}
+ function register({socket:api,Hooks:hooks}={}){socket=api;Hooks=hooks;socket?.register?.('fear:execute',async function(payload){try{return {ok:true,value:await ownerExecute(payload,game.users.get(this.socketdata?.userId))}}catch(error){return failedReply(error)}});}
  return {run,register};
 }

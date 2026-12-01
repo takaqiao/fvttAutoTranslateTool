@@ -3,6 +3,7 @@ import {confirmManualFlatCheck} from './manual-native-roll.mjs';
 import {SerialActions} from './runtime.mjs';
 import {getSourceId,isActiveGM} from './native-context.mjs';
 import {electricityRollWitness} from './eldamon-electricity.mjs';
+import {UserFacingError} from './errors.mjs';
 
 const SOURCE='Compendium.pf2e.feats-srd.Item.6ON8DjFXSMITZleX';
 const SQUAWK='Compendium.pf2e.feats-srd.Item.CCmiEmS7ZgyQUfhn';
@@ -53,12 +54,28 @@ function paidSquawk(game,actor,user,card,roll,nativeDegree){
  if(proof.kind!=='check-reaction-result'||proof.actorUuid!==actor.uuid||!proof.nonce||!record||!['claimed','used'].includes(record.state)||record.userId!==user.id||record.state==='used'&&record.resultMessageId!==card.id||game.messages.get(card.id)!==card||author(card)!==user.id||card.speaker?.actor!==actor.id||!actor.testUserPermission(user,'OWNER')||!game.users.get(author(payment))?.isGM||payment?.speaker?.actor!==actor.id||paid?.kind!=='reaction-use'||paid.reaction!=='squawk'||paid.nonce!==proof.nonce||!feature||payment.flags?.pf2e?.origin?.uuid!==feature.uuid||payment.flags.pf2e.origin.actor!==actor.uuid||context?.type!=='skill-check'||!context.options?.includes('action:no-cause-for-alarm')||nativeDegree.value!==0||context.outcome!=='failure'||roll.options?.degreeOfSuccess!==1||!sameRoll)throw Error('喀咯！的已付款反应或原检定回执不匹配，尚未更改目标状态。');
  return true;
 }
-function soundBlocked(origin,target){
- const backend=globalThis.CONFIG?.Canvas?.polygonBackends?.sound,level=origin.parent?.levels?.get(origin._source?.level??origin.level);
- if(!backend?.testCollision||!level)throw Error('无法确认场景层级的原生声音传播。');
- // Foundry 14 Token.checkCollision explicitly rejects type:"sound"; its native
- // polygon backend accepts an explicit level and elevations without a source.
- return backend.testCollision({...origin.object.center,elevation:origin.elevation??0},{...target.object.center,elevation:target.elevation??0},{type:'sound',mode:'any',level});
+function alarmBarriers(origin,target){
+ if(origin===target)return [];
+ const barriers=[],token=origin.object,center=target.object.center;
+ function check(test,blocked,unknown){
+  let result;
+  try{result=test();}catch{ /* The GM can decide propagation for unavailable canvas geometry. */ }
+  if(result===true)barriers.push(blocked);
+  else if(result!==false)barriers.push(unknown);
+ }
+ check(()=>token.checkCollision?.(center,{origin:token.center,type:'move',mode:'any'}),'墙体阻挡','无法判断墙体');
+ const sound=globalThis.CONFIG?.Canvas?.polygonBackends?.sound,level=origin.parent?.levels?.get(origin._source?.level??origin.level);
+ check(()=>level?sound?.testCollision?.({...token.center,elevation:origin.elevation??0},{...center,elevation:target.elevation??0},{type:'sound',mode:'any',level}):null,'声音阻挡','无法判断声音传播');
+ return barriers;
+}
+
+async function reviewAlarmTargets(rows){
+ const content=rows.map(({token,barriers},index)=>`<label class="form-group"><input type="checkbox" name="target" value="${index}" ${barriers.length?'':'checked'}> ${escape(token.name??token.actor.name)}（${escape(barriers.join('、')||'符合条件')}）</label>`).join('');
+ return globalThis.foundry.applications.api.DialogV2.wait({
+  window:{title:'无需惊慌 · GM 确认受影响名单'},content:`<p>按现场的声音传播和语言勾选目标。初始勾选为场景与角色记录的结果。</p>${content}`,
+  buttons:[{action:'confirm',label:'使用勾选名单',default:true,callback:(_event,button)=>Array.from(button.form.querySelectorAll('input[name="target"]:checked'),input=>rows[Number(input.value)].token.uuid)}],
+  rejectClose:false,
+ });
 }
 
 function captureTokenActor(token,game){
@@ -70,19 +87,19 @@ function captureTokenActor(token,game){
  }};
 }
 
-export function createSocialAutomation({game,fromUuid=globalThis.fromUuid,choose,runNative,onError=()=>{}}={}){
+export function createSocialAutomation({game,fromUuid=globalThis.fromUuid,choose,runNative,reviewTargets=reviewAlarmTargets,onError=()=>{}}={}){
  const queue=new SerialActions();
  const resolveAction=item=>item?.type==='feat'&&getSourceId(item)===SOURCE?'social:no-cause-for-alarm':null;
- async function choice(actor,user,title,choices){if(choices.length===1)return choices[0].value;const result=await choose({actor,user,title,choices});if(result==null)return null;if(!choices.some(c=>c.value===result))throw Error('无效的无需惊慌规则选择。');return result;}
+ async function choice(actor,user,title,prompt,choices){if(choices.length===1)return choices[0].value;const result=await choose({actor,user,title,prompt,choices});if(result==null)return null;if(!choices.some(c=>c.value===result))throw Error('无效的无需惊慌规则选择。');return result;}
  async function executeUsage({actor,item,message,user,action}){
-  if(!isActiveGM(game)||!actor?.testUserPermission(user,'OWNER')||item?.actor?.uuid!==actor.uuid||resolveAction(item)!==action)throw Error('无权执行此来源的无需惊慌。');
+  if(!isActiveGM(game)||!actor?.testUserPermission(user,'OWNER')||item?.actor?.uuid!==actor.uuid||resolveAction(item)!==action)throw new UserFacingError('无权执行此来源的无需惊慌。');
    const originalGM=game.user,sourceOrigin=structuredClone(message.flags?.pf2e?.origin??{}),sourceSpeaker=structuredClone(message.speaker??{});
    const scene=game.scenes.get(sourceSpeaker.scene),origin=scene?.tokens.get(sourceSpeaker.token);
    const sourceBinding=captureTokenActor(origin,game);
    const assertSource=()=>{
     if(sourceBinding.actor!==actor||!sourceBinding.current())throw Error('无需惊慌的原始Token与基础Actor已改变；不会重掷。');
     if(game.user!==originalGM||game.users.activeGM!==originalGM||game.users.get(originalGM.id)!==originalGM)throw Error('无需惊慌的原始主GM文档已改变；不会重掷。');
-    if(!isActiveGM(game)||game.users.get(user.id)!==user||!actor.testUserPermission(user,'OWNER')||actor.items.get(item.id)!==item||item.actor!==actor||resolveAction(item)!==action||item.suppressed===true||item.isSuppressed||item.system?.suppressed||game.messages.get(message.id)!==message||author(message)!==user.id||message.flags?.pf2e?.origin?.uuid!==item.uuid||message.flags.pf2e.origin.actor!==actor.uuid||JSON.stringify(message.flags.pf2e.origin)!==JSON.stringify(sourceOrigin)||JSON.stringify(message.speaker)!==JSON.stringify(sourceSpeaker)||!scene||!origin||game.scenes.get(scene.id)!==scene||scene.tokens.get(origin.id)!==origin||origin.actor!==actor||!origin.object||!actor.isToken&&game.actors.get(actor.id)!==actor||actor.isDead||actor.hasCondition?.('unconscious'))throw Error('无需惊慌的原始来源、权限或Token已改变；不会重掷。');
+    if(!isActiveGM(game)||game.users.get(user.id)!==user||!actor.testUserPermission(user,'OWNER')||actor.items.get(item.id)!==item||item.actor!==actor||resolveAction(item)!==action||item.suppressed===true||item.isSuppressed||item.system?.suppressed||game.messages.get(message.id)!==message||author(message)!==user.id||message.flags?.pf2e?.origin?.uuid!==item.uuid||message.flags.pf2e.origin.actor!==actor.uuid||JSON.stringify(message.flags.pf2e.origin)!==JSON.stringify(sourceOrigin)||JSON.stringify(message.speaker)!==JSON.stringify(sourceSpeaker)||!scene||!origin||game.scenes.get(scene.id)!==scene||scene.tokens.get(origin.id)!==origin||origin.actor!==actor||!origin.object||!actor.isToken&&game.actors.get(actor.id)!==actor||actor.isDead||actor.hasCondition?.('unconscious'))throw new UserFacingError('无需惊慌的来源、权限或Token已改变；不会重骰。');
    };
    assertSource();
    const upsert=async(recipient,data,guard)=>{
@@ -98,38 +115,47 @@ export function createSocialAutomation({game,fromUuid=globalThis.fromUuid,choose
   return queue.run('social:no-cause-for-alarm',async()=>{
     assertSource();
    if(own(actor).socialUses?.includes(message.id))return '本次无需惊慌已结算。';
-   if(message.flags?.pf2e?.flatCheck?.result==='fail')return '原生平检失败，本次无需惊慌不产生效果。';
-   if(!origin?.object||origin.actor?.uuid!==actor.uuid)throw Error('请从场景中的角色使用无需惊慌，以确定10尺散发起点。');
-   if(actor.isDead||actor.hasCondition?.('unconscious'))throw Error('当前无法发声使用无需惊慌。');
-    const now=game.time.worldTime,candidates=new Map(),candidateActors=new Map(),candidateBindings=new Map(),skipped=[];
+   if(message.flags?.pf2e?.flatCheck?.result==='fail')return '平检失败，本次无需惊慌不产生效果。';
+   if(!origin?.object||origin.actor?.uuid!==actor.uuid)throw new UserFacingError('请从场景中的角色使用无需惊慌，以确定10尺散发起点。');
+   if(actor.isDead||actor.hasCondition?.('unconscious'))throw new UserFacingError('当前无法发声使用无需惊慌。');
+   const now=game.time.worldTime,candidates=new Map(),skipped=[];
    for(const target of values(scene.tokens)){
     const recipient=target.actor,object=target.object;if(!recipient||!object||!(recipient.getCondition?.('frightened')?.value>0))continue;
     const distance=origin.object.distanceTo(object);if(!Number.isFinite(distance)||distance>10)continue;
     if(immune(recipient,now)){skipped.push({actorUuid:recipient.uuid,reason:'temporary-immunity'});continue;}
     if(recipient.hasCondition?.('deafened')||recipient.isImmuneTo?.(item)){skipped.push({actorUuid:recipient.uuid,reason:'trait-immunity-or-deafened'});continue;}
-    if(target.uuid!==origin.uuid){
-     if(typeof origin.object.checkCollision!=='function')throw Error('场景缺少原生阻挡检测，无法确认散发范围。');
-     if(origin.object.checkCollision(object.center,{origin:origin.object.center,type:'move',mode:'any'})||soundBlocked(origin,target))continue;
-    }
-     if(!candidates.has(recipient.uuid)){candidates.set(recipient.uuid,target);candidateActors.set(target,recipient);candidateBindings.set(target,captureTokenActor(target,game));}
+    const barriers=alarmBarriers(origin,target),prior=candidates.get(recipient.uuid);
+    if(!prior||target===origin||barriers.length<prior.barriers.length)candidates.set(recipient.uuid,{token:target,actor:recipient,binding:captureTokenActor(target,game),barriers});
    }
    if(!candidates.size)return '10尺内没有可受影响且未免疫的惊惧生物。';
    if(candidates.has(actor.uuid)){
-    const include=await choice(actor,user,'无需惊慌：散发是否包括自身',[{value:'exclude',label:'不影响自身'},{value:'include',label:'包括自身'}]);if(include===null)return '已取消。';if(include==='exclude')candidates.delete(actor.uuid);
+    const include=await choice(actor,user,'无需惊慌','散发是否包括自身',[{value:'exclude',label:'不影响自身'},{value:'include',label:'包括自身'}]);if(include===null)return {status:'cancelled',result:'已取消无需惊慌。'};if(include==='exclude')candidates.delete(actor.uuid);
      assertSource();
    }
    const spoken=languages(actor);
-   if(!spoken.length)return '施术者没有已记录的可用语言。';
-   const language=await choice(actor,user,'无需惊慌：本次使用的语言',spoken.map(value=>({value,label:game.i18n?.localize?.(globalThis.CONFIG?.PF2E?.languages?.[value]??value)??value})));if(language===null)return '已取消。';
-    assertSource();
-   const recipients=values(candidates).filter(t=>languages(t.actor).includes(language));if(!recipients.length)return '没有理解本次语言的可受影响生物。';
-    const targets=recipients.map(token=>{const recipient=candidateActors.get(token);return {token,actor:recipient,dc:recipient.getStatistic?.('will')?.dc?.value,fear:recipient.getCondition('frightened')?.value??0};});
-   if(targets.some(t=>!Number.isFinite(t.dc)))throw Error('目标缺少原生意志DC，尚未检定。');
+   const language=spoken.length?await choice(actor,user,'无需惊慌','本次使用的语言',spoken.map(value=>({value,label:game.i18n?.localize?.(globalThis.CONFIG?.PF2E?.languages?.[value]??value)??value}))):null;
+   if(spoken.length&&language===null)return {status:'cancelled',result:'已取消无需惊慌。'};
+   assertSource();
+   const languageBarriers=recipient=>!language||!languages(actor).includes(language)?['使用者的语言未记录']:languages(recipient).includes(language)?[]:['目标未记录本次语言'];
+   const rows=values(candidates);
+   for(const row of rows)row.barriers.push(...languageBarriers(row.actor));
+   let recipients=rows;
+   if(rows.some(row=>row.barriers.length)){
+    const selected=await reviewTargets(rows);assertSource();
+    if(!Array.isArray(selected))return '已取消无需惊慌的名单确认。';
+    if(selected.some(uuid=>!rows.some(row=>row.token.uuid===uuid)))throw Error('无需惊慌的目标名单无效。');
+    recipients=rows.filter(row=>selected.includes(row.token.uuid));
+    for(const row of rows)if(!selected.includes(row.token.uuid))skipped.push({actorUuid:row.actor.uuid,reason:row.barriers.join('、')||'GM 排除'});
+   }
+   if(!recipients.length)return '没有可受影响的惊惧生物。';
+   const targets=recipients.map(row=>({...row,dc:row.actor.getStatistic?.('will')?.dc?.value,fear:row.actor.getCondition('frightened')?.value??0}));
+   if(targets.some(t=>!Number.isFinite(t.dc)))throw new UserFacingError('目标缺少意志DC，尚未检定。');
     const assertRecipient=(target,checkImmunity=false)=>{
-     assertSource();const recipient=target.actor,token=target.token,distance=origin.object.distanceTo(token.object);
-     if(!candidateBindings.get(token)?.current())throw Error('无需惊慌的原始目标Token与基础Actor已改变。');
-     if(scene.tokens.get(token.id)!==token||token.parent!==scene||token.actor!==recipient||!recipient.isToken&&game.actors.get(recipient.id)!==recipient||!token.object||!Number.isFinite(distance)||distance<0||distance>10||!languages(actor).includes(language)||!languages(recipient).includes(language)||recipient.hasCondition?.('deafened')||recipient.isImmuneTo?.(item)||recipient.getStatistic?.('will')?.dc?.value!==target.dc||(recipient.getCondition('frightened')?.value??0)!==(target.expectedFear??target.fear)||checkImmunity&&immune(recipient,game.time.worldTime))throw Error('无需惊慌的原始目标、范围或状态已改变；保留已有检定与效果。');
-     if(token!==origin&&(origin.object.checkCollision(token.object.center,{origin:origin.object.center,type:'move',mode:'any'})||soundBlocked(origin,token)))throw Error('无需惊慌的声音范围已改变。');
+     assertSource();const recipient=target.actor,token=target.token;
+     if(!target.binding.current()||scene.tokens.get(token.id)!==token||!token.object)throw Error('无需惊慌的原始目标Token与基础Actor已改变。');
+     const distance=origin.object.distanceTo(token.object);
+     if(token.parent!==scene||token.actor!==recipient||!recipient.isToken&&game.actors.get(recipient.id)!==recipient||!Number.isFinite(distance)||distance<0||distance>10||recipient.hasCondition?.('deafened')||recipient.isImmuneTo?.(item)||recipient.getStatistic?.('will')?.dc?.value!==target.dc||(recipient.getCondition('frightened')?.value??0)!==(target.expectedFear??target.fear)||checkImmunity&&immune(recipient,game.time.worldTime))throw new UserFacingError('无需惊慌的原始目标、范围或状态已改变；保留已有检定与效果。');
+     if([...alarmBarriers(origin,token),...languageBarriers(recipient)].some(reason=>!target.barriers.includes(reason)))throw new UserFacingError('无需惊慌的声音范围或语言已改变。');
     };
     for(const target of targets)assertRecipient(target,true);
    const statistic=actor.getStatistic?.('diplomacy')??actor.skills?.diplomacy,domains=statistic?.check?.domains??statistic?.domains;
@@ -153,7 +179,7 @@ export function createSocialAutomation({game,fromUuid=globalThis.fromUuid,choose
       await game.pf2e.Check.roll(new game.pf2e.CheckModifier('no-cause-for-alarm-deafened',{modifiers:[]},[]),{actor,token:origin,type:'flat-check',domains:['flat-check'],dc:{value:5},options:new Set(['check:type:flat','action:no-cause-for-alarm']),skipDialog:false,event:null,createMessage:true},null,async roll=>{total=roll.total});
        assertSource();
      }
-     if(!Number.isFinite(total))throw Error('耳聋的听觉动作平检未完成；本条使用不会自动重掷。');
+     if(!Number.isFinite(total))throw new UserFacingError('耳聋的听觉动作平检未完成；本条使用不会自动重骰。');
      if(total<5)return '耳聋的DC 5听觉动作平检失败，本次无需惊慌不产生效果。';
     }
    }
@@ -165,7 +191,7 @@ export function createSocialAutomation({game,fromUuid=globalThis.fromUuid,choose
      assertSource();
     if(native.status!=='rolled')return '已取消交涉投骰，本次无需惊慌不产生效果。';checked={roll:native.check.rolls[0],card:native.check};
    }else await statistic.roll({token:origin,item,action:'no-cause-for-alarm',dc:{value:targets[0].dc,visible:false},traits:TRAITS,extraRollOptions:['action:no-cause-for-alarm',...TRAITS.map(t=>`item:trait:${t}`)],skipDialog:false,event:null,createMessage:true,callback:async(roll,_outcome,card)=>{checked={roll,card}}});
-   if(!checked)throw Error('交涉检定未完成；本条使用不会自动重掷。');
+   if(!checked)throw new UserFacingError('交涉检定未完成；本条使用不会自动重骰。');
    const {roll,card}=checked,context=card.flags?.pf2e?.context;
    const natural=roll.isDeterministic?roll.terms?.find(t=>t.constructor?.name==='NumericTerm')?.total:roll.dice?.find(d=>d.faces===20)?.total;
     const contextProof=JSON.stringify(ordered(context)),totalProof=roll.total;
@@ -178,7 +204,7 @@ export function createSocialAutomation({game,fromUuid=globalThis.fromUuid,choose
    const checkOptions=(context?.contextualOptions?.postRoll??[]).filter(option=>!option.startsWith('check:total:delta:')),adjustmentFor=dc=>adjustmentMap(game,raw,optionsFor(dc),[...checkOptions,`check:total:delta:${result.total-dc}`]);
    const reference=adjustmentFor(targets[0].dc),nativeDegree=degreeForSharedCheck(result,targets[0].dc,reference),squawk=paidSquawk(game,actor,user,card,roll,nativeDegree);
     assertCheck();
-   if(!equivalent(reference,context?.dosAdjustments)||OUTCOMES[squawk?1:nativeDegree.value]!==context?.outcome||OUTCOMES[nativeDegree.unadjusted]!==context?.unadjustedOutcome)throw Error('此检定的原生成功度修正无法完整对照，尚未更改目标状态；请GM查看原检定。');
+   if(!equivalent(reference,context?.dosAdjustments)||OUTCOMES[squawk?1:nativeDegree.value]!==context?.outcome||OUTCOMES[nativeDegree.unadjusted]!==context?.unadjustedOutcome)throw new UserFacingError('此检定的成功度调整无法完整读取，尚未更改目标状态；请 GM 查看检定卡。');
    const outcomes=[];
    for(const target of targets){
      assertCheck();assertRecipient(target,true);
@@ -188,10 +214,10 @@ export function createSocialAutomation({game,fromUuid=globalThis.fromUuid,choose
       assertCheck();assertRecipient(target);const before=target.expectedFear??target.fear;
       await target.actor.decreaseCondition('frightened');target.expectedFear=Math.max(0,before-1);assertCheck();assertRecipient(target);
      }
-    outcomes.push({actorUuid:target.actor.uuid,tokenUuid:target.token.uuid,dc:target.dc,degree:OUTCOMES[degree.value],before:target.fear,after:target.actor.getCondition('frightened')?.value??0});
+    outcomes.push({actorUuid:target.actor.uuid,tokenUuid:target.token.uuid,dc:target.dc,degree:OUTCOMES[degree.value],before:target.fear,after:target.actor.getCondition('frightened')?.value??0,...target.barriers.length?{gmOverride:target.barriers}:{}});
    }
     assertCheck();for(const target of targets)assertRecipient(target);
-   await globalThis.ChatMessage.create({speaker:globalThis.ChatMessage.getSpeaker({actor,token:origin}),whisper:values(game.users).filter(u=>u.isGM).map(u=>u.id),content:`<p>无需惊慌：一次交涉检定（${roll.total}），${escape(language)}。</p><ul>${outcomes.map(o=>`<li>${escape(targets.find(t=>t.actor.uuid===o.actorUuid).actor.name)}：${escape(o.degree)}，惊惧 ${o.before} → ${o.after}；暂时免疫1小时。</li>`).join('')}</ul>`,flags:{[MODULE_ID]:{usageGenerated:true,socialAlarm:{usageMessageId:message.id,checkMessageId:card.id,language,outcomes,skipped}}}},{notify:false,scroll:false});
+   await globalThis.ChatMessage.create({speaker:globalThis.ChatMessage.getSpeaker({actor,token:origin}),whisper:values(game.users).filter(u=>u.isGM).map(u=>u.id),content:`<p>无需惊慌：一次交涉检定（${roll.total}），${escape(language??'语言待 GM 确认')}。</p><ul>${outcomes.map(o=>`<li>${escape(targets.find(t=>t.actor.uuid===o.actorUuid).actor.name)}：${escape(o.degree)}，惊惧 ${o.before} → ${o.after}；暂时免疫1小时。${o.gmOverride?`GM 已确认：${escape(o.gmOverride.join('、'))}。`:''}</li>`).join('')}</ul>`,flags:{[MODULE_ID]:{usageGenerated:true,socialAlarm:{usageMessageId:message.id,checkMessageId:card.id,language,outcomes,skipped}}}},{notify:false,scroll:false});
    return '已完成无需惊慌的交涉检定、惊惧调整与1小时暂时免疫。';
   });
  }

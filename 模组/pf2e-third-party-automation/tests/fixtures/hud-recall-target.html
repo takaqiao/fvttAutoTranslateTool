@@ -1,0 +1,120 @@
+<!-- Minimal PF2e HUD 2.57.1 fixture, unverified against a live card: templates/recall-knowledge.hbs rendered with stub data (one NPC target; die 12; Arcana +9 (success) and Nature +3 (failure) at DC 18; Warfare Lore +25; expected degree 2). flavor passed through Foundry 14.371.0 dist/database/validators.mjs cleanHTML. -->
+<div class="pf2e-hud-rk pf2e-hud-colors">
+    <h4 class="action">
+        <span class="pf2-icon larger">A</span>
+        <strong>
+            Recall Knowledge
+        </strong>
+    </h4>
+    <div class="target-dc">
+        <span data-visibility="all" data-whose="target">Target:
+            Owlbear</span>
+    </div>
+    <div class="tags">
+        <span class="tag" data-slug="concentrate" data-description="PF2E.TraitDescriptionConcentrate">
+            Concentrate
+        </span>
+        <span class="tag" data-slug="secret" data-description="PF2E.TraitDescriptionSecret">
+            Secret
+        </span>
+    </div>
+    <hr>
+    <div class="rk-skills" style="--nb-rows:4">
+        <span></span>
+        <span></span>
+        <span class="header">1st</span>
+        <span class="header">2nd</span>
+        <span class="header">3rd</span>
+        <span class="header">4th</span>
+
+        <span class="header">Skill</span>
+        <span></span>
+        <span class="header">DC 18</span>
+        <span class="header">DC 20</span>
+        <span class="header">DC 23</span>
+        <span class="header">DC 28</span>
+
+        <span class="name rank 2" data-tooltip="Expert">
+            Arcana
+        </span>
+        <u class="success " data-tooltip="Int +5&lt;br&gt;Expert +4">
+            21
+        </u>
+        <span class="success 2" data-tooltip="PF2E.Check.Result.Degree.Check.success">
+            <i class="fa-solid fa-check"></i>
+        </span>
+        <span class="success 2" data-tooltip="PF2E.Check.Result.Degree.Check.success">
+            <i class="fa-solid fa-check"></i>
+        </span>
+        <span class="success 1" data-tooltip="PF2E.Check.Result.Degree.Check.failure">
+            <i class="fa-solid fa-xmark-large"></i>
+        </span>
+        <span class="success 1" data-tooltip="PF2E.Check.Result.Degree.Check.failure">
+            <i class="fa-solid fa-xmark-large"></i>
+        </span>
+        <span class="name rank 2" data-tooltip="Expert">
+            Nature
+        </span>
+        <u class="success " data-tooltip="Int +-1&lt;br&gt;Expert +4">
+            15
+        </u>
+        <span class="success 1" data-tooltip="PF2E.Check.Result.Degree.Check.failure">
+            <i class="fa-solid fa-xmark-large"></i>
+        </span>
+        <span class="success 1" data-tooltip="PF2E.Check.Result.Degree.Check.failure">
+            <i class="fa-solid fa-xmark-large"></i>
+        </span>
+        <span class="success 1" data-tooltip="PF2E.Check.Result.Degree.Check.failure">
+            <i class="fa-solid fa-xmark-large"></i>
+        </span>
+        <span class="success 0" data-tooltip="PF2E.Check.Result.Degree.Check.criticalFailure">
+            <i class="fa-solid fa-xmark-large"></i><i class="fa-solid fa-xmark-large"></i>
+        </span>
+    </div>
+    <hr>
+    <div class="rk-lores" style="--nb-rows:3">
+        <span class="header">Lore</span>
+        <span class="header">1st</span>
+        <span class="header">2nd</span>
+        <span class="header">3rd</span>
+        <span class="header">4th</span>
+        <span class="header">5th</span>
+        <span class="header">6th</span>
+
+        <span>
+            Unspecific
+        </span>
+        <span>16</span>
+        <span>18</span>
+        <span>20</span>
+        <span>23</span>
+        <span>28</span>
+        <span>-</span>
+        <span>
+            Specific
+        </span>
+        <span>13</span>
+        <span>16</span>
+        <span>18</span>
+        <span>20</span>
+        <span>23</span>
+        <span>28</span>
+    </div>
+    <hr>
+    <div class="rk-lores-rolls" style="--nb-rows:2">
+        <span class="header">Lore</span>
+        <span class="header">Proficiency</span>
+        <span class="header">Modifier</span>
+        <span class="header">Result</span>
+        <span class="name">Warfare Lore</span>
+        <span class="rank 2">
+            Expert
+        </span>
+        <span>+25</span>
+        <u class="success " data-tooltip="Int +21&lt;br&gt;Expert +4">
+            37
+        </u>
+    </div>
+</div>
+
+

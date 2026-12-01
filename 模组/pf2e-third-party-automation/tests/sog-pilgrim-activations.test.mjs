@@ -109,12 +109,14 @@ function world(t) {
  const light=(fan,count,start=shared.time.worldTime)=>set(fan,{[`flags.${M}.sogPilgrim.fan`]:{leaves:Array.from({length:count},(_,index)=>({messageId:`hit${index}`,start:{value:start,initiative:null}})),hitIds:Array.from({length:count},(_,index)=>`hit${index}`)}});
  return {shared,scene,elsewhere,actor,hero,foe,foeToken,gm,player,documents,sent,warnings,errors,dialogs,writes,reward,activation,weapon,client,view,light,message,
   state:item=>item.flags?.[M]?.sogPilgrim??{},
-  card:(action,{author='player',content='<div class="pf2e chat-card action-card" data-item-id="x"></div>'}={})=>({id:next('msg'),author:users.get(author),content,item:action,rolls:[],flags:{pf2e:{origin:{uuid:action.uuid,actor:actor.uuid,type:'action'}}}})};
+  card:(action,{author='player',actualUse=true,content='<div class="pf2e chat-card action-card" data-item-id="x"></div>'}={})=>({id:next('msg'),author:users.get(author),content,item:action,rolls:[],flags:{[M]:{usageInput:{actualUse}},pf2e:{origin:{uuid:action.uuid,actor:actor.uuid,type:'action'}}}})};
 }
 
 test('using an activation action starts its TPA activation once, from the client that posted the card',async t=>{
  const w=world(t),scarf=w.reward('scarf'),action=w.activation(scarf,{actions:1});w.weapon('sword','长剑');
  const gm=await w.client('gm'),player=await w.client('player',{canvas:w.view()});
+ const preview=w.card(action,{actualUse:false});await player.emit('createChatMessage',preview,{},'player');
+ assert.equal(w.state(scarf).spent,undefined);assert.equal(w.sent.length,0);
  const card=w.card(action);
  await gm.emit('createChatMessage',card,{},'player');assert.equal(w.sent.length,0);
  await player.emit('createChatMessage',card,{},'player');
@@ -172,6 +174,9 @@ test('placing the hairpin area from its description starts the storm there and r
  };
  const other=await place(hairpin,{user:'gm'}),emanation=await place(hairpin,{areaShape:'emanation'}),wide=await place(hairpin,{radius:600});
  assert.equal(w.sent.length,0);
+ globalThis.foundry.applications.api.DialogV2.wait=async options=>options.buttons.find(b=>b.label==='仅放模板').callback();
+ const preview=await place(hairpin);assert.equal(w.scene.regions.has(preview.id),true);assert.equal(w.sent.length,0);assert.equal(w.state(hairpin).spent,undefined);
+ globalThis.foundry.applications.api.DialogV2.wait=async options=>options.buttons.find(b=>b.label==='启动并消耗今日次数').callback();
  const native=await place(hairpin);
  assert.deepEqual(w.sent.map(({payload})=>[payload.operation,payload.position]),[['storm',{x:600,y:50}]]);
  assert.equal(w.scene.regions.has(native.id),false);
@@ -224,9 +229,9 @@ test('the GM can clear a stuck pending activation from the reward sheet',async t
  set(hairpin,{[`flags.${M}.sogPilgrim.use`]:{nonce:'stuck0000001',operation:'storm',status:'pending',startedAt:1}});
  const gm=await w.client('gm'),player=await w.client('player');
  const playerSheet=html('window-content');await player.emit('renderItemSheetPF2e',{item:hairpin},playerSheet);
- assert.deepEqual(buttons(playerSheet).map(button=>[button.label,button.disabled]),[['花瓣风暴 ◆◆ · 待核对',true]]);
+ assert.deepEqual(buttons(playerSheet).map(button=>[button.label,button.disabled]),[['花瓣风暴 ◆◆ · 待 GM 确认',true]]);
  const gmSheet=html('window-content');await gm.emit('renderItemSheetPF2e',{item:hairpin},gmSheet);
- const clear=buttons(gmSheet).find(button=>button.label==='清除待核对');assert.ok(clear);
+ const clear=buttons(gmSheet).find(button=>button.label==='清除待确认');assert.ok(clear);
  await clear.click();
  assert.equal(w.state(hairpin).use.status,'cleared');
  assert.deepEqual(buttons(gmSheet).map(button=>[button.label,button.disabled]),[['花瓣风暴 ◆◆',false]]);
@@ -253,11 +258,26 @@ test('the scarf asks which weapon to wrap and posts a public notice of the resul
  const w=world(t),scarf=w.reward('scarf');w.weapon('sword','长剑','held',['ghostTouch']);w.weapon('bow','长弓','worn');
  const player=await w.client('player',{canvas:w.view()});await w.client('gm');
  await player.api.request(scarf,'scarf');
- assert.equal(w.dialogs.length,1);assert.equal(w.dialogs[0].window.title,'选择围巾缠绕的武器');assert.match(w.dialogs[0].content,/选择围巾缠绕的武器/);
- assert.deepEqual(w.dialogs[0].buttons.map(button=>button.label),['长剑（手持） · 星魂','长弓 · 幽冥']);
+ assert.equal(w.dialogs.length,1);assert.equal(w.dialogs[0].window.title,'启动围巾');assert.match(w.dialogs[0].content,/选择围巾缠绕的武器/);
+ assert.deepEqual(w.dialogs[0].buttons.map(button=>button.label),['长剑（手持） · 星魂','长弓 · 幽冥','取消']);
  const [notice]=[...w.shared.messages.values()].filter(message=>message.flags?.[M]?.sogPilgrim?.announce);
  assert.equal(notice.whisper,undefined);assert.match(notice.content,/罗格斯/);assert.match(notice.content,/长剑/);assert.match(notice.content,/星魂/);assert.match(notice.content,/5 分钟/);
  assert.equal(notice.rolls.length,0);
+});
+
+test('a GM must confirm a tokenless corpse before tree placement or daily use',async t=>{
+ const w=world(t),branch=w.reward('branch'),gm=await w.client('gm'),position={x:150,y:50};
+ const payload={itemUuid:branch.uuid,sourceUuid:w.hero.uuid,operation:'tree',nonce:'corpsepoint01',position};
+ globalThis.foundry.applications.api.DialogV2.wait=async config=>config.buttons.find(button=>button.label==='取消启动').callback();
+ assert.equal((await gm.api.execute(payload,w.player)).status,'cancelled');
+ assert.equal(w.state(branch).spent,undefined);assert.equal(w.scene.tiles.size,0);
+ globalThis.foundry.applications.api.DialogV2.wait=async config=>config.buttons.find(button=>button.label.includes('不死生物')).callback();
+ await assert.rejects(gm.api.execute({...payload,position:{x:2000,y:2000}},w.player),/超出范围/);
+ assert.equal((await gm.api.execute(payload,w.player)).status,'done');
+ assert.equal(w.state(branch).spent,true);assert.equal(w.scene.tiles.size,1);
+ assert.deepEqual(w.state(branch).use.position,position);
+ const cards=[...w.shared.messages.values()].filter(message=>message.isDamageRoll);
+ assert.equal(cards.length,1);assert.match(cards[0].flavor,/应用治疗/);assert.match(cards[0].flavor,/何时解除/);
 });
 
 test('a branch shift posts a public notice naming its new form',async t=>{
@@ -272,22 +292,18 @@ test('a branch shift posts a public notice naming its new form',async t=>{
  assert.equal(notice.whisper,undefined);assert.match(notice.content,/罗格斯/);assert.match(notice.content,/大杉枝/);assert.match(notice.content,/长剑/);
 });
 
-test('a haunt in the encounter turns the scarf haunt context on at the start and off at the end',async t=>{
- const w=world(t),scarf=w.reward('scarf'),gm=await w.client('gm'),player=await w.client('player');
- const haunt={id:'haunt',uuid:'Actor.haunt',type:'hazard',traits:new Set(['haunt']),items:new Map()};
- const combat=(actors,round=0)=>({id:'combat',round,get started(){return this.round>0;},combatants:new Map(actors.map((owner,index)=>[`c${index}`,{actor:owner}]))});
- const quiet=combat([w.actor,w.foe]);quiet.round=1;await gm.emit('updateCombat',quiet,{round:1},{},'gm');
- assert.equal(w.writes.some(write=>write.toggle),false);
- const haunted=combat([w.actor,haunt]);haunted.round=1;
- await player.emit('updateCombat',haunted,{round:1},{},'gm');assert.equal(w.writes.some(write=>write.toggle),false);
- await gm.emit('updateCombat',haunted,{round:1},{},'gm');
- assert.deepEqual(w.writes.filter(write=>write.toggle).map(write=>write.toggle),[['all',HAUNT,scarf.id,true]]);
- await gm.emit('updateCombat',haunted,{round:2},{},'gm');assert.equal(w.writes.filter(write=>write.toggle).length,1);
- await gm.emit('deleteCombat',haunted,{},'gm');
- assert.deepEqual(w.writes.filter(write=>write.toggle).at(-1).toggle,['all',HAUNT,scarf.id,false]);
- const joined=combat([w.actor]);joined.round=3;joined.combatants.set('late',{actor:haunt,parent:joined});
- await gm.emit('createCombatant',{actor:haunt,parent:joined},{},'gm');
- assert.deepEqual(w.writes.filter(write=>write.toggle).at(-1).toggle,['all',HAUNT,scarf.id,true]);
+test('a haunt encounter leaves the GM’s manual scarf context and the wearer’s light intact',async t=>{
+ const w=world(t),scarf=w.reward('scarf'),gm=await w.client('gm');
+ const haunt={traits:new Set(['haunt']),items:new Map()},combat={id:'haunt',started:true,round:1,combatants:new Map([['wearer',{actor:w.actor}],['haunt',{actor:haunt}]])};
+ w.actor.rollOptions.all['wonton-ghost-scarf:lit']=true;
+ for(const initial of [false,true]){
+  await w.actor.toggleRollOption('all',HAUNT,scarf.id,initial);
+  await gm.emit('updateCombat',combat,{round:1});await gm.emit('createCombatant',{actor:haunt,parent:combat});
+  assert.equal(w.actor.rollOptions.all[HAUNT],initial);
+  await gm.emit('deleteCombat',combat,{},'gm');assert.equal(w.actor.rollOptions.all[HAUNT],initial);
+  assert.equal(w.actor.rollOptions.all['wonton-ghost-scarf:lit'],true);
+ }
+ assert.equal(w.writes.filter(write=>write.toggle).length,2);
 });
 
 test('a GM edit of the leaf counter is adopted while TPA and player writes are not',async t=>{
@@ -301,4 +317,14 @@ test('a GM edit of the leaf counter is adopted while TPA and player writes are n
  assert.equal(w.state(fan).fan.leaves.length,3);assert.equal(counter.system.badge.value,3);
  await w.actor.deleteEmbeddedDocuments('Item',[counter.id]);await gm.emit('deleteItem',counter,{},'gm');
  assert.equal(w.state(fan).fan.leaves.length,0);
+});
+
+test('chat hooks read the PF2e item once, and only on the client that posted an actual use',async t=>{
+ const w=world(t),scarf=w.reward('scarf'),action=w.activation(scarf,{actions:1});w.weapon('sword','长剑');
+ const gm=await w.client('gm'),player=await w.client('player',{canvas:w.view()});let reads=0;
+ const counted=message=>{const item=message.item;delete message.item;Object.defineProperty(message,'item',{get(){reads++;return item}});return message};
+ await player.emit('createChatMessage',counted(w.card(action,{actualUse:false})),{},'player');
+ await gm.emit('createChatMessage',counted(w.card(action)),{},'player');assert.equal(reads,0);
+ await player.emit('createChatMessage',counted(w.card(action)),{},'player');assert.equal(reads,1);assert.equal(w.state(scarf).spent,true);
+ reads=0;await player.emit('renderChatMessageHTML',counted({item:w.reward('fan'),rolls:[]}),html('message-content'));assert.equal(reads,1);
 });

@@ -10,19 +10,59 @@ import {createSpiritualScarUseLedger} from './spiritual-scar-use-ledger.mjs';
 import {spiritualScarClaims,findSpiritualScarClaim} from './spiritual-scar-reaction-proof.mjs';
 import {spiritualScarExpiryFor} from './spiritual-scar-expiry.mjs';
 import {SPIRITUAL_SCAR_WORLDS} from './world-gates.mjs';
+import {UserFacingError,failedReply,replyError} from './errors.mjs';
 const values=c=>Array.from(c?.values?.()??c??[]),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b),author=m=>m?.author?.id??m?.user?.id??m?.user;
 const random=()=>globalThis.foundry?.utils?.randomID?.(24)??crypto.randomUUID(),brand=Symbol('spiritual-scar-native-scope');
 const key=s=>`${s.damageMessageId}:${s.rollIndex}:${s.tokenUuid}`;
 const action=actor=>values(actor?.items).find(i=>i.type==='action'&&getSourceId(i)===SPIRITUAL_SCAR_SOURCE&&i.system?.actionType?.value==='reaction');
 const owned=(actor,user)=>user?.active===true&&actor?.testUserPermission?.(user,'OWNER')===true;
+const receiptField=snapshot=>key(snapshot).replaceAll('.',':');
+const receiptPath=snapshot=>`flags.${M}.spiritualScarApplications.${receiptField(snapshot)}`;
+const receipt=(actor,snapshot)=>actor?.flags?.[M]?.spiritualScarApplications?.[receiptField(snapshot)];
+const alreadyApplied=()=>markUnappliedDamageError(new UserFacingError('本次原伤害已有精神伤痕结算记录，不能重复执行。'));
+function applicationSource(actor,params,source){
+ const token=params.token?.document??params.token;
+ if(!token?.uuid||token.actor?.uuid!==actor?.uuid||!source?.messageId||!Number.isSafeInteger(source.rollIndex)||source.rollIndex<0)return null;
+ return {damageMessageId:source.messageId,rollIndex:source.rollIndex,tokenUuid:token.uuid};
+}
+
+function createScarReceiptIndex(game){
+ const legacy=new Map();
+ function indexClaims(combatant){
+  for(const claim of spiritualScarClaims(combatant)){
+   if(!claim.sourceKey||!claim.nonce||!claim.actorUuid||!claim.source||key(claim.source)!==claim.sourceKey)continue;
+   if(claim.status!=='refunded')legacy.set(claim.sourceKey,{actorUuid:claim.actorUuid,nonce:claim.nonce,combatant});
+   else if(legacy.get(claim.sourceKey)?.nonce===claim.nonce)legacy.delete(claim.sourceKey);
+  }
+ }
+ for(const combat of values(game.combats))for(const combatant of values(combat.turns))indexClaims(combatant);
+ function hasReceipt(actor,snapshot){
+  if(receipt(actor,snapshot))return true;
+  const record=legacy.get(key(snapshot));
+  return !!record&&record.actorUuid===actor?.uuid&&!spiritualScarClaims(record.combatant).some(claim=>claim.nonce===record.nonce&&claim.status==='refunded');
+ }
+ return {indexClaims,hasReceipt,mayHaveReceipt:actor=>legacy.size>0||!!actor?.flags?.[M]?.spiritualScarApplications};
+}
+
+/** Disabled worlds keep only the read-only guard for damage already processed. */
+export function createSpiritualScarReceiptGuard({game,getRollContext}){
+ const {hasReceipt,mayHaveReceipt}=createScarReceiptIndex(game);
+ return {assertDamageOpen(actor,params){
+  const recipient=(params.token?.document??params.token)?.actor;
+  if(!mayHaveReceipt(recipient))return;
+  const snapshot=applicationSource(actor,params,getRollContext?.(params.damage));
+  if(snapshot&&hasReceipt(recipient,snapshot))throw alreadyApplied();
+ }};
+}
 
 /** Scoped native damage orchestration. No retrospective damage-card action and
  * no public resource grant. A verified follow-up implementation is required. */
 export function createSpiritualScarProvider({game,fromUuid=globalThis.fromUuid,getRollContext,nativeAdapter,followup,reactionRestriction,
  reactionResources=createShieldReactionResources({game,reactionRestriction}),useLedger=createSpiritualScarUseLedger({game,fromUuid}),choose,show=showNativeChoice,originalUse,
- compileResistance=compileSpiritualScarResistance,withResistance=withSpiritualScarResistance,onError=console.error,onManual=()=>globalThis.ui?.notifications?.warn?.('精神伤痕本次抗力来源无法区分，后续意志豁免请手动核对。'),onUnsupported=()=>globalThis.ui?.notifications?.warn?.('合并伤害按原生流程结算；本次精神伤痕请手动处理，自动化未消耗反应或每日次数。')}={}){
+ compileResistance=compileSpiritualScarResistance,withResistance=withSpiritualScarResistance,onError=console.error,onManual=()=>globalThis.ui?.notifications?.warn?.('精神伤痕本次抗力来源无法区分，后续意志豁免请手动处理。'),onUnsupported=()=>globalThis.ui?.notifications?.warn?.('合并伤害照常结算；本次精神伤痕请手动处理，没有消耗反应或每日次数。')}={}){
  const live=new Map(),plans=new WeakSet(),authorizations=new Map(),pendingWaits=new Set(),queue=new SerialActions();let socket,installation,disposeObserver,closed=false;
  const ready=()=>!closed&&SPIRITUAL_SCAR_WORLDS.has(game.world?.id)&&game.system?.id==='pf2e'&&nativeAdapter?.nativeBridgeDiagnostic?.().ready===true&&followup?.ready?.()===true&&game.pf2e?.settings?.iwr!==false&&!game.modules?.get('pf2e-auto-action-tracker')?.active;
+ const {hasReceipt,indexClaims}=createScarReceiptIndex(game);
  const handlesActor=actor=>ready()&&actor?.type==='character'&&!!action(actor);
  const resolveAction=item=>handlesActor(item?.actor)&&action(item.actor)===item?'spiritual-scar:use':undefined;
  const gm=()=>{if(!isActiveGM(game)||!ready())throw Error('精神伤痕主GM或已验证兼容层已改变。');};
@@ -48,7 +88,7 @@ export function createSpiritualScarProvider({game,fromUuid=globalThis.fromUuid,g
   if(expected&&(ability.uuid!==expected.itemUuid||actor.uuid!==expected.actorUuid||context.token.uuid!==expected.tokenUuid||encounter.combat.id!==expected.combatId||encounter.combatant.id!==expected.combatantId||encounter.epoch!==expected.epoch||encounter.combat.round!==expected.round||encounter.combat.turn!==expected.turn||!owned(actor,game.users.get(expected.userId))))return null;
   return result;
  }
- const requireOption=(context,expected,options)=>{const result=option(context,expected,options);if(!result)throw Error('精神伤痕能力、日次数、反应资格或实际回合已改变。');return result;};
+ const requireOption=(context,expected,options)=>{const result=option(context,expected,options);if(!result)throw new UserFacingError('精神伤痕能力、日次数、反应资格或实际回合已改变。');return result;};
  async function updateClaim(nonce,change){
   gm();const initial=findSpiritualScarClaim(game,nonce);if(!initial)throw Error('精神伤痕反应认领不存在。');
   return withReactionReservation(initial.combatant.actor,game,async()=>{
@@ -63,7 +103,7 @@ export function createSpiritualScarProvider({game,fromUuid=globalThis.fromUuid,g
   const {Hooks}=installation;
   return new Promise((resolve,reject)=>{
    let id,timer,done=false;
-   const cancel=()=>finish(Error('精神伤痕自动流程已停止。'));
+   const cancel=()=>finish(new UserFacingError('精神伤痕自动流程已停止。'));
    function finish(error,value){if(done)return;done=true;clearTimeout(timer);if(id!==undefined)Hooks.off(event,id);pendingWaits.delete(cancel);error?reject(error):resolve(value)}
    const check=()=>{try{const value=predicate();if(value)finish(null,value)}catch(error){finish(error)}};
    pendingWaits.add(cancel);id=Hooks.on(event,check);timer=setTimeout(()=>finish(Error(description)),15000);check();
@@ -89,12 +129,12 @@ export function createSpiritualScarProvider({game,fromUuid=globalThis.fromUuid,g
   }finally{authorizations.delete(ability.uuid);useLedger.clearAuthorization(ability,nonce)}
  }
  async function executeUsage(context){
-  if(!context.message?.flags?.[M]?.spiritualScarInput)return '手动使用保留原生规则；没有本次自动伤害调用，不追溯伤害。';
-  gm();await useLedger.bindUsage(context);return '已确认本次原生每日次数与反应，等待本次伤害结算。';
+  if(!context.message?.flags?.[M]?.spiritualScarInput)return '手动使用按 PF2e 原样处理；这次没有自动伤害，不追溯伤害。';
+  gm();await useLedger.bindUsage(context);return '已确认本次每日次数与反应，等待本次伤害结算。';
  }
  async function chooseUse(actor,user){
-  const input={actor,user,title:'精神伤痕：抵抗本次魔族精魂伤害？',choices:[{value:'use',label:'使用精神伤痕（反应；每日一次）'},{value:'decline',label:'不使用'}]};
-  let answer;if(choose)answer=await choose(input);else if(user.id===game.user.id)answer=await show(input);else{const reply=await socket?.executeAsUser('scar:choice',user.id,{actorUuid:actor.uuid,title:input.title,choices:input.choices});if(!reply?.ok)throw Error(reply?.error??'精神伤痕选择未完成。');answer=reply.value}
+  const input={actor,user,title:'精神伤痕',prompt:'抵抗本次魔族精魂伤害？',cancel:'decline',choices:[{value:'use',label:'使用精神伤痕（反应；每日一次）'},{value:'decline',label:'不使用'}]};
+  let answer;if(choose)answer=await choose(input);else if(user.id===game.user.id)answer=await show(input);else{const reply=await socket?.executeAsUser('scar:choice',user.id,{actorUuid:actor.uuid,title:input.title,prompt:input.prompt,cancel:input.cancel,choices:input.choices});if(!reply?.ok)throw replyError(reply,'精神伤痕选择未完成。');answer=reply.value}
   gm();if(answer!=null&&!input.choices.some(c=>c.value===answer))throw Error('精神伤痕选择无效。');return answer;
  }
  async function uncertain(claim,reason){
@@ -102,11 +142,12 @@ export function createSpiritualScarProvider({game,fromUuid=globalThis.fromUuid,g
   await useLedger.uncertain({actor:item?.actor,item,user,nonce:claim.nonce,reason:String(reason?.message??reason).slice(0,1000)}).catch(onError);
   await updateClaim(claim.nonce,{status:'uncertain'}).catch(onError);
  }
- async function cancelUnattempted(scope,claim){
+ async function cancelUnattempted(scope,claim,reactionWriteStarted){
   const record=useLedger.current(scope.item);if(record?.nonce!==scope.nonce||record.status!=='claimed'||scope.item.system.frequency.value!==1)return false;
-  await withReactionReservation(scope.actor,game,async()=>{
+  return withReactionReservation(scope.actor,game,async()=>{
    gm();const current=useLedger.current(scope.item);if(current?.nonce!==scope.nonce||current.status!=='claimed')throw Error('精神伤痕已开始原生使用，不能取消预留。');
    let bound=claim?findSpiritualScarClaim(game,claim.nonce):null;
+   if(!bound&&reactionWriteStarted)return false;
    if(bound&&bound.claim.status!=='reserved')throw Error('精神伤痕反应预留已经推进。');
    // Cancelling this still-unattempted daily claim never changes its frequency.
    await useLedger.cancelClaim(scope);gm();
@@ -125,30 +166,43 @@ export function createSpiritualScarProvider({game,fromUuid=globalThis.fromUuid,g
     changes[`flags.${M}.spiritualScarClaims`]=structuredClone(spiritualScarClaims(combatant)).map(c=>c.nonce===claim.nonce?{...c,status:'refunded'}:c);
    }
    if(bound){const result=await bound.combatant.update(changes);if(result!==bound.combatant||findSpiritualScarClaim(game,claim.nonce)?.claim.status!=='refunded')throw Error('精神伤痕未尝试使用的反应预留退回未确认。');}
-  });return true;
+   if(claim&&(!bound||findSpiritualScarClaim(game,claim.nonce)?.claim.status==='refunded')&&receipt(scope.actor,claim.source)===claim.nonce){
+    await scope.actor.update({[`flags.${M}.spiritualScarApplications.-=${receiptField(claim.source)}`]:null});
+    if(receipt(scope.actor,claim.source)===claim.nonce)throw Error('精神伤痕反应已退回，原伤害认领尚待核对。');
+   }
+   return true;
+  });
  }
  async function request(payload,user){
   const initial=await authenticate(payload,user);
   return queue.run(initial.token.uuid,async()=>{
-   let context=await authenticate(payload,user),candidate=option(context);if(!candidate)return {status:'passed'};
-   if(values(game.combats).some(c=>values(c.turns).some(t=>spiritualScarClaims(t).some(r=>r.sourceKey===key(context.snapshot)&&r.status!=='refunded'))))throw Error('本次精神伤痕原伤害已处理，不能重复支付。');
+   let context=await authenticate(payload,user);
+   if(hasReceipt(context.token.actor,context.snapshot))throw new UserFacingError('本次精神伤痕对应的伤害已处理，不能重复使用。');
+   let candidate=option(context);if(!candidate)return {status:'passed'};
    if(!genericReactionAvailable(candidate.actor,bounded(candidate.combat),{reactionRestriction}))return {status:'passed'};
    const resources=await reactionResources.snapshot(candidate.combatant);gm();if(!reactionResources.available(resources,'generic'))return {status:'passed'};
-   const decisionUser=preferred(candidate.actor);if(!decisionUser)throw Error('精神伤痕没有在线拥有者。');
+   const decisionUser=preferred(candidate.actor);if(!decisionUser)throw new UserFacingError('精神伤痕没有在线拥有者。');
    const expected={actorUuid:candidate.actor.uuid,tokenUuid:candidate.token.uuid,itemUuid:candidate.ability.uuid,userId:decisionUser.id,combatId:candidate.combat.id,combatantId:candidate.combatant.id,epoch:candidate.epoch,round:candidate.combat.round,turn:candidate.combat.turn};
    if(await chooseUse(candidate.actor,decisionUser)!=='use')return {status:'passed'};
-   let claim,dailyClaim;
+   let claim,dailyClaim,reactionWriteStarted=false;
    try{
     await withReactionReservation(candidate.actor,game,async()=>{
      context=await authenticate(payload,user);candidate=requireOption(context,expected);requireReactionPermitted(candidate.actor,reactionRestriction);
-     if(!genericReactionAvailable(candidate.actor,bounded(candidate.combat),{reactionRestriction}))throw Error('精神伤痕的通用反应已经消耗。');
+     if(!genericReactionAvailable(candidate.actor,bounded(candidate.combat),{reactionRestriction}))throw new UserFacingError('精神伤痕的通用反应已经消耗。');
      const snapshot=await reactionResources.snapshot(candidate.combatant);gm();candidate=requireOption(await authenticate(payload,user),expected);
-     if(!reactionResources.available(snapshot,'generic'))throw Error('精神伤痕的 Reaction Checker 反应已经消耗。');
+     if(!reactionResources.available(snapshot,'generic'))throw new UserFacingError('精神伤痕的 Reaction Checker 反应已经消耗。');
      const use=await useLedger.claim({actor:candidate.actor,item:candidate.ability,user:decisionUser,invocationId:payload.scopeId,fingerprint:context.snapshot.evidence,privacy:context.privacy});
      dailyClaim={actor:candidate.actor,item:candidate.ability,user:decisionUser,nonce:use.nonce};
      candidate=requireOption(await authenticate(payload,user),expected);const resource=reactionResources.reserve(snapshot,'generic');
      claim={...expected,nonce:use.nonce,claimKey:`scar:${use.nonce}`,scopeId:payload.scopeId,sourceUserId:user.id,source:context.snapshot,sourceKey:key(context.snapshot),status:'reserved',resource:resource.proof,expiry:spiritualScarExpiryFor(candidate.token,game)};
+     // Encounter documents may be deleted after the reaction. Keep the exact
+     // application on the recipient before spending either resource.
+     if(hasReceipt(candidate.actor,claim.source))throw Error('本次精神伤痕原伤害已有认领。');
+     await candidate.actor.update({[receiptPath(claim.source)]:claim.nonce});gm();
+     if(receipt(candidate.actor,claim.source)!==claim.nonce)throw Error('精神伤痕原伤害认领未保存。');
+     candidate=requireOption(await authenticate(payload,user),expected);
      const previous=candidate.combatant.flags?.[M]?.reactionBudget,entries=previous?.epoch===candidate.epoch?[...previous.entries??[]]:[];entries.push({type:'reaction',cost:1,slug:'spiritual-scar',claimKey:claim.claimKey});
+     reactionWriteStarted=true;
      const result=await candidate.combatant.update({[`flags.${M}.reactionBudget`]:{epoch:candidate.epoch,entries},[`flags.${M}.spiritualScarClaims`]:[...structuredClone(spiritualScarClaims(candidate.combatant)),claim],...resource.changes});gm();
      const actualBudget=candidate.combatant.flags?.[M]?.reactionBudget,actual=path=>path.split('.').reduce((value,key)=>value?.[key],candidate.combatant);
      if(result!==candidate.combatant||!same(findSpiritualScarClaim(game,claim.nonce)?.claim,claim)||!same(actualBudget,{epoch:candidate.epoch,entries})||Object.entries(resource.changes).some(([path,value])=>!same(actual(path),value)))throw Error('精神伤痕反应预留没有提交。');
@@ -156,11 +210,11 @@ export function createSpiritualScarProvider({game,fromUuid=globalThis.fromUuid,g
     candidate=requireOption(await authenticate(payload,user),expected);
     await useLedger.beginPayment({actor:candidate.actor,item:candidate.ability,user:decisionUser,nonce:claim.nonce});
     const local=decisionUser.id===game.user.id,result=local?await payLocal({nonce:claim.nonce},game.user):await socket?.executeAsUser('scar:pay',decisionUser.id,{nonce:claim.nonce});gm();
-    const messageId=local?result:result?.ok?result.value:null;if(!messageId)throw Error(result?.error??'精神伤痕原生使用结果不确定。');
+    const messageId=local?result:result?.ok?result.value:null;if(!messageId)throw replyError(result,'精神伤痕原生使用结果不确定。');
     candidate=requireOption(await authenticate(payload,user),expected,{frequency:0});const use=useLedger.current(candidate.ability);
     if(use?.nonce!==claim.nonce||use.status!=='ready'||use.messageId!==messageId)throw Error('精神伤痕准确日频付款尚未确认。');
     await updateClaim(claim.nonce,{status:'paid',messageId,paymentNonce:use.paymentNonce});return {status:'paid',nonce:claim.nonce};
-   }catch(error){let cancelled=false;if(dailyClaim)cancelled=await cancelUnattempted(dailyClaim,claim).catch(e=>{onError(e);return false});if(claim&&!cancelled)await uncertain(claim,error);throw error;}
+   }catch(error){let cancelled=false;if(dailyClaim)cancelled=await cancelUnattempted(dailyClaim,claim,reactionWriteStarted).catch(e=>{onError(e);return false});if(claim&&!cancelled)await uncertain(claim,error);throw error;}
   });
  }
  async function beginNative(payload,user){
@@ -203,17 +257,28 @@ export function createSpiritualScarProvider({game,fromUuid=globalThis.fromUuid,g
  }
  async function rpc(method,payload){
   if(isActiveGM(game))return ({request,native:beginNative,complete})[method](payload,game.user);
-  const leader=game.users.activeGM?.id;if(!socket||!leader)throw Error('精神伤痕需要在线主GM。');const result=await socket.executeAsUser(`scar:${method}`,leader,payload);
-  if(game.users.activeGM?.id!==leader||!result?.ok)throw Error(result?.error??'精神伤痕结算未确认。');return result.value;
+  const leader=game.users.activeGM?.id;if(!socket||!leader)throw new UserFacingError('精神伤痕需要在线主GM。');const result=await socket.executeAsUser(`scar:${method}`,leader,payload);
+  if(game.users.activeGM?.id!==leader||!result?.ok)throw replyError(result,'精神伤痕结算未确认。');return result.value;
+ }
+ function existingApplication(actor,params){
+  const token=params.token?.document??params.token,snapshot=applicationSource(actor,params,getRollContext?.(params.damage));
+  return !!snapshot&&(hasReceipt(token.actor,snapshot)||[...live.values()].some(p=>p.snapshot.actorUuid===actor.uuid&&key(p.snapshot)===key(snapshot)));
+ }
+ function canOffer(actual,params){
+  return handlesActor(actual)&&hasIncomingScarDamage(params)&&!actual.rollOptions?.all?.['spiritual-scar']&&action(actual)?.system?.frequency?.value===1&&actual.canAct===true&&!actual.isDead&&reactionPermitted(actual,reactionRestriction);
+ }
+ function needsDamage(actor,params){return existingApplication(actor,params)||canOffer((params.token?.document??params.token)?.actor,params);}
+ function assertDamageOpen(actor,params){
+  if(existingApplication(actor,params))throw alreadyApplied();
  }
  async function beforeDamage(actor,params){
   const token=params.token?.document??params.token,actual=token?.actor;
-  if(!handlesActor(actual)||!hasIncomingScarDamage(params)||actual.rollOptions?.all?.['spiritual-scar']||action(actual)?.system?.frequency?.value!==1||actual.canAct!==true||actual.isDead||!reactionPermitted(actual,reactionRestriction))return {params};
-  const binding=await resolveSpiritualScarSource({game,fromUuid,actor,params,source:getRollContext?.(params.damage)});
+  assertDamageOpen(actor,params);if(!canOffer(actual,params))return {params};
+  const binding=await resolveSpiritualScarSource({game,fromUuid,actor,params,source:getRollContext?.(params.damage)});assertDamageOpen(actor,params);
   // Match Glimpse's pre-payment boundary so the next provider cannot block the
   // same Toolbelt merge after Glimpse correctly leaves it to the native flow.
   if(!binding.verified&&binding.unsupportedReason==='merged-source-unproven'){onUnsupported(binding);return {params};}
-  if(!binding.verified)throw markUnappliedDamageError(Error(`精神伤痕无法确认原伤害来源：${binding.unsupportedReason}。请手动确认来源后结算。`));
+  if(!binding.verified)throw markUnappliedDamageError(new UserFacingError(`精神伤痕无法确认原伤害来源：${binding.unsupportedReason}。请手动确认来源后结算。`));
   // Validate the original rule before any choice or payment; the final native
   // call recompiles against its actual contextual actor and current rules.
   try{compileResistance({actor,ability:actor.items.get(action(actual).id),nonce:random(),options:params.rollOptions})}catch(error){throw markUnappliedDamageError(error)}
@@ -257,13 +322,14 @@ export function createSpiritualScarProvider({game,fromUuid=globalThis.fromUuid,g
  function register({Hooks,socket:api}={}){
   if(installation)return;closed=false;socket=api;const ids=[];const on=(event,fn)=>ids.push([event,Hooks.on(event,fn)]);installation={Hooks,ids};
   on('preUpdateItem',(item,changes,options,userId)=>useLedger.preparePayment(item,changes,options,userId));on('updateItem',(item,changes,options,userId)=>useLedger.observePayment(item,changes,options,userId));on('preCreateChatMessage',(...args)=>{try{return decorateUse(...args)}catch(error){onError(error);return false}});on('preCreateChatMessage',decorateDamage);on('createChatMessage',capture);
+  on('createCombatant',indexClaims);on('updateCombatant',indexClaims);
   disposeObserver=nativeAdapter.addNativeObserver(observe,{matches:(_actor,params)=>plans.has(params?.[brand])});
-  const handle=(name,fn)=>socket?.register(`scar:${name}`,async function(payload){try{return {ok:true,value:await fn(payload,game.users.get(this.socketdata.userId))}}catch(error){return {ok:false,error:error.message}}});
+  const handle=(name,fn)=>socket?.register(`scar:${name}`,async function(payload){try{return {ok:true,value:await fn(payload,game.users.get(this.socketdata.userId))}}catch(error){return failedReply(error)}});
   for(const[name,fn]of [['request',request],['native',beginNative],['complete',complete],['pay',payLocal]])handle(name,fn);
   handle('scope',(payload,user)=>{if(user?.id!==game.users.activeGM?.id)throw Error('只有主GM可核验原生伤害范围。');return scopeProof(payload,game.user)});
-  handle('choice',async(payload,user)=>{const actor=await fromUuid(payload.actorUuid);if(user?.id!==game.users.activeGM?.id||!owned(actor,game.user))throw Error('精神伤痕选择来源或拥有者无效。');return show({title:payload.title,choices:validateNativeChoices(payload.choices)})});
+  handle('choice',async(payload,user)=>{const actor=await fromUuid(payload.actorUuid);if(user?.id!==game.users.activeGM?.id||!owned(actor,game.user))throw Error('精神伤痕选择来源或拥有者无效。');return show({title:payload.title,prompt:payload.prompt,cancel:payload.cancel,choices:validateNativeChoices(payload.choices)})});
   followup.register?.({Hooks});
  }
  function unregister(){closed=true;for(const cancel of [...pendingWaits])cancel();disposeObserver?.();followup.unregister?.();if(installation)for(const[event,id]of installation.ids)installation.Hooks.off(event,id);installation=null;live.clear();authorizations.clear()}
- return {ready,handlesActor,resolveAction,requiresActualUse:item=>!!resolveAction(item),tracksFrequency:item=>!!resolveAction(item),beforeUse,captureUsage,executeUsage,beforeDamage,wrapNativeDamage,afterDamage,register,unregister};
+ return {ready,handlesActor,resolveAction,requiresActualUse:item=>!!resolveAction(item),tracksFrequency:item=>!!resolveAction(item),beforeUse,captureUsage,executeUsage,assertDamageOpen,needsDamage,beforeDamage,wrapNativeDamage,afterDamage,register,unregister};
 }

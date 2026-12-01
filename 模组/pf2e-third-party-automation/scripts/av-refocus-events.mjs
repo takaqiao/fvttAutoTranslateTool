@@ -13,7 +13,7 @@ const focusPath='system.resources.focus.value',intentPath=`flags.${MODULE_ID}.av
 
 /** Observe the actual public Workbench Refocus call, not arbitrary resource
  * increases. The nonce rides on the one native update started by that call. */
-export function registerAvRefocusEvents({game,Hooks,libWrapper,registerActorUpdate,canvas=globalThis.canvas,onError=console.error,runExclusive,actorMatchers=[],onRefocus,refocusPrivacy,explorationRefocus}={}){
+export function registerAvRefocusEvents({game,Hooks,libWrapper,registerActorUpdate,canvas=globalThis.canvas,onError=console.error,runExclusive,actorMatchers=[],onRefocus,refocusPrivacy}={}){
  const scopes=new Map(),queue=new SerialActions();
  const run=runExclusive??((actor,fn)=>queue.run(actor.uuid,fn));
  const activeGM=()=>!!game.user?.id&&game.user.id===game.users.activeGM?.id;
@@ -27,8 +27,11 @@ export function registerAvRefocusEvents({game,Hooks,libWrapper,registerActorUpda
  };
  const hook=Hooks.on('updateActor',(actor,changes,options={},userId)=>{
   if(!activeGM())return;
-  const proof=options?.[MODULE_ID]?.refocusReceipt,committed=clone(actor.flags?.[MODULE_ID]?.avRefocusIntent??null),user=game.users.get(userId),wave=waveOf(actor);
-  if(!proof||typeof proof.nonce!=='string'||!proof.nonce||proof.userId!==userId||!owner(actor,user)||proof.actorUuid!==actor.uuid||proof.itemUuid!==(wave?.uuid??null))return;
+  const proof=options?.[MODULE_ID]?.refocusReceipt;
+  if(!proof||typeof proof.nonce!=='string'||!proof.nonce||proof.userId!==userId||proof.actorUuid!==actor.uuid)return;
+  const user=game.users.get(userId);if(!owner(actor,user))return;
+  const wave=waveOf(actor);if(proof.itemUuid!==(wave?.uuid??null))return;
+  const committed=clone(actor.flags?.[MODULE_ID]?.avRefocusIntent??null);
   const admitted=matched(actor);if(!wave&&!admitted)return;
   if(get(changes,intentPath)?.nonce!==proof.nonce||!same(proof,committed)||!Number.isFinite(proof.before)||!Number.isFinite(proof.after)||proof.before<0||proof.after<proof.before)return;
   const focusChange=get(changes,focusPath),committedFocus=get(actor,focusPath);
@@ -71,8 +74,7 @@ export function registerAvRefocusEvents({game,Hooks,libWrapper,registerActorUpda
    if(controlled.length!==1||actors?.length!==1||!wave&&!matched(actor)||!owner(actor,game.user))return wrapped(...args);
    if(scopes.has(actor.uuid))throw Error('该角色有尚未确认的原生再聚能。');
    const privacyHandle=refocusPrivacy&&matched(actor)&&(!refocusPrivacy.supportsActor||refocusPrivacy.supportsActor(actor))?refocusPrivacy.beginRefocus({actor,token:controlled[0].document,user:game.user}):null;
-   const activity=explorationRefocus?.getCurrent(actor);
-   const scope={actor,wave,privacyHandle,activity,userId:game.user.id,tokenUuid:controlled[0].document?.uuid??null,startedAt:activity?.startedAt??game.time?.worldTime};scopes.set(actor.uuid,scope);
+   const scope={actor,wave,privacyHandle,userId:game.user.id,tokenUuid:controlled[0].document?.uuid??null,startedAt:game.time?.worldTime};scopes.set(actor.uuid,scope);
    try{const result=await wrapped(...args);if(scope.updateTask)await scope.updateTask;if(privacyHandle)await refocusPrivacy.finishRefocus(privacyHandle);return result;}
    catch(error){if(privacyHandle)refocusPrivacy.abortRefocus(privacyHandle,error);throw error;}
    finally{if(scopes.get(actor.uuid)===scope)scopes.delete(actor.uuid);}
@@ -82,9 +84,9 @@ export function registerAvRefocusEvents({game,Hooks,libWrapper,registerActorUpda
    if(!scope||scope.used||scope.actor!==this||Object.keys(changes??{}).length!==1||!Object.hasOwn(changes,focusPath))return wrapped(changes,options);
    scope.used=true;if(!scope.privacyHandle)scopes.delete(this.uuid);
    const before=this.system?.resources?.focus?.value,max=this.system?.resources?.focus?.max;
-   const after=scope.activity&&explorationRefocus?.commitValue?explorationRefocus.commitValue(scope.activity,this,changes[focusPath]):changes[focusPath];
+   const after=changes[focusPath];
    if(!Number.isFinite(before)||!Number.isFinite(after)||after<before||after>max)return wrapped(changes,options);
-   const proof={nonce:scope.activity?.id??globalThis.foundry?.utils?.randomID?.(32)??globalThis.crypto.randomUUID(),actorUuid:this.uuid,itemUuid:scope.wave?.uuid??null,userId:scope.userId,before,after,tokenUuid:scope.tokenUuid,startedAt:scope.startedAt,...scope.privacyHandle?{privacy:structuredClone(scope.privacyHandle.privacy)}:{}};
+   const proof={nonce:globalThis.foundry?.utils?.randomID?.(32)??globalThis.crypto.randomUUID(),actorUuid:this.uuid,itemUuid:scope.wave?.uuid??null,userId:scope.userId,before,after,tokenUuid:scope.tokenUuid,startedAt:scope.startedAt,...scope.privacyHandle?{privacy:structuredClone(scope.privacyHandle.privacy)}:{}};
    // A changed intent also makes a full-focus Refocus an acknowledged update,
    // rather than an empty diff that Foundry may discard without updateActor.
    const task=wrapped({...changes,[focusPath]:after,[intentPath]:proof},{...options,[MODULE_ID]:{...options?.[MODULE_ID],refocusReceipt:proof}});

@@ -3,6 +3,7 @@ import {SerialActions} from './runtime.mjs';
 import {getSourceId,isActiveGM} from './native-context.mjs';
 import {beforeNativeRoll} from './native-owner-operations.mjs';
 import {SCARE_SOURCE,SCARE_TRAITS,SCARE_OUTCOMES,scareState,assertScareTokens} from './scare-to-death-rules.mjs';
+import {failedReply,replyError} from './errors.mjs';
 
 const identity=['usageId','actorUuid','originUuid','targetUuid','targetActorUuid','itemUuid','userId','saveUserId','penalty','nonce'];
 const same=(a,b)=>a&&b&&identity.every(k=>a[k]===b[k]);
@@ -86,7 +87,7 @@ export function createScareExecutor({game,fromUuid=globalThis.fromUuid,Hooks=glo
    if(finished)return;
    try{
     const saved=read();if(saved){finish(null,saved);return;}
-    if(!response?.ok)throw fail(response?.error??'拥有者没有确认结果');
+    if(!response?.ok)throw replyError(response,'拥有者没有确认结果',fail);
     if(!validId(response.value?.messageId))throw fail('拥有者没有准确原生消息ID');
     replyId=response.value.messageId;
     // Only a completed RPC starts the bounded document-sync wait. The human's
@@ -154,7 +155,7 @@ export function createScareExecutor({game,fromUuid=globalThis.fromUuid,Hooks=glo
  }
  function register({socket:api}={}){
   if(socket){if(socket!==api)throw fail('通讯重复注册');return;}socket=api;
-  socket?.register('scare-to-death:roll',async function(payload){try{return {ok:true,value:await ownerRoll(payload,game.users.get(this.socketdata?.userId))};}catch(error){return {ok:false,error:String(error.message??error)};}});
+  socket?.register('scare-to-death:roll',async function(payload){try{return {ok:true,value:await ownerRoll(payload,game.users.get(this.socketdata?.userId))};}catch(error){return failedReply(error);}});
  }
  return {ownerRoll,roll,register};
 }

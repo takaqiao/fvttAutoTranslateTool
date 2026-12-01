@@ -36,7 +36,8 @@ test('another prepared Lore cannot substitute for Warfare Lore',async()=>{
 });
 
 test('cancelled prepared Lore selection does not roll or settle',async()=>{
- const f=fixture({selection:null});await f.run();assert.equal(f.prompts.length,1);assert.equal(f.requests.length,0);assert.equal(f.writes(),0);
+ const f=fixture({selection:null});assert.deepEqual(await f.run(),{status:'cancelled',result:'已取消进入架势。'});
+ assert.deepEqual(f.prompts.map(p=>[p.title,p.prompt]),[['军师架势','选择检定']]);assert.equal(f.requests.length,0);assert.equal(f.writes(),0);
 });
 
 test('prepared Warfare Lore preserves the source actor ownership guard',async()=>{

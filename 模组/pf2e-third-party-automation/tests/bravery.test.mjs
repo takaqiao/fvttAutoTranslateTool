@@ -46,6 +46,13 @@ function fixture({world='bob-2',source=BRAVERY,suppressed=false}={}){
 for(const [incoming,want]of [[1,0],[3,2]])test(`Bravery reduces native new frightened ${incoming} to ${want}`,async()=>{
  const f=fixture();await f.actor.increaseCondition('frightened',{value:incoming});assert.equal(f.actor.getCondition('frightened')?.value??0,want);
 });
+test('direct conditions and fixed in-memory grants settle through public Item hooks alone',async()=>{
+ const f=fixture();f.wrappers.clear();
+ await f.actor.increaseCondition('frightened',{value:1});assert.equal(f.actor.getCondition('frightened'),null);
+ await f.actor.increaseCondition('frightened',{value:3});assert.equal(f.actor.getCondition('frightened').value,2);
+ const source=createTimedCondition({slug:'frightened',counter:3,duration:{value:1,unit:'rounds'}});
+ const [effect]=await f.actor.createEmbeddedDocuments('Item',[source]);assert.deepEqual(prepareInMemory(effect),[2]);
+});
 test('native increase subtracts one from the final value once',async()=>{
  const f=fixture(),condition=f.add(1);await f.actor.increaseCondition('frightened',{value:4,max:5});assert.equal(condition.value,4);
  await f.game.pf2e.ConditionManager.updateConditionValue(condition.id,f.actor,5);assert.equal(condition.value,4);

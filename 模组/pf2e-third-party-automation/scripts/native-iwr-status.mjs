@@ -1,15 +1,32 @@
-import {NATIVE_IWR_STATUS_WORLDS} from './world-gates.mjs';
-const values=collection=>Array.from(collection?.values?.()??collection??[]);
-const hasEldamon=game=>values(game.actors).some(actor=>values(actor.items).some(item=>(item.sourceId??item._stats?.compendiumSource??item.flags?.core?.sourceId)==='Compendium.battlezoo-eldamon-pf2e.eldamon-features.Item.naawsnBug9EOpzfN'));
+import {getSourceId} from './native-context.mjs';
+import {TRANSCENDENT_DEFLECTION_SOURCE} from './transcendent-deflection-rules.mjs';
+import {SPIRITUAL_SCAR_SOURCE} from './spiritual-scar-native.mjs';
+import {NATIVE_IWR_STATUS_WORLDS,SPIRITUAL_SCAR_WORLDS,worldFeatureEnabled} from './world-gates.mjs';
 
-/** A setup-time system update can remove the bridge without restarting Node. */
-export function notifyNativeIWRStatus({game,diagnostic,warn}){
+export const ELEMENTAL_POWERS_SOURCE='Compendium.battlezoo-eldamon-pf2e.eldamon-features.Item.naawsnBug9EOpzfN';
+const values=collection=>Array.from(collection?.values?.()??collection??[]);
+const labels={
+ 'eldamon-electricity':'电击追踪',
+ 'transcendent-deflection':'靖涛定风剑防伤',
+ 'spiritual-scar':'精神伤痕',
+};
+export function nativeIWRFeatures(game,actors=new Set([...values(game.actors),...values(game.scenes?.current?.tokens).map(token=>token.actor)])){
+ const found=new Set();
+ for(const actor of actors){
+  for(const item of values(actor?.items)){
+   const source=getSourceId(item);
+   if(item.type==='feat'&&source===TRANSCENDENT_DEFLECTION_SOURCE)found.add('transcendent-deflection');
+   if(source===ELEMENTAL_POWERS_SOURCE)found.add('eldamon-electricity');
+   if(source===SPIRITUAL_SCAR_SOURCE&&worldFeatureEnabled(game,SPIRITUAL_SCAR_WORLDS)&&!game.modules?.get('pf2e-auto-action-tracker')?.active)found.add('spiritual-scar');
+  }
+ }
+ return [...found];
+}
+export function notifyNativeIWRStatus({game,diagnostic,warn,atUse=false}){
  if(diagnostic.ready||!game.user?.isGM||game.user.id!==game.users?.activeGM?.id)return false;
- const eldamon=hasEldamon(game);if(!NATIVE_IWR_STATUS_WORLDS.has(game.world?.id)&&!eldamon)return false;
- const detail=['missing-native-iwr-bridge','bridge-not-installed','native-bridge-unavailable'].includes(diagnostic.reason)
-  ?'当前系统缺少已验证的 IWR 桥。系统更新后需由服务器管理员完成桥校验与服务重启，再刷新客户端。'
-  :'当前系统的 IWR 桥未通过源码校验，请服务器管理员核对系统文件和桥安装记录。';
- const unavailable=eldamon?'电击实伤追踪（蓄电／受电清理、反应电链）及依赖此桥的靖涛定风剑自动反应':'靖涛定风剑自动反应';
- warn(`${unavailable}未启用：${detail}普通伤害仍照常结算。`);
+ if(!atUse&&!worldFeatureEnabled(game,NATIVE_IWR_STATUS_WORLDS))return false;
+ const features=diagnostic.unavailableFeatures??nativeIWRFeatures(game);
+ if(!features.length)return false;
+ warn(`系统更新后 TPA 读不到伤害的抗力和弱点结果：${features.map(key=>labels[key]).join('、')}需 GM 手动结算，普通伤害不受影响。`);
  return true;
 }

@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {Predicate} from './knowledge-pf2e-861-fixture.mjs';
 import {createPremonitionOfAvoidance} from '../scripts/premonition-of-avoidance.mjs';
+import {choiceDialogRoot} from './bob2-check-dialog-fixture.mjs';
 
 const input=process.env.BOB2_CURRENT_PF2E_SOURCE??process.env.PF2E_NATIVE_861_BUNDLE;
 const source=input?readFileSync(input,'utf8'):null;
@@ -21,7 +23,28 @@ function nativeFixture({choice='use',higherBonus=0,hazard=true}={}){
  // Execute the actual Check.roll entry through predicate recalculation and its
  // modifiers dialog. Dice, chat creation and rendering belong to runtime QA.
  const prefix=region('static async roll(e, t = {}, n = null, r) {','\n\t\tlet s = [], c =');
- class CheckModifiersDialog{constructor(_check,resolve){this.resolve=resolve}render(){this.resolve(false)}}
+ const coreRoot=process.env.FOUNDRY_14369_APP_ROOT??'C:/Users/Taka/Desktop/fvtt/work/bob2-tpa-implementation-20261101/runtime/core';
+ const core=readFileSync(join(coreRoot,'client/appv1/api/application-v1.mjs'),'utf8');
+ const hookMethod=core.slice(core.indexOf('  _callHooks(hookName,'),core.indexOf('\n  /* ---',core.indexOf('  _callHooks(hookName,')));
+ const listeners=new Map(),dialogs=[];
+ const Hooks={on(name,fn){listeners.set(name,fn);return name;},off(name){listeners.delete(name);},callAll(name,...args){listeners.get(name)?.(...args);}};
+ class Application{
+  static _getInheritanceChain(){return [this,Application];}
+  render(){
+   if(this.root)return;this.root=choiceDialogRoot();
+   const events={},inputs=this.check.modifiers.map((_modifier,index)=>({dataset:{modifierIndex:index},addEventListener(){}}));
+   this.root.addEventListener=(name,fn)=>{events[name]=fn;};
+   this.root.querySelectorAll=selector=>selector==='.modifier-container input[type=checkbox]'?inputs:[];
+   this.activateListeners([this.root]);this._callHooks('render',[this.root],{});
+   dialogs.push({app:this,inputs});
+   if(choice==='use'||choice==='close')this.root.input?.change(true);
+   if(choice==='close')this.close();else events.submit({preventDefault(){}});
+  }
+  close(){}
+ }
+ Application.prototype._callHooks=new Function('Hooks',`return ({${hookMethod}})._callHooks`)(Hooks);
+ foundry.appv1={api:{Application}};
+ const CheckModifiersDialog=new Function('foundry',region('var CheckModifiersDialog =','}, wa = class CheckRoll')+'};return CheckModifiersDialog;')(foundry);
  const roll=new Function('game','foundry','CONFIG','objectHasKey','CheckModifiersDialog',`return ({${prefix.replace('static async roll','async roll')}return e.totalModifier;}}).roll;`)(game,foundry,CONFIG,objectHasKey,CheckModifiersDialog);
  const item={id:'feat',uuid:'Actor.hero.Item.feat',type:'feat',sourceId:SOURCE,system:{rules:[{key:'RollOption',domain:'saving-throw',option:OPTION,toggleable:true,value:true}]}};
  const actor={id:'hero',uuid:'Actor.hero',type:'character',items:new Map([['feat',item]]),testUserPermission:()=>true,toggleRollOption:async(domain,option,id,value)=>{assert.equal(domain,'saving-throw');assert.equal(option,OPTION);assert.equal(id,'feat');item.system.rules[0].value=value}};game.actors.set(actor.id,actor);
@@ -31,15 +54,24 @@ function nativeFixture({choice='use',higherBonus=0,hazard=true}={}){
  const options=new Set(['saving-throw',OPTION,hazard?'origin:type:hazard':'origin:type:npc']);
  const statistic=new StatisticModifier('reflex',modifiers,options),check=new CheckModifier('reflex',statistic,[],options);
  const context={actor,type:'saving-throw',options,domains:['all','saving-throw','reflex'],skipDialog:true};
- const provider=createPremonitionOfAvoidance({game,choose:async()=>choice});
- return {provider,item,actor,context,check,roll};
+ const provider=createPremonitionOfAvoidance({game,Hooks});
+ return {provider,item,actor,context,check,roll,dialogs};
 }
 
-for(const [choice,want]of [['use',12],['decline',10],[null,10]])test('native prepared hazard modifier is recalculated after '+String(choice),{skip:!source},async()=>{
+test('Foundry renderCheckModifiersDialog reaches the native PF2e form before submit and reserves the reaction checkbox',{skip:!source},async()=>{
+ const f=nativeFixture();
+ assert.equal(await f.provider.interceptCheck(f.roll,f.check,f.context),12);
+ assert.equal(f.dialogs.length,1);assert.equal(f.dialogs[0].app.constructor.name,'CheckModifiersDialog');
+ assert.equal(f.dialogs[0].app.isResolved,true);
+ const index=f.check.modifiers.findIndex(modifier=>modifier.slug===OPTION);
+ assert.equal(f.dialogs[0].inputs[index].disabled,true);assert.equal(f.dialogs[0].inputs[0].disabled,undefined);
+});
+
+for(const [choice,want]of [['use',12],['decline',10],['close',null]])test('native prepared hazard modifier is recalculated after '+choice,{skip:!source},async()=>{
  const f=nativeFixture({choice});assert.equal(f.check.totalModifier,12);
  assert.equal(await f.provider.interceptCheck(f.roll,f.check,f.context),want);
  assert.equal(f.check.modifiers.find(modifier=>modifier.slug===OPTION).enabled,choice==='use');
- assert.equal(f.item.system.rules[0].value,false);
+ assert.equal(f.item.system.rules[0].value,choice!=='use');
 });
 
 test('native circumstance stacking keeps a higher +3 bonus instead of adding +2',{skip:!source},async()=>{
@@ -61,8 +93,8 @@ test('a second native check with already prepared options loses the consumed bon
  assert.equal(await f.provider.interceptCheck(f.roll,f.check,secondContext),10);
 });
 
-test('cancelling the native modifiers dialog returns null and disarms the actor',{skip:!source},async()=>{
- const f=nativeFixture();f.context.skipDialog=false;
+test('cancelling the native modifiers dialog after checking the bonus keeps the reaction armed',{skip:!source},async()=>{
+ const f=nativeFixture({choice:'close'});f.context.skipDialog=false;
  assert.equal(await f.provider.interceptCheck(f.roll,f.check,f.context),null);
- assert.equal(f.item.system.rules[0].value,false);
+ assert.equal(f.item.system.rules[0].value,true);
 });

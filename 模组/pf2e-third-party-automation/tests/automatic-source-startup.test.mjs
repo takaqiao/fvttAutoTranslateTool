@@ -27,8 +27,8 @@ test('the actual startup calls automatic maintenance before entering the unchang
 });
 test('a source seam mismatch still starts Foundry and reports the specific maintenance result', async t => {
  const f = await fixture(t); let booted = false; const logs = [];
- await runStartup(f.args, {runtime: f.runtime, guardFactory: () => async () => ({idle: true}), maintain: async () => ({groups: [{group: 'patreon', status: 'needs-adaptation', reason: 'patreon-v3 src/index.js: create item seam changed'}]}), bootstrap: () => {booted = true;}, report: value => logs.push(value)});
- assert.equal(booted, true); assert.match(logs[0].maintenance.groups[0].reason, /patreon-v3.*create item/);
+ await runStartup(f.args, {runtime: f.runtime, guardFactory: () => async () => ({idle: true}), maintain: async () => ({groups: [{group: 'native', status: 'needs-adaptation', reason: 'pf2e pf2e.mjs: applyDamage seam is ambiguous'}]}), bootstrap: () => {booted = true;}, report: value => logs.push(value)});
+ assert.equal(booted, true); assert.match(logs[0].maintenance.groups[0].reason, /pf2e\.mjs.*applyDamage/);
 });
 test('positive occupancy after maintenance prevents entry into Foundry', async t => {
  const f = await fixture(t); let booted = false;

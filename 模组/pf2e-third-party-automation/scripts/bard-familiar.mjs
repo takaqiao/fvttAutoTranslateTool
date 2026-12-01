@@ -3,6 +3,7 @@ import {getNativeCastEvents} from './amp-cast-events.mjs';
 import {getSourceId,isActiveGM} from './native-context.mjs';
 import {isActualUseMessage} from './usage-events.mjs';
 import {BOB2_AUTOMATION_WORLDS} from './world-gates.mjs';
+import {UserFacingError} from './errors.mjs';
 
 export const BARD_FAMILIAR_SOURCES=Object.freeze({
  focus:'Compendium.pf2e.familiar-abilities.Item.jdlefpPcSCIe27vO',
@@ -28,23 +29,23 @@ export function createBardFamiliarProvider({game,fromUuid=globalThis.fromUuid,on
  }
  function focusParts(item,user){
   const familiar=item?.actor,master=masterOf(familiar);
-  if(!ability(item,S.focus)||game.actors.get(familiar.id)!==familiar||familiar.items.get(item.id)!==item||!master)throw Error('魔宠聚能的原始能力或当前主人关系已改变。');
-  if(!owner(familiar,user)||!owner(master,user))throw Error('没有魔宠及其主人的所有者权限。');
+  if(!ability(item,S.focus)||game.actors.get(familiar.id)!==familiar||familiar.items.get(item.id)!==item||!master)throw new UserFacingError('魔宠聚能的原始能力或当前主人关系已改变。');
+  if(!owner(familiar,user)||!owner(master,user))throw new UserFacingError('没有魔宠及其主人的所有者权限。');
   const frequency=item.system.frequency;
   if(frequency?.max!==1||frequency.per!=='day')throw Error('魔宠聚能的原生每日次数配置不符。');
   return {familiar,master};
  }
  function poolOf(master){
   const pool=master.system.resources?.focus;
-  if(!Number.isInteger(pool?.max)||pool.max<1||!Number.isInteger(pool.value)||pool.value<0||pool.value>pool.max)throw Error('主人没有可用的原生聚能池。');
+  if(!Number.isInteger(pool?.max)||pool.max<1||!Number.isInteger(pool.value)||pool.value<0||pool.value>pool.max)throw new UserFacingError('主人没有可用的聚能池。');
   return pool;
  }
- function canAct(familiar){if(familiar.canAct!==true||familiar.isDead===true)throw Error('魔宠目前不能行动。');}
+ function canAct(familiar){if(familiar.canAct!==true||familiar.isDead===true)throw new UserFacingError('魔宠目前不能行动。');}
  function beforeUse(item,user=game.user){
   if(!resolveAction(item))return true;
   const {familiar,master}=focusParts(item,user);canAct(familiar);
-  const pool=poolOf(master);if(pool.value>=pool.max)throw Error('主人的聚能池已满，未使用魔宠聚能。');
-  if(item.system.frequency.value!==1)throw Error('魔宠聚能没有剩余的每日次数。');
+  const pool=poolOf(master);if(pool.value>=pool.max)throw new UserFacingError('主人的聚能池已满，未使用魔宠聚能。');
+  if(item.system.frequency.value!==1)throw new UserFacingError('魔宠聚能没有剩余的每日次数。');
   return true;
  }
  function requireGM(){if(!isActiveGM(game))throw Error('魔宠聚能只能由当前主GM结算。');}
@@ -64,7 +65,7 @@ export function createBardFamiliarProvider({game,fromUuid=globalThis.fromUuid,on
   const initial=usageContext(context);
   return castEvents.withActorResourceLock(initial.master,async()=>{
    const ctx=usageContext(context),{item}=context,{master,familiar,r,expected}=ctx;
-   if(master.uuid!==initial.master.uuid)throw Error('魔宠的主人已改变，请核对本次使用。');
+   if(master.uuid!==initial.master.uuid)throw new UserFacingError('魔宠的主人已改变，本次使用待 GM 确认。');
    const prior=master.flags?.[ID]?.bardFamiliar?.focus?.[r.id]??item.flags?.[ID]?.bardFamiliar?.refunds?.[r.id];
    if(prior){if(!recordMatches(prior,expected))throw Error('次数回执已经关联另一次使用。');return prior.result;}
    canAct(familiar);const pool=poolOf(master);
@@ -84,20 +85,18 @@ export function createBardFamiliarProvider({game,fromUuid=globalThis.fromUuid,on
    return result;
   });
  }
- function accompanistFor(master){
-  const matches=values(game.actors).filter(f=>masterOf(f)===master&&f.canAct===true&&f.isDead!==true).flatMap(f=>values(f.items).filter(i=>ability(i,S.accompanist)).map(item=>({familiar:f,item})));
-  return matches.length===1?matches[0]:null;
+ function familiarOf(master){
+  const familiar=master?.familiar;
+  return familiar&&game.actors.get(familiar.id)===familiar&&masterOf(familiar)===master?familiar:null;
  }
  async function interceptCheck(native,check,context={},...args){
   if(context.type!=='skill-check'||context.isReroll||check?.slug!=='performance'||!values(context.domains).includes('performance')||check.modifiers?.some(m=>m.slug===BONUS))return native(check,context,...args);
   const actor=context.actor??(context.origin?.self?context.origin?.actor:context.target?.actor);
-  const master=actor?.uuid?await fromUuid(actor.uuid):null,match=master&&accompanistFor(master);
-  if(!match||master.type!=='character'||!owner(master,game.user))return native(check,context,...args);
-  const current=accompanistFor(master);
-  if(!owner(master,game.user)||game.actors.get(master.id)!==master||current?.item!==match.item||current?.familiar!==match.familiar)return native(check,context,...args);
+  const master=actor?.uuid?await fromUuid(actor.uuid):null,familiar=familiarOf(master);
+  if(!familiar||familiar.canAct!==true||familiar.isDead||!owner(master,game.user)||!values(familiar.items).some(item=>ability(item,S.accompanist)))return native(check,context,...args);
   const rank=master.getStatistic?.('performance')?.rank??master.skills?.performance?.rank;
   if(!Number.isInteger(rank)||rank<0||rank>4)return native(check,context,...args);
-  const bonus=new game.pf2e.Modifier({slug:BONUS,label:'伴奏者',modifier:rank>=3?2:1,type:'circumstance'});
+  const bonus=new game.pf2e.Modifier({slug:BONUS,label:'魔宠在身边伴奏',modifier:rank>=3?2:1,type:'circumstance',ignored:true});
   const next=new game.pf2e.CheckModifier(check.slug,{modifiers:check.modifiers},[bonus],context.options);
   return native(next,context,...args);
  }
@@ -106,10 +105,11 @@ export function createBardFamiliarProvider({game,fromUuid=globalThis.fromUuid,on
   if(!currentMaster())return;
   return castEvents.withActorResourceLock(master,async()=>{
    if(!currentMaster())return;
-   for(const familiar of values(game.actors)){
-    if(masterOf(familiar)!==master||!owner(familiar,game.user))continue;
-    const usedFocus=values(familiar.items).some(item=>ability(item,S.focus)&&item.system.frequency?.per==='day'&&item.system.frequency.value<item.system.frequency.max);
-    if(usedFocus)await familiar.recharge({duration:'day'});
+   const familiar=familiarOf(master);
+   if(!familiar||!owner(familiar,game.user))return;
+   for(const item of values(familiar.items)){
+    if(ability(item,S.focus)&&item.system.frequency?.per==='day'&&item.system.frequency.max===1&&item.system.frequency.value===0)
+     await item.update({'system.frequency.value':1});
    }
   });
  }

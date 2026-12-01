@@ -1,29 +1,26 @@
 import {getNativeActionEvents} from './native-action-events.mjs';
 import {roaringOwnTurn,ROARING_APPLAUSE_SOURCE} from './roaring-applause-rules.mjs';
-import {isActiveGM,publicTargetName} from './native-context.mjs';
+import {isActiveGM,publicTargetName,showNativeChoice} from './native-context.mjs';
 import {projectRoaringConditions} from './roaring-lifecycle.mjs';
 import {SerialActions} from './runtime.mjs';
 import {ROARING_APPLAUSE_WORLDS} from './world-gates.mjs';
+import {failedReply} from './errors.mjs';
 
 const PROOF='roaring-sustain:proof',RECORD='roaring-sustain:record';
 const copy=structuredClone,values=c=>Array.from(c?.values?.()??c??[]);
 const canonical=v=>JSON.stringify(v,(_k,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
 const same=(a,b)=>canonical(a)===canonical(b),bounded=s=>typeof s==='string'&&/^[A-Za-z0-9-]{1,80}$/.test(s)&&!['constructor','prototype'].includes(s);
 const author=m=>m?.author?.id??m?.user?.id??m?.user;
-const demand=(v,m)=>{if(!v)throw Error(`轰然喝彩维持：${m}`)};
-const escape=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function chooseSource({choices}){
- return globalThis.foundry.applications.api.DialogV2.wait({window:{title:'维持哪个持续效果？'},content:'<p>请选择本次原生维持动作的持续效果。</p>',buttons:[
-  ...choices.map((c,i)=>({action:`source-${i}`,label:escape(c.label),callback:()=>c.value})),
-  {action:'manual',label:'其他持续效果（手工处理）',callback:()=>'manual'},
-  {action:'cancel',label:'取消',callback:()=>null}],rejectClose:false});
+const demand=(v,m)=>{if(!v)throw Error(`全场喝彩维持：${m}`)};
+function chooseSource({choices}){
+ return showNativeChoice({title:'维持',prompt:'选择这次维持动作的持续效果。',choices:[...choices,{value:'manual',label:'其他持续效果（手工处理）'}]});
 }
 
 /** Subscribe after Prayer. A proven successful native Use renews its own source;
  * later disputed disruption is GM maintenance, without a second settlement. */
 export function createRoaringSustain({game,fromUuid=globalThis.fromUuid,provider,reactionCompatibility=()=>({owned:false,checker:false}),actionEvents=getNativeActionEvents({game}),choose=chooseSource,onError=()=>{},randomId=()=>globalThis.crypto.randomUUID()}={}){
  demand(provider?.listSources&&provider?.lookupSource&&provider?.applyLifecycleEvent,'缺少来源查询和生命周期接口。');
- const scopes=new Map(),queue=new SerialActions(),hooks=[];let installed=false,socket,Hooks,unsubscribe;
+ const cardUses=new WeakMap(),scopes=new Map(),queue=new SerialActions(),hooks=[];let installed=false,socket,Hooks,unsubscribe;
  const sources=scope=>provider.listSources(scope);
  const find=nonce=>{const rows=sources().filter(x=>x.record.state.sourceNonce===nonce);demand(rows.length===1,'来源不存在或不唯一。');return rows[0]};
  const original=record=>{const uuid=record.state.source.originalMessageUuid,m=game.messages?.get(uuid.split('.').at(-1));return m?.uuid===uuid?m:null};
@@ -82,16 +79,16 @@ export function createRoaringSustain({game,fromUuid=globalThis.fromUuid,provider
   if(!ROARING_APPLAUSE_WORLDS.has(game.world?.id)||game.system?.id!=='pf2e')return next();
   const candidates=sources().filter(({record:r})=>scope.actors.some(a=>a.uuid===r.state.source.casterActorUuid)&&r.state.status==='active');
   if(!candidates.length)return next();
-  demand(scope.actors.length===1&&scope.user===game.user,'多个角色或不明操作者的维持请手工处理。');
-  actionValid(scope);
-  const choices=await Promise.all(candidates.map(async({record:r})=>({value:r.state.sourceNonce,label:`轰然喝彩 · ${publicTargetName(await fromUuid(r.state.source.targetTokenUuid),{game,user:scope.user})}`})));
-  const selected=await choose({choices});
+  if(scope.actors.length!==1||scope.user!==game.user)return next();
+  try{actionValid(scope);}catch{return next();}
+  const choices=await Promise.all(candidates.map(async({record:r})=>({value:r.state.sourceNonce,label:`全场喝彩 · ${publicTargetName(await fromUuid(r.state.source.targetTokenUuid),{game,user:scope.user})}`})));
+  const selected=cardUses.get(scope.variant)??await choose({choices});
   if(selected===null||selected===undefined||selected===false)return undefined;if(selected==='manual')return next();
   demand(candidates.some(x=>x.record.state.sourceNonce===selected),'所选来源不在本次列表。');
   const found=find(selected);sourceValid(found);const actor=scope.actors[0],token=await fromUuid(found.record.state.source.casterTokenUuid),user=game.user;
   actorValid(actor,token,user,{before:true});demand(actor.uuid===found.record.state.source.casterActorUuid,'所选来源不属于本次角色。');
   actionValid(scope);sourceValid(found);const fresh=find(selected);sourceValid(fresh);demand(same(fresh.record.state,found.record.state),'准备维持期间来源已改变。');
-  const turn=turnOf(actor,token),useNonce=randomId(),worldTime=game.time.worldTime;demand(bounded(useNonce)&&!scopes.has(useNonce)&&!Object.hasOwn(found.record.state.sustainUses,useNonce)&&Number.isFinite(worldTime),'Use nonce或时间无效。');
+  const turn=turnOf(actor,token),useNonce=randomId(),worldTime=game.time.worldTime;demand(bounded(useNonce)&&!scopes.has(useNonce)&&!Object.hasOwn(found.record.state.sustainUses,useNonce)&&Number.isFinite(worldTime),'这张卡的记录已失效，请重新使用该能力。');
   const state=found.record.state;demand(worldTime>=state.clockHighWater&&worldTime<state.hardStopAt&&(turn.lastTurnEnd===null||turn.lastTurnEnd<state.timing.deadline.endRound),'来源已到期或时间倒退，请手工核对。');
   const s={scope,priorMessages:new Set(values(game.messages).map(m=>m.id)),useNonce,sourceNonce:selected,source:copy(found.record.state.source),sourceRevision:found.record.state.revision,actor,token,user,gmId:game.users.activeGM.id,turn:copy(turn),finiteEnvelope:{start:{value:worldTime,initiative:turn.order.find(c=>c.id===turn.combatantId).initiative},duration:{value:1,unit:'rounds',expiry:'turn-end',sustained:false}}};
   // Native throws retain their identity. After it returns, failures only report
@@ -124,35 +121,46 @@ export function createRoaringSustain({game,fromUuid=globalThis.fromUuid,provider
    return provider.applyLifecycleEvent({actor:f.actor,nonce:sourceNonce,event:{type:'end-fascination',receiptId:randomId(),gmId:game.user.id}});
   });
  }
+ async function sustainFromCard(message,nonce){
+  const found=find(nonce);demand(original(found.record)===message,'来源卡已改变。');sourceValid(found);
+  const caster=await fromUuid(found.record.state.source.casterActorUuid);
+  demand(caster?.testUserPermission?.(game.user,'OWNER'),'需要施法者所有权。');
+  const variant=game.pf2e.actions.get('sustain').toActionVariant();
+  demand(!cardUses.has(variant),'本源维持正在进行。');cardUses.set(variant,nonce);
+  try{return await variant.use({actors:[caster]});}finally{cardUses.delete(variant);}
+ }
  function render(message,html){
   const root=html?.[0]??html;root?.querySelector?.('[data-roaring-controls]')?.remove();if(!installed||!root?.ownerDocument)return;
-  if(!isActiveGM(game))return;
   if(message.blind!==false||message.whisper?.length)return;
   const found=sources({message}).filter(x=>original(x.record)===message);if(found.length!==1)return;
   const {actor,record:r}=found[0],s=r.state,doc=root.ownerDocument,box=doc.createElement('section');box.dataset.roaringControls='';
+  const caster=game.actors.get(s.source.casterActorUuid.split('.').at(-1));
+  const casterOwner=caster?.uuid===s.source.casterActorUuid&&caster.testUserPermission?.(game.user,'OWNER');
+  const gm=isActiveGM(game)&&r.context.gmId===game.user.id;
+  if(!isActiveGM(game)&&!casterOwner&&!actor.testUserPermission?.(game.user,'OWNER'))return;
   const add=(tag,text)=>{const e=doc.createElement(tag);e.textContent=text;box.append(e);return e};
-  add('p',`轰然喝彩：${s.status==='ended'?'已结束':s.status==='active'?'生效中':'等待首次豁免'}。${s.manualReview||s.timing.mode!=='exact'?'本源结果或时长需GM人工核对。':''}`);
+  add('p',`全场喝彩：${s.status==='ended'?'已结束':s.status==='active'?'生效中':'等待首次豁免'}。${s.manualReview||s.timing.mode!=='exact'?'本源结果或持续时间待 GM 确认。':''}`);
   if(r.context.immunity?.spell===false&&projectRoaringConditions(s).noReactions){
    let restriction,coverage;
    try{restriction=provider.reactionRestriction?.(actor)?.sources?.find(x=>x.sourceNonce===s.sourceNonce);coverage=reactionCompatibility()}catch{/* An unavailable integration never attests coverage. */}
    if(restriction?.status==='clear')add('p','本源当前不再限制反应。');
-   else if(restriction?.status==='manual')add('p',coverage?.owned===true?'禁反应状态待GM核对；相关自动反应暂不执行。':'禁反应状态待GM核对；本客户端的反应入口尚未确认。');
+   else if(restriction?.status==='manual')add('p',coverage?.owned===true?'禁反应状态待 GM 确认；相关自动反应暂不执行。':'禁反应状态待 GM 确认；本客户端的反应入口尚未确认。');
    else if(restriction?.status==='restricted'&&coverage?.owned===true){
     add('p','禁反应：已拦截本模块的自动反应。');
-    add('p',coverage.checker===true?'本客户端 Reaction Checker 的可用性检查与旧卡按钮已接入；其他手工宏由GM核对。':'本客户端 Reaction Checker 的反应入口仍需GM核对。');
-   }else add('p','禁反应为本源规则事实；本客户端的反应入口尚未确认，请GM核对。');
+    add('p',coverage.checker===true?'本客户端 Reaction Checker 的可用性检查与旧卡按钮已接入；其他手工宏待 GM 确认。':'本客户端 Reaction Checker 的反应入口待 GM 确认。');
+   }else add('p','禁反应为本源规则事实；本客户端的反应入口待 GM 确认。');
   }
-  if(r.context.immunity?.spell===true)add('p','目标对此法术免疫；此来源不施加条件或禁反应。');
+  if(isActiveGM(game)&&r.context.immunity?.spell===true)add('p','目标对此法术免疫；此来源不施加条件或禁反应。');
   const stored=r.effects.children?.fascinated,remaining=stored&&actor.items?.get(stored.id);
-  if(s.tombstones.fascinated&&remaining&&typeof stored.uuid==='string'&&remaining.uuid===stored.uuid)add('p','迷魂已标记结束，但条件尚未清除，请GM手工核对。');
-  if(s.status==='ended'&&r.effects.status!=='ended'&&r.effects.status!=='immune')add('p','来源已逻辑结束，但效果清理尚未确认，请GM手工核对。');
-  const gm=isActiveGM(game)&&r.context.gmId===game.user.id;
+  if(isActiveGM(game)&&s.tombstones.fascinated&&remaining&&typeof stored.uuid==='string'&&remaining.uuid===stored.uuid)add('p','迷魂已标记结束，但状态尚未清除，请 GM 手动清除。');
+  if(isActiveGM(game)&&s.status==='ended'&&r.effects.status!=='ended'&&r.effects.status!=='immune')add('p','来源已结束，但效果是否清理待 GM 确认。');
   const button=(label,fn)=>{const b=add('button',label);b.type='button';b.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();b.disabled=true;Promise.resolve().then(fn).catch(onError).finally(()=>{b.disabled=false})});};
+  if(casterOwner&&s.status==='active'&&!s.manualReview&&s.timing.mode==='exact'&&r.context.immunity?.spell===false&&typeof game.pf2e?.actions?.get('sustain')?.toActionVariant==='function')button('维持本次全场喝彩（1 动作）',()=>sustainFromCard(message,s.sourceNonce));
   for(const use of Object.values(s.sustainUses)){
    const a=add('a',`维持使用：第${use.turn.round}轮（${use.status==='use-recorded'?'待GM裁定':use.status==='completed'?'已完成':'已打断'}）`);a.className='content-link';a.dataset.uuid=use.messageUuid;
    if(gm&&r.context.immunity?.spell===false&&s.status==='active'&&!s.manualReview)button(use.verdict?'这次维持被打断：转 GM 维护':'这次维持被打断',()=>adjudicate({sourceNonce:s.sourceNonce,useNonce:use.useNonce,terminal:'disrupted',expectedUse:copy(use)}));
   }
-  if(s.manualReview?.reason==='sustain-disruption-after-completion')add('p','这次维持已产生结果；请核对原生效果并撤销或手工修正，系统不会重复结算。');
+  if(s.manualReview?.reason==='sustain-disruption-after-completion')add('p','这次维持已产生结果；如需更改请撤销或手动修正效果，不会重复结算。');
   if(gm&&s.status==='active'&&r.context.immunity?.spell===false&&r.context.immunity?.fascinated===false&&projectRoaringConditions(s).fascinated)button('结束本源迷魂',()=>endFascination(s.sourceNonce));
   (root.querySelector('.message-content')??root).append(box);
  }
@@ -166,7 +174,7 @@ export function createRoaringSustain({game,fromUuid=globalThis.fromUuid,provider
   unsubscribe=actionEvents.addMiddleware(observe);actionEvents.register();
   const on=(n,fn)=>hooks.push([n,Hooks.on(n,fn)]);
   on('renderChatMessageHTML',render);on('updateActor',refresh);on('deleteItem',item=>refresh(item.actor));
-  for(const [name,fn]of [[PROOF,prove],[RECORD,recordUse]])socket.register(name,async function(p){try{return {ok:true,value:await fn(p,this.socketdata?.userId)}}catch(e){return {ok:false,error:e.message}}});
+  for(const [name,fn]of [[PROOF,prove],[RECORD,recordUse]])socket.register(name,async function(p){try{return {ok:true,value:await fn(p,this.socketdata?.userId)}}catch(e){return failedReply(e)}});
   return cleanup;
  }
  function cleanup(){installed=false;unsubscribe?.();unsubscribe=null;for(const[n,id]of hooks.splice(0))Hooks.off(n,id);scopes.clear();}

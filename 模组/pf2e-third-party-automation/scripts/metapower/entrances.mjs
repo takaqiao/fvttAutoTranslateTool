@@ -1,3 +1,4 @@
+import {UserFacingError} from '../errors.mjs';
 const values=c=>Array.from(c?.values?.()??c??[]);
 /** Supply the native delegated entrance only for explicitly supported sources.
  * PF2e omits Use for activities with no frequency/self-effect. */
@@ -13,12 +14,12 @@ const patchedHud=new WeakMap();
 export async function patchHudController(controller,{kind,eligible,useToolbelt}){
  const prototype=Object.getPrototypeOf(controller);if(patchedHud.has(prototype))return patchedHud.get(prototype);
  const descriptor=Object.getOwnPropertyDescriptor(prototype,'use');
- if(!descriptor?.configurable||typeof descriptor.value!=='function')throw Error('HUD使用入口不可用；请从原生角色卡使用威能调整。');
+ if(!descriptor?.configurable||typeof descriptor.value!=='function')throw new UserFacingError('HUD 使用按钮不可用；请从角色卡使用威能调整。');
  if(patchedHud.has(prototype))return patchedHud.get(prototype);
  const native=descriptor.value;
  const use=function(event,...args){
   if(!this.item||!eligible(this.item.actor)||this.isExploration)return native.call(this,event,...args);
-  if(this.virtualData)throw Error('虚拟HUD动作的威能调整需要手动结算。');
+  if(this.virtualData)throw new UserFacingError('虚拟HUD动作的威能调整需要手动结算。');
   return useToolbelt(event,this.item);
  };
  Object.defineProperty(prototype,'use',{...descriptor,value:use});patchedHud.set(prototype,use);return use;
@@ -26,24 +27,34 @@ export async function patchHudController(controller,{kind,eligible,useToolbelt})
 export function createToolbeltEntrance({native,eligible,observe}){
  return (event,item,virtual)=>{
   if(!eligible(item?.actor))return native(event,item,virtual);
-  if(virtual||item.flags?.['pf2e-toolbelt']?.actionable?.linked)throw Error('虚拟动作或关联宏需要手动结算威能调整；请使用角色拥有的原始条目。');
+  if(virtual||item.flags?.['pf2e-toolbelt']?.actionable?.linked)throw new UserFacingError('虚拟动作或关联宏需要手动结算威能调整；请使用角色拥有的原始条目。');
   return observe({actor:item.actor,item},()=>native(event,item,virtual));
  };
 }
-/** Deprecated callback-only aliases have no awaitable cancellation receipt.
- * Refuse that unsupported entrance while a metapower is live rather than
- * silently carrying it across an unobserved action. Modern collection variants
- * remain available and the original alias is unchanged when no state is live. */
-export function installLegacyActionBoundary({game,blocked,onError}){
+/** Callback-only aliases cannot distinguish a cancelled action from a completed one. */
+export function installLegacyActionBoundary({game,blocked,decide,clear}){
  for(const key of Object.keys(game.pf2e.actions)){
   const descriptor=Object.getOwnPropertyDescriptor(game.pf2e.actions,key),native=descriptor?.value;
   if(typeof native!=='function'||!descriptor.configurable)continue;
   Object.defineProperty(game.pf2e.actions,key,{...descriptor,value:function(options={},...args){
    const selected=options.actors??game.user.getActiveTokens?.().map(t=>t.actor)??[];
-   if(values(Array.isArray(selected)?selected:[selected]).some(blocked)){
-    const error=Error('此旧式动作宏无法验证执行／取消；请用原生动作列表入口，或先在角色动作区或超威能原卡明确清除待用状态。');onError(error);throw error;
+   const actors=[...new Set(values(Array.isArray(selected)?selected:[selected]))];
+   const armed=[];
+   for(const actor of actors){
+    const state=blocked(actor);
+    if(state?.pending)throw new UserFacingError('动作正在处理，请等它结束后再执行宏。');
+    if(state?.armed?.nonce)armed.push({actor,activationNonce:state.armed.nonce});
    }
-   return native.call(this,options,...args);
+   if(!armed.length)return native.call(this,options,...args);
+   return (async()=>{
+    if(await decide()!=='clear')return null;
+    if(armed.some(({actor,activationNonce})=>blocked(actor)?.armed?.nonce!==activationNonce||actor.testUserPermission?.(game.user,'OWNER')===false))throw new UserFacingError('待用威能或角色权限已变化，请重新选择动作。');
+    for(const {actor,activationNonce} of armed){
+     const remaining=await clear(actor,{activationNonce});
+     if(remaining)throw new UserFacingError('待用威能已变化，请重新选择动作。');
+    }
+    return native.call(this,options,...args);
+   })();
   }});
  }
 }

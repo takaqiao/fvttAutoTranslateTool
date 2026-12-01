@@ -120,7 +120,7 @@ test('no-block recovery preserves a newer manual Reaction resource value',async(
 for(const status of ['restricted','manual'])for(const prepaid of [false,true])for(const reaction of [false,true])test(`${status} blocks ${prepaid?'prepaid':'new'} Shield Block with Reaction ${reaction?'active':'inactive'} even while another encounter is viewed`,async()=>{
  const f=fixture({reaction,viewOther:true,state:!prepaid,prior:prepaid?'shield-block':null,reactionRestriction:actor=>{assert.equal(actor,f.actor);return {status,sources:[]}}});
  const before=structuredClone(f.combatant.flags);
- await assert.rejects(f.budget.applyDamage(f.actor,f.params,f.native),status==='manual'?/GM.*核对/:/禁止.*反应|不能.*反应/);
+ await assert.rejects(f.budget.applyDamage(f.actor,f.params,f.native),status==='manual'?/GM 确认/:/禁止.*反应|不能.*反应/);
  assert.equal(f.count(),0);assert.deepEqual(f.combatant.flags,before);assert.deepEqual(f.errors,[]);
 });
 
@@ -138,7 +138,7 @@ test('shared resource reserve independently checks inactive and prepaid snapshot
  for(const active of [false,true])for(const prepaid of [false,true]){
   let status='clear';const f=fixture({reaction:active,state:!prepaid}),adapter=resources.createShieldReactionResources({game:f.game,reactionRestriction:a=>{assert.equal(a,f.actor);return {status}},fetchSource:async()=>'bundle',hashSource:async()=>reactionHash});
   const value=await adapter.snapshot(f.combatant),before=structuredClone(f.combatant.flags);status='manual';
-  assert.throws(()=>adapter.reserve(value,'generic',{prepaid}),/GM.*核对/);assert.deepEqual(f.combatant.flags,before);
+  assert.throws(()=>adapter.reserve(value,'generic',{prepaid}),/GM 确认/);assert.deepEqual(f.combatant.flags,before);
   status='clear';assert.doesNotThrow(()=>adapter.reserve(value,'generic',{prepaid}));
  }
 });
@@ -166,7 +166,7 @@ test('generic restriction ends without resetting a truly spent reaction',()=>{
 for(const status of ['clear','restricted','manual'])test(`outside-encounter native Shield passthrough observes ${status} without inventing an epoch`,async()=>{
  const f=fixture({reactionRestriction:()=>({status})});f.encounter.started=false;
  if(status==='clear')await f.budget.applyDamage(f.actor,f.params,f.native);
- else await assert.rejects(f.budget.applyDamage(f.actor,f.params,f.native),status==='manual'?/GM.*核对/:/禁止.*反应/);
+ else await assert.rejects(f.budget.applyDamage(f.actor,f.params,f.native),status==='manual'?/GM 确认/:/禁止.*反应/);
  assert.equal(f.count(),status==='clear'?1:0);assert.equal(f.entries().length,0);assert.equal(f.combatant.flags['pf2e-reaction'].state,true);
 });
 

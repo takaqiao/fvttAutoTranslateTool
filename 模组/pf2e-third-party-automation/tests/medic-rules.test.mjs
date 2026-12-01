@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {medicAction,visitationBranches,validateTreatment,treatmentValue} from '../scripts/medic-rules.mjs';
+import {usableToolkit,medicAction,visitationBranches,validateTreatment,treatmentValue} from '../scripts/medic-rules.mjs';
 const feat=id=>({_stats:{compendiumSource:`Compendium.pf2e.feats-srd.Item.${id}`},type:'feat',name:'Renamed',system:{traits:{value:[]}}});
 const actor=()=>({items:[feat('rfnEcjxIFqwlJwJT'),feat('wYerMk6F1RZb0Fwt'),{type:'equipment',_stats:{compendiumSource:'Compendium.pf2e.equipment-srd.Item.s1vB3HdXjMigYAnY'},system:{quantity:1,equipped:{carryType:'worn'}}}],handsFree:1});
 const condition=()=>({id:'c',type:'condition',slug:'clumsy',system:{value:{value:2}}});
@@ -23,3 +23,11 @@ for(const [name,change] of [
 ])test(`reject ${name} before rolling`,()=>{const x={actor:actor(),condition:condition(),distance:5,facts:{dc:22,restricted:false,continuous:false}};change(x);assert.throws(()=>validateTreatment(x));});
 test('Legendary Medic source permits exceptional source with DC +10',()=>{const a=actor();a.items.push(feat('Kk4AMZtpQnLEgN0b'));assert.equal(validateTreatment({actor:a,condition:condition(),distance:5,facts:{dc:30,restricted:true,continuous:false}}).dc,40);});
 test('an expanded toolkit has the same worn/held access requirement',()=>{const a=actor();a.items.at(-1)._stats.compendiumSource='Compendium.pf2e.equipment-srd.Item.SGkOHFyBbzWdBk8D';assert.equal(validateTreatment({actor:a,condition:condition(),distance:5,facts:{dc:22,restricted:false,continuous:false}}).dc,22);});
+
+for(const [carryType,quantity,containerId,freeHands,expected] of [
+ ['held',1,null,0,true],['worn',1,null,1,true],['worn',1,null,0,false],['held',0,null,1,false],['held',1,'bag',1,false],['stowed',1,null,1,false]
+])test(`toolkit access for ${carryType}, quantity ${quantity}, container ${containerId}, ${freeHands} free hands`,()=>{
+ const healer=actor(),equipment=healer.items.at(-1);
+ healer.handsFree=freeHands;Object.assign(equipment.system,{quantity,containerId,equipped:{carryType}});
+ assert.equal(usableToolkit(healer),expected);
+});

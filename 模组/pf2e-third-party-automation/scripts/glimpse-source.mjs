@@ -2,6 +2,7 @@ import {isCurrentSceneToken} from './native-context.mjs';
 import {MODULE_ID} from './rules.mjs';
 import {hasNativeDamageStrike} from './native-damage-strike.mjs';
 import {glimpseLevelSupported} from './glimpse-native.mjs';
+import {UserFacingError} from './errors.mjs';
 export const GLIMPSE_SOURCES=Object.freeze({glimpse:'Compendium.pf2e.actionspf2e.Item.tuZnRWHixLArvaIf',aura:'Compendium.pf2e.classfeatures.Item.0x76o5OxgEmvqIDp',resistance:'Compendium.pf2e.feat-effects.Item.DawVHfoPKbPJsz4k',weight:'Compendium.pf2e.feats-srd.Item.2c9awqDem5OLK47S'});
 export const glimpseSourceId=item=>item?.sourceId??item?._stats?.compendiumSource??item?.flags?.core?.sourceId;
 export const glimpseClaims=combatant=>combatant?.flags?.[MODULE_ID]?.glimpseClaims??[];
@@ -18,7 +19,7 @@ export function provenGlimpseReactionCard(message,actor,game){
 }
 export function glimpseEncounter(token,game){
  const matches=Array.from(game.combats?.values?.()??[]).filter(c=>c.started&&c.turns?.some(t=>t.token?.uuid===token?.uuid&&t.actor?.uuid===token?.actor?.uuid));
- if(matches.length!==1)throw Error('救赎瞥视需要唯一的实际进行中遭遇。');
+ if(matches.length!==1)throw new UserFacingError('救赎瞥视需要唯一的实际进行中遭遇。');
  const combat=matches[0],index=combat.turns.findIndex(t=>t.token?.uuid===token.uuid),combatant=combat.turns[index];
  if(!Number.isInteger(combat.round)||!Number.isInteger(combat.turn))throw Error('救赎瞥视遭遇回合不可验证。');
  return {combat,combatant,epoch:`${combat.id}:${combat.round-(index>combat.turn?1:0)}`};

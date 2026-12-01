@@ -13,7 +13,11 @@ function basic(kind='manipulation'){
  f.card.timestamp=100;
  if(kind==='shield'){f.power.system.selfEffect={uuid:'Compendium.battlezoo-eldamon-pf2e.effects.Item.OJMStIdZzBU4L4N6'};f.item(f.caster,'nativeShield',f.power.system.selfEffect.uuid,{system:{context:{origin:{actor:f.caster.uuid,item:f.power.uuid}}}});}
  let sequence=0;const provider=createEldamonBasicSettlement({game:f.game,fromUuid:async uuid=>f.docs.get(uuid),random:()=>`declaration-${++sequence}`,notify:()=>{},basicUse:(payload,user)=>f.ledger().basicUse(payload,user),apply:async payload=>{const caller=f.game.user;f.game.user=f.gm;try{return await f.ledger().confirmedAction(payload,caller)}finally{f.game.user=caller}}});
- const use=()=>provider.executeUsage({actor:f.caster,item:f.power,message:f.card,user:f.owner,action:provider.resolveAction(f.power)});
+ const declare=message=>provider.settleFromCard(message);
+ const use=async(message=f.card)=>{
+  await provider.executeUsage({actor:f.caster,item:f.power,message,user:f.owner,action:provider.resolveAction(f.power)});
+  if(kind==='manipulation')return declare(message);
+ };
  return {...f,provider,use};
 }
 function attack(f,{outcome='failure',melee=true}={}){
@@ -29,7 +33,7 @@ test('real manipulation Use settles its captured target, not the executing GM cu
 test('concurrent original Use deliveries create one Shocked effect and self-target does not deadlock the actor queue',async()=>{
  const f=basic(),ledger=f.ledger(),create=f.target.createEmbeddedDocuments;let creations=0,release;
  f.target.createEmbeddedDocuments=async function(...args){creations++;await new Promise(r=>release=r);return create.apply(this,args)};
- const payload={actorUuid:f.caster.uuid,itemUuid:f.power.uuid,messageUuid:f.card.uuid},first=ledger.basicUse(payload,f.owner),second=ledger.basicUse(payload,f.owner);
+ const payload={actorUuid:f.caster.uuid,itemUuid:f.power.uuid,messageUuid:f.card.uuid,mode:'shock',targetUuid:f.tokens[1].uuid},first=ledger.basicUse(payload,f.owner),second=ledger.basicUse(payload,f.owner);
  await new Promise(r=>setImmediate(r));release();await Promise.all([first,second]);assert.equal(creations,1);assert.equal(electricityEffects(f.target,S.shocked).length,1);
  const g=basic();g.card.flags[ID].usageInput.targetUuids=[g.tokens[0].uuid];await g.use();assert.equal(electricityEffects(g.caster,S.shocked).length,1);
 });
@@ -46,8 +50,8 @@ test('a lost target journal cannot let an older manipulation overwrite a newer a
  f.target.update=async function(data,options){if(fail&&electricityEffects(this,S.shocked).length){fail=false;throw Error('journal lost')}return nativeUpdate.call(this,data,options)};
  await assert.rejects(f.use(),/journal lost/);const original=f.card;
  f.card={...original,id:'second-use',uuid:'ChatMessage.second-use',flags:structuredClone(original.flags)};f.card.timestamp=300;f.game.messages.set(f.card.id,f.card);f.docs.set(f.card.uuid,f.card);
- await f.provider.executeUsage({actor:f.caster,item:f.power,message:f.card,user:f.owner});const effect=electricityEffects(f.target,S.shocked)[0],key=effect.flags[ID].electricityShock.key;
- await assert.rejects(f.provider.executeUsage({actor:f.caster,item:f.power,message:original,user:f.owner}));assert.equal(effect.flags[ID].electricityShock.key,key);
+ await f.use(f.card);const effect=electricityEffects(f.target,S.shocked)[0],key=effect.flags[ID].electricityShock.key;
+ await assert.rejects(f.use(original));assert.equal(effect.flags[ID].electricityShock.key,key);
 });
 test('interrupted manipulation retains its target actor identity when the original token is relinked',async()=>{
  const f=basic();f.target.createEmbeddedDocuments=async()=>{throw Error('native interrupted')};await assert.rejects(f.use(),/native interrupted/);
@@ -130,7 +134,7 @@ test('the real usage observer ignores display and executes original two-action m
  const f=basic(),Hooks=hooks(),errors=[];f.card.update=async patch=>{for(const [key,value]of Object.entries(patch))if(key===`flags.${ID}.usage`)f.card.flags[ID].usage=structuredClone(value)};
  const unregister=registerUsageEvents({game:f.game,Hooks,libWrapper:null,fromUuid:async uuid=>f.docs.get(uuid),resolveAction:f.provider.resolveAction,requiresActualUse:f.provider.requiresActualUse,executeUsage:f.provider.executeUsage,onError:error=>errors.push(error)});
  try{f.card.flags[ID].usageInput.actualUse=false;await Hooks.fire('createChatMessage',f.card,{},f.owner.id);assert.equal(f.card.flags[ID].usage,undefined);assert.equal(electricityEffects(f.target,S.shocked).length,0);
-  f.card.flags[ID].usageInput.actualUse=true;await Hooks.fire('createChatMessage',f.card,{},f.owner.id);await Hooks.fire('createChatMessage',f.card,{},f.owner.id);assert.equal(f.card.flags[ID].usage.status,'done');assert.equal(electricityEffects(f.target,S.shocked).length,1);assert.deepEqual(errors,[]);
+  f.card.flags[ID].usageInput.actualUse=true;await Hooks.fire('createChatMessage',f.card,{},f.owner.id);await Hooks.fire('createChatMessage',f.card,{},f.owner.id);assert.equal(f.card.flags[ID].usage.status,'done');assert.equal(electricityEffects(f.target,S.shocked).length,0);await f.provider.settleFromCard(f.card);assert.equal(electricityEffects(f.target,S.shocked).length,1);assert.deepEqual(errors,[]);
  }finally{unregister()}
 });
 test('current failed attack renders one local shield declaration and private attacks expose no controls',async()=>{
@@ -141,4 +145,11 @@ test('current failed attack renders one local shield declaration and private att
 test('private damage receipts do not expose chain source controls or mechanical attribution',async()=>{
  const f=fixture(),d=await f.damage();await d.finish();f.game.modules=new Map();f.power.sourceId=S.chain;f.game.user.character=f.caster;const Hooks=hooks(),provider=createEldamonElectricityProvider({game:f.game,fromUuid:async uuid=>f.docs.get(uuid)});provider.register({Hooks});
  const saved=globalThis.document,root=dom();globalThis.document=root.ownerDocument;try{d.receipt.isContentVisible=false;await Hooks.fire('renderChatMessageHTML',d.receipt,root);assert.equal(root.children.length,0);}finally{globalThis.document=saved;}
+});
+
+test('general Electrical Manipulation preserves a stale T target and settles the card once',async()=>{
+ const f=basic();await f.provider.executeUsage({actor:f.caster,item:f.power,message:f.card,user:f.owner});
+ assert.equal(electricityEffects(f.target,S.shocked).length,0);
+ const result=await f.provider.settleFromCard(f.card,{mode:'general'});assert.match(result.result,/其他电流操控/);
+ await f.provider.settleFromCard(f.card,{mode:'shock'});assert.equal(electricityEffects(f.target,S.shocked).length,0);
 });

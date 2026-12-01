@@ -1,8 +1,10 @@
 import {MODULE_ID,hasSource} from './rules.mjs';
 import {SerialActions} from './runtime.mjs';
-import {isActiveGM} from './native-context.mjs';
+import {isActiveGM,showNativeChoice} from './native-context.mjs';
 import {shieldEncounter} from './reaction-budget.mjs';
 import {nativeRollEvent} from './manual-native-roll.mjs';
+import {attackNumberLabel,maneuverMaps} from './strike-choice-fields.mjs';
+import {AlreadyHandledError,UserFacingError,failedReply,replyError} from './errors.mjs';
 
 export const DISARMING_BLOCK_SOURCE='Compendium.pf2e.feats-srd.Item.dSSwRyuhKTq1VubX';
 const TITAN='Compendium.pf2e.feats-srd.Item.KxaYlC50zzHysJj8',BONUS='Compendium.pf2e.other-effects.Item.EpvyTaklBQAOr1eT',OFF_GUARD='Compendium.pf2e.conditionitems.Item.AJh5ex99aV6VTggg';
@@ -31,12 +33,17 @@ function performingWeapon(actor,game){
 const effect=(name,kind,context,rules,duration={value:-1,unit:'unlimited',expiry:null,sustained:false})=>({name,type:'effect',img:'icons/skills/melee/sword-damaged-broken-glow-red.webp',system:{duration,rules,context,tokenIcon:{show:true}},flags:{[MODULE_ID]:{disarmingBlock:{kind}}}});
 
 /** A confirmed observer event is authoritative only through the injected validator. */
-export function createDisarmingBlock({game,canvas=globalThis.canvas,fromUuid=globalThis.fromUuid,choose,validateConfirmed,onError=console.error}={}){
+export function createDisarmingBlock({game,canvas=globalThis.canvas,fromUuid=globalThis.fromUuid,choose,confirmGeometry=showNativeChoice,validateConfirmed,onError=console.error}={}){
  const queue=new SerialActions(),effectQueue=new SerialActions(),rolling=new Set(),activeOffers=new Set(),tracked=new Map();let socket;
  const gm=()=>{if(!isActiveGM(game))throw Error('卸武格挡必须由当前主GM结算。')};
  const receipt=(actor,nonce)=>own(actor).uses?.find(r=>r.nonce===nonce);
- const save=async(actor,record)=>{gm();const records=[...(own(actor).uses??[]).filter(r=>r.nonce!==record.nonce),structuredClone(record)],recent=new Set(records.filter(r=>terminal.has(r.status)).slice(-64));await actor.update({[`flags.${MODULE_ID}.disarmingBlock.uses`]:records.filter(r=>!terminal.has(r.status)||recent.has(r))});tracked.set(actor.uuid,actor);};
- const currentTrigger=(actor,e)=>{if(e.epoch!==(shieldEncounter(actor,{uuid:e.tokenUuid},game)?.epoch??null))throw Error('原盾牌格挡的回合已经结束，旧触发不能再次使用。')};
+ const save=async(actor,record)=>{gm();const records=[...(own(actor).uses??[]).filter(r=>r.nonce!==record.nonce),structuredClone(record)],recent=new Set(records.filter(r=>terminal.has(r.status)).slice(-64));await actor.update({[`flags.${MODULE_ID}.disarmingBlock.uses`]:records.filter(r=>!terminal.has(r.status)||recent.has(r))});tracked.set(actor.uuid,actor);
+  if(record.kind==='block'&&record.blockMessageId){
+   const message=game.messages.get(record.blockMessageId);
+   if(message?.update)await message.update({[`flags.${MODULE_ID}.disarmNotice`]:{status:record.status,reason:record.reason??null}}).catch(onError);
+  }
+ };
+ const currentTrigger=(actor,e)=>{if(e.epoch!==(shieldEncounter(actor,{uuid:e.tokenUuid},game)?.epoch??null))throw new UserFacingError('原盾牌格挡的回合已经结束，旧触发不能再次使用。')};
  async function putEffect(actor,key,data){
   gm();const existing=values(actor.items).filter(i=>i.type==='effect'&&i.flags?.[MODULE_ID]?.nativeEffectKey===key),next=structuredClone(data);next.flags[MODULE_ID].nativeEffectKey=key;
   if(!existing.length)return (await actor.createEmbeddedDocuments('Item',[next]))[0];
@@ -50,14 +57,28 @@ export function createDisarmingBlock({game,canvas=globalThis.canvas,fromUuid=glo
  function requirements(d,{ordinary=false}={}){
   const {actor,token,target,targetToken,attack,weapon}=d;
   const statistic=actor.getStatistic?.('athletics')??actor.skills?.athletics;
-  if(!ordinary&&!feature(actor)||!acting(actor)||actor.type==='character'&&rank(actor)<1||!statistic||statistic.proficient===false)throw Error('缴械需要对应专长、运动受训且能够行动。');
+  if(!ordinary&&!feature(actor)||!acting(actor)||actor.type==='character'&&rank(actor)<1||!statistic||statistic.proficient===false)throw new UserFacingError('卸武需要对应专长、运动受训且能够行动。');
   const performing=performingWeapon(actor,game);
-  if(ordinary&&!(actor.handsFree>0)&&!performing)throw Error('普通缴械需要空手或持握具有缴械特征的武器。');
-  if(!legalWeapon(weapon)||attack.type==='melee'&&attack.flags?.pf2e?.linkedWeapon!==weapon.id||attack.type!=='melee'&&attack.uuid!==weapon.uuid)throw Error('本次攻击武器已不再持握或不能被缴械。');
+  if(ordinary&&!(actor.handsFree>0)&&!performing)throw new UserFacingError('普通卸武需要空手或持握具有卸武特征的武器。');
+  if(!legalWeapon(weapon)||attack.type==='melee'&&attack.flags?.pf2e?.linkedWeapon!==weapon.id||attack.type!=='melee'&&attack.uuid!==weapon.uuid)throw new UserFacingError('本次攻击武器已不再持握或不能被卸武。');
   const a=size(actor),b=size(target),titan=values(actor.items).some(i=>hasSource(i,TITAN)),maximum=titan?(rank(actor)>=4?3:2):1;
-  if(a<0||b<0||b-a>maximum)throw Error('目标体型超过当前缴械范围。');
+  if(a>=0&&b>=0&&b-a>maximum)throw new UserFacingError('目标体型超过当前卸武范围。');
   const distance=token.object?.distanceTo?.(targetToken.object),reach=actor.getReach?.(performing?{action:'attack',weapon:performing}:{action:'interact'});
-  if(!Number.isFinite(distance)||!Number.isFinite(reach)||distance>reach)throw Error('目标不在本次缴械的触及范围。');
+  const unknown=[];
+  if(a<0||b<0)unknown.push('自定义体型');
+  if(!Number.isFinite(distance)||!Number.isFinite(reach))unknown.push('距离或触及');
+  else if(distance>reach)throw new UserFacingError('目标不在本次卸武的触及范围。');
+  return unknown;
+ }
+ function recheck(d,approved,options){
+  const unknown=requirements(d,options);
+  if(unknown.some(reason=>!approved?.includes(reason)))throw new UserFacingError('新的体型或触及疑问需要 GM 裁定。');
+ }
+ async function approveGeometry(d,unknown){
+  if(!unknown.length)return true;
+  gm();
+  const selected=await confirmGeometry({user:game.user,title:'卸武',cancel:'skip',prompt:`${d.actor.name??'操作者'} 对 ${d.target.name??'目标'}：${unknown.join('、')}是否符合？`,choices:[{value:'allow',label:'符合体型与触及要求'},{value:'skip',label:'跳过本次自动卸武'}]});
+  gm();return selected==='allow';
  }
  async function authentic(e){if(typeof validateConfirmed!=='function'||await validateConfirmed(e)!==true)throw Error('没有本次真实盾牌格挡的已验证来源。');gm();}
  function checkProof(card,r){
@@ -104,7 +125,7 @@ export function createDisarmingBlock({game,canvas=globalThis.canvas,fromUuid=glo
   const context={origin:{actor:actor.uuid,item:feature(actor)?.uuid??null,token:r.tokenUuid}},bound={weaponUuid:weapon.uuid,nonce:r.nonce,checkId:card.id};
   if(outcome==='success'&&legalWeapon(weapon)&&!own(weapon).clearedChecks?.includes(card.id)){
    const ids=attackIds(target,weapon),rules=[{key:'FlatModifier',selector:ids.map(id=>`${id}-attack`),type:'circumstance',value:-2},{key:'EphemeralEffect',affects:'origin',selectors:['skill-check'],uuid:BONUS,predicate:['action:disarm',disarmWeaponOption(weapon)]}];
-   const data=effect('缴械：握持削弱','weakened-grasp',context,rules);Object.assign(data.flags[MODULE_ID].disarmingBlock,bound,{attackIds:ids,handsHeld:weapon.system.equipped.handsHeld});
+   const data=effect('卸武：握持削弱','weakened-grasp',context,rules);Object.assign(data.flags[MODULE_ID].disarmingBlock,bound,{attackIds:ids,handsHeld:weapon.system.equipped.handsHeld});
    gm();await putEffect(target,`disarming-block:grasp:${weapon.uuid}`,data);tracked.set(target.uuid,target);
   }else if(outcome==='criticalSuccess'){
    // The guard is committed first: a disconnected client cannot retain a usable
@@ -115,7 +136,7 @@ export function createDisarmingBlock({game,canvas=globalThis.canvas,fromUuid=glo
   }else if(outcome==='criticalFailure'){
    const {timing,expired}=failureTiming(card,r);
    if(!expired){
-    const data=effect('缴械大失败：措手不及','critical-failure',context,[{key:'GrantItem',uuid:OFF_GUARD,inMemoryOnly:true}],{value:timing.rounds,unit:'rounds',expiry:'turn-start',sustained:false});
+    const data=effect('卸武大失败：措手不及','critical-failure',context,[{key:'GrantItem',uuid:OFF_GUARD,inMemoryOnly:true}],{value:timing.rounds,unit:'rounds',expiry:'turn-start',sustained:false});
     data.system.start={value:timing.worldTime,initiative:timing.initiative};Object.assign(data.flags[MODULE_ID].disarmingBlock,bound);
     gm();const created=await putEffect(actor,`disarming-block:failure:${r.nonce}`,data);gm();
     // Native Effect._preCreate always resets start to now. Restore the actual
@@ -131,10 +152,10 @@ export function createDisarmingBlock({game,canvas=globalThis.canvas,fromUuid=glo
   const actor=await fromUuid(actorUuid),r=receipt(actor,nonce);
   if(!r||r.status!=='claimed'||r.ownerId!==game.user.id||!actor.testUserPermission?.(game.user,'OWNER'))throw Error('卸武格挡的拥有者或认领无效。');
   const previous=findCheck(r);if(previous)return {checkId:previous.id};
-  if(rolling.has(nonce))throw Error('此卸武格挡检定已开始，不会重掷。');
-  const d=await documents(r);requirements(d);
+  if(rolling.has(nonce))throw new AlreadyHandledError('此卸武格挡检定已开始，不会重掷。');
+  const d=await documents(r);recheck(d,r.approvedGeometry);
   if(sender.id!==game.users.activeGM?.id)throw Error('主GM已更换，旧检定请求失效。');
-  currentTrigger(actor,r);if(turnKey(actor,r.tokenUuid,game)!==r.turnKey)throw Error('缴械检定前回合已改变，需要重新确认MAP。');
+  currentTrigger(actor,r);if(turnKey(actor,r.tokenUuid,game)!==r.turnKey)throw new UserFacingError('卸武检定前回合已改变，需要重新确认MAP。');
   // PF2e 8.5 simpleRollActionCheck selects the first native origin, then
   // StatisticCheck reselects the target from its actor. Passing a Token alone
   // does not bind either choice, so reject mismatches before any native roll.
@@ -147,28 +168,33 @@ export function createDisarmingBlock({game,canvas=globalThis.canvas,fromUuid=glo
   if(!checkProof(card,r))throw Error('原生缴械返回卡无法与本次武器认领核对。');return {checkId:card.id};
  }
  async function handleConfirmed(event){
-  gm();await authentic(event);const actor=await fromUuid(event.actorUuid);gm();if(!actor)throw Error('卸武格挡角色已不存在。');
+  gm();await authentic(event);const actor=await fromUuid(event.actorUuid);gm();if(!actor)throw new UserFacingError('卸武格挡角色已不存在。');
   let record=await queue.run(actor.uuid,async()=>{
    gm();const existing=receipt(actor,event.nonce);
    if(existing&&existing.status!=='offered'){if(['claimed','uncertain'].includes(existing.status)){const card=findCheck(existing);if(card)await applyResult(actor,existing,card)}return null}
    if(activeOffers.has(event.nonce))return null;
-   try{currentTrigger(actor,event);requirements(await documents(event))}catch(error){gm();await save(actor,{...structuredClone(event),kind:'block',ownerId:existing?.ownerId??event.userId,status:'ineligible',reason:error.message});return null}
+   let unknown;try{currentTrigger(actor,event);unknown=requirements(await documents(event))}catch(error){gm();await save(actor,{...structuredClone(event),kind:'block',ownerId:existing?.ownerId??event.userId,status:'ineligible',reason:error.message});return null}
    gm();let user=game.users.get(existing?.ownerId??event.userId);if(!user?.active||!actor.testUserPermission?.(user,'OWNER'))user=values(game.users).find(u=>u.active&&!u.isGM&&actor.testUserPermission?.(u,'OWNER'))??game.user;
-   const r={...structuredClone(event),kind:'block',ownerId:user.id,status:'offered'};await save(actor,r);activeOffers.add(event.nonce);return r;
+   const r={...structuredClone(event),kind:'block',ownerId:user.id,status:'offered',unknownGeometry:unknown};await save(actor,r);activeOffers.add(event.nonce);return r;
   });
   if(!record)return {status:receipt(actor,event.nonce)?.status??'ignored'};
   try{
-  const mapChoices=()=>[0,1,2].map(map=>({value:`use:${map}`,label:`卸武格挡（${map===0?'无MAP':map===1?'第二次攻击':'第三次攻击'}）`}));let choiceTurn=turnKey(actor,event.tokenUuid,game);
+  const approvedGeometry=record.unknownGeometry??[];
+  if(!await approveGeometry(await documents(event),approvedGeometry)){
+   await queue.run(actor.uuid,()=>save(actor,{...record,status:'ineligible',reason:'GM 未确认本次体型或触及。'}));
+   return {status:'ineligible'};
+  }
+  const mapChoices=()=>maneuverMaps.map(({value,label})=>({value:`use:${value}`,label}));let choiceTurn=turnKey(actor,event.tokenUuid,game);
   let choices=choiceTurn?mapChoices():[{value:'use:0',label:'使用卸武格挡（自由动作）'}];choices.push({value:'decline',label:'不使用卸武格挡'});
-  let selected=await choose({actor,user:game.users.get(record.ownerId),title:'卸武格挡：缴械本次攻击所用的武器？',choices});
-  if(selected?.startsWith('use:')&&turnKey(actor,event.tokenUuid,game)&&turnKey(actor,event.tokenUuid,game)!==choiceTurn){gm();choiceTurn=turnKey(actor,event.tokenUuid,game);choices=[...mapChoices(),{value:'decline',label:'不使用卸武格挡'}];selected=await choose({actor,user:game.users.get(record.ownerId),title:'缴械现在发生于自己回合：请选择当前MAP',choices})}
+  let selected=await choose({actor,user:game.users.get(record.ownerId),title:'卸武格挡',prompt:choiceTurn?`要对这次攻击的武器卸武吗？要用就选这是${attackNumberLabel}。`:'要对这次攻击的武器卸武吗？',cancel:'decline',choices});
+  if(selected?.startsWith('use:')&&turnKey(actor,event.tokenUuid,game)&&turnKey(actor,event.tokenUuid,game)!==choiceTurn){gm();choiceTurn=turnKey(actor,event.tokenUuid,game);choices=[...mapChoices(),{value:'decline',label:'不使用卸武格挡'}];selected=await choose({actor,user:game.users.get(record.ownerId),title:'卸武格挡',prompt:`卸武现在发生在你自己的回合：这是${attackNumberLabel}？`,cancel:'decline',choices})}
   await authentic(event);
-  record=await queue.run(actor.uuid,async()=>{gm();const current=receipt(actor,event.nonce);if(current?.status!=='offered')return null;if(selected==null||selected==='decline'){await save(actor,{...current,status:'declined'});return null}if(!choices.some(c=>c.value===selected))throw Error('卸武格挡选择无效。');try{currentTrigger(actor,event);requirements(await documents(event))}catch(error){gm();await save(actor,{...current,status:'ineligible',reason:error.message});return null}gm();const currentTurn=turnKey(actor,event.tokenUuid,game);if(currentTurn&&currentTurn!==choiceTurn)throw Error('缴械确认期间回合已变化，未使用新的MAP。');const map=currentTurn?Number(selected.split(':')[1]):0;const r={...current,status:'claimed',map,turnKey:currentTurn};await save(actor,r);return r});
+  record=await queue.run(actor.uuid,async()=>{gm();const current=receipt(actor,event.nonce);if(current?.status!=='offered')return null;if(selected==null||selected==='decline'){await save(actor,{...current,status:'declined'});return null}if(!choices.some(c=>c.value===selected))throw Error('卸武格挡选择无效。');try{currentTrigger(actor,event);recheck(await documents(event),approvedGeometry)}catch(error){gm();await save(actor,{...current,status:'ineligible',reason:error.message});return null}gm();const currentTurn=turnKey(actor,event.tokenUuid,game);if(currentTurn&&currentTurn!==choiceTurn)throw new UserFacingError('卸武确认期间回合已变化，未使用新的MAP。');const map=currentTurn?Number(selected.split(':')[1]):0;const r={...current,status:'claimed',map,turnKey:currentTurn,approvedGeometry};await save(actor,r);return r});
   if(!record)return {status:receipt(actor,event.nonce)?.status};
   gm();let result;
   try{
    if(record.ownerId===game.user.id)result=await ownerRoll({actorUuid:actor.uuid,nonce:event.nonce},game.user);
-   else {if(!socket)throw Error('缺少拥有者原生缴械通讯。');const response=await socket.executeAsUser('disarming-block:roll',record.ownerId,{actorUuid:actor.uuid,nonce:event.nonce});if(!response?.ok)throw Error(response?.error??'拥有者原生缴械未完成。');result=response.value}
+   else {if(!socket)throw Error('缺少拥有者原生缴械通讯。');const response=await socket.executeAsUser('disarming-block:roll',record.ownerId,{actorUuid:actor.uuid,nonce:event.nonce});if(!response?.ok)throw replyError(response,'拥有者原生缴械未完成。');result=response.value}
   }catch(error){if(isActiveGM(game))await queue.run(actor.uuid,async()=>{const current=receipt(actor,event.nonce),card=findCheck(record);if(card)return applyResult(actor,current,card);if(current?.status==='claimed')await save(actor,{...current,status:'uncertain',error:String(error.message??error)})});throw error}
   gm();return queue.run(actor.uuid,async()=>{gm();const current=receipt(actor,event.nonce);if(current?.status==='done')return {status:'done',checkId:current.checkId};const card=game.messages.get(result?.checkId)??findCheck(record);if(card)return applyResult(actor,current,card);await save(actor,{...current,status:result?.cancelled?'cancelled':'uncertain'});return {status:result?.cancelled?'cancelled':'uncertain'}});
   }finally{activeOffers.delete(event.nonce)}
@@ -190,7 +216,7 @@ export function createDisarmingBlock({game,canvas=globalThis.canvas,fromUuid=glo
   });
  }
  async function completeRegrip(actor,weaponUuid,user){
-  gm();if(!user||!actor.testUserPermission?.(user,'OWNER'))throw Error('没有改握角色的所有者权限。');const weapon=await fromUuid(weaponUuid);gm();if(weapon?.actor?.uuid!==actor.uuid||!held(weapon))throw Error('改握武器必须是当前角色持握的准确物品。');return queue.run(actor.uuid,()=>effectQueue.run('disarm-effects',()=>clearGrasp(actor,weaponUuid)));
+  gm();if(!user||!actor.testUserPermission?.(user,'OWNER'))throw new UserFacingError('没有改握角色的所有者权限。');const weapon=await fromUuid(weaponUuid);gm();if(weapon?.actor?.uuid!==actor.uuid||!held(weapon))throw Error('改握武器必须是当前角色持握的准确物品。');return queue.run(actor.uuid,()=>effectQueue.run('disarm-effects',()=>clearGrasp(actor,weaponUuid)));
  }
  async function clearRegripFromCard({actor,weaponUuid,user,graspCheckId,cardId}){
   const valid=()=>{gm();const card=game.messages.get(cardId),proof=card?.flags?.[MODULE_ID]?.disarmRegrip;
@@ -204,8 +230,18 @@ export function createDisarmingBlock({game,canvas=globalThis.canvas,fromUuid=glo
  async function prepareOrdinary(payload,user){
   gm();const actor=await fromUuid(payload?.actorUuid);gm();if(!actor?.testUserPermission?.(user,'OWNER')||!user.active)throw Error('普通缴械的角色所有者无效。');
   const record={kind:'ordinary',nonce:`ordinary-${globalThis.crypto.randomUUID().replaceAll('-','')}`,actorUuid:actor.uuid,tokenUuid:payload.tokenUuid,attackerActorUuid:payload.attackerActorUuid,attackerTokenUuid:payload.attackerTokenUuid,weaponUuid:payload.weaponUuid,attackItemUuid:payload.weaponUuid,ownerId:user.id,userId:user.id,status:'claimed'};
-  const d=await documents(record);gm();requirements(d,{ordinary:true});const {target,weapon}=d;if(!legalWeapon(weapon)||!values(target.items).some(i=>own(i).kind==='weakened-grasp'&&i.isExpired!==true))throw Error('普通缴械没有需要精确绑定的握持削弱目标。');
+  const d=await documents(record);gm();const geometry=requirements(d,{ordinary:true});
+  if(!await approveGeometry(d,geometry))return {cancelled:true};
+  recheck(await documents(record),geometry,{ordinary:true});gm();const {target,weapon}=d;if(!legalWeapon(weapon)||!values(target.items).some(i=>own(i).kind==='weakened-grasp'&&i.isExpired!==true))throw Error('普通缴械没有需要精确绑定的握持削弱目标。');
   await queue.run(actor.uuid,()=>save(actor,record));gm();return {nonce:record.nonce,rollOptions:[marker(record.nonce),disarmWeaponOption(weapon),'skip-handling-message']};
+ }
+ async function assistWeapon(payload,user){
+  gm();const actor=await fromUuid(payload?.actorUuid),target=await fromUuid(payload?.attackerActorUuid);
+  gm();if(!user?.active||!actor?.testUserPermission?.(user,'OWNER')||!actor.getActiveTokens?.(false,true)?.some(t=>t.uuid===payload.tokenUuid)||!target?.getActiveTokens?.(true,true)?.some(t=>t.uuid===payload.attackerTokenUuid)||!values(target.items).some(i=>own(i).kind==='weakened-grasp'&&!i.isExpired))throw new UserFacingError('请重新选择本次卸武的操作者和目标。');
+  const options=values(target.items).filter(legalWeapon).map(w=>({value:w.uuid,label:w.name}));
+  if(!options.length)return null;
+  const selected=await showNativeChoice({user:game.user,title:'卸武',prompt:`${user.name} 请求协助。请先和玩家确认武器外观，再选择本次要卸下的物品。`,choices:options});
+  gm();return options.some(o=>o.value===selected)?selected:null;
  }
  async function settleOrdinary(payload,user){
   gm();const actor=await fromUuid(payload?.actorUuid);gm();if(!actor?.testUserPermission?.(user,'OWNER'))throw Error('普通缴械所有者无效。');
@@ -213,22 +249,33 @@ export function createDisarmingBlock({game,canvas=globalThis.canvas,fromUuid=glo
  }
  async function asGM(name,payload,local){
   if(isActiveGM(game))return local(payload,game.user);
-  if(!socket||!game.users.activeGM)throw Error('缺少当前主GM缴械通讯。');const response=await socket.executeAsUser(name,game.users.activeGM.id,payload);if(!response?.ok)throw Error(response?.error??'缴械通讯未完成。');return response.value;
+  if(!socket||!game.users.activeGM)throw Error('缺少当前主GM缴械通讯。');const response=await socket.executeAsUser(name,game.users.activeGM.id,payload);if(!response?.ok)throw replyError(response,'缴械通讯未完成。');return response.value;
  }
+ const assistDisarmWeapon=payload=>asGM('disarming-block:assist-weapon',payload,assistWeapon);
  const prepareOrdinaryDisarm=payload=>asGM('disarming-block:ordinary-prepare',payload,prepareOrdinary);
  const settleOrdinaryDisarm=payload=>asGM('disarming-block:ordinary-settle',payload,settleOrdinary);
  function wrapStrike(strike,actor){
   if(actor?.type!=='npc'||strike?.item?.type!=='melee')return strike;
-  const weaponId=strike.item.flags?.pf2e?.linkedWeapon;if(!weaponId)return strike;
-  const guard=()=>{if(own(actor).droppedWeapons?.[weaponId]&&!held(item(actor,weaponId)))throw Error('这把已被缴械的武器尚未重新持握。')};
+  const weaponId=strike.item.flags?.pf2e?.linkedWeapon;if(!weaponId||!own(actor).droppedWeapons?.[weaponId])return strike;
+  const guard=()=>{if(own(actor).droppedWeapons?.[weaponId]&&!held(item(actor,weaponId)))throw new UserFacingError('这把被卸下的武器尚未重新持握。')};
   if(own(actor).droppedWeapons?.[weaponId]&&!held(item(actor,weaponId))){strike.ready=false;strike.canAttack=false}
   for(const variant of strike.variants??[]){const original=variant.roll;if(typeof original!=='function'||original.disarmingBlockWrapped)continue;const wrapped=async function(...args){guard();return original.apply(this,args)};wrapped.disarmingBlockWrapped=true;variant.roll=wrapped}
-  for(const key of['attack','roll','damage','critical']){const original=strike[key];if(typeof original!=='function'||original.disarmingBlockWrapped)continue;const wrapped=async function(...args){if(!(['damage','critical'].includes(key)&&args[0]?.getFormula===true))guard();return original.apply(this,args)};wrapped.disarmingBlockWrapped=true;strike[key]=wrapped}
+  for(const key of ['attack','roll','damage','critical']){
+   const original=strike[key];if(typeof original!=='function'||original.disarmingBlockWrapped)continue;
+   const damage=key==='damage'||key==='critical';
+   const wrapped=async function(...args){
+    const params=args[0],context=params?.checkContext;
+    const previousAttack=context?.type==='attack-roll'&&(context.item===strike.item.id||context.options?.includes(`item:id:${strike.item.id}`));
+    if(!damage||!params?.getFormula&&!previousAttack)guard();
+    return original.apply(this,args);
+   };
+   wrapped.disarmingBlockWrapped=true;strike[key]=wrapped;
+  }
   return strike;
  }
  function register({Hooks,socket:api,libWrapper}={}){
-  socket=api;socket?.register('disarming-block:roll',async function(payload){try{return {ok:true,value:await ownerRoll(payload,game.users.get(this.socketdata.userId))}}catch(error){return {ok:false,error:error.message}}});
-  for(const[name,handler]of [['disarming-block:ordinary-prepare',prepareOrdinary],['disarming-block:ordinary-settle',settleOrdinary]])socket?.register(name,async function(payload){try{return {ok:true,value:await handler(payload,game.users.get(this.socketdata.userId))}}catch(error){return {ok:false,error:error.message}}});
+  socket=api;socket?.register('disarming-block:roll',async function(payload){try{return {ok:true,value:await ownerRoll(payload,game.users.get(this.socketdata.userId))}}catch(error){return failedReply(error)}});
+  for(const[name,handler]of [['disarming-block:assist-weapon',assistWeapon],['disarming-block:ordinary-prepare',prepareOrdinary],['disarming-block:ordinary-settle',settleOrdinary]])socket?.register(name,async function(payload){try{return {ok:true,value:await handler(payload,game.users.get(this.socketdata.userId))}}catch(error){return failedReply(error)}});
   const ids=[],on=(n,f)=>ids.push([n,Hooks.on(n,(...args)=>Promise.resolve().then(()=>f(...args)).catch(onError))]);
   ids.push(['preCreateChatMessage',Hooks.on('preCreateChatMessage',captureCheckTiming)]);
   const npcPath='CONFIG.PF2E.Actor.documentClasses.npc.prototype.prepareDerivedData';
@@ -249,5 +296,5 @@ export function createDisarmingBlock({game,canvas=globalThis.canvas,fromUuid=glo
   on('updateUser',()=>{if(isActiveGM(game))for(const a of tracked.values())void maintain(a).catch(onError)});
   return()=>{for(const[n,id]of ids)Hooks.off(n,id);if(libWrapper)libWrapper.unregister(MODULE_ID,npcPath)};
  }
- return {handleConfirmed,maintain,wrapStrike,completeRegrip,clearRegripFromCard,prepareOrdinaryDisarm,settleOrdinaryDisarm,register};
+ return {handleConfirmed,maintain,wrapStrike,completeRegrip,clearRegripFromCard,assistDisarmWeapon,prepareOrdinaryDisarm,settleOrdinaryDisarm,register};
 }

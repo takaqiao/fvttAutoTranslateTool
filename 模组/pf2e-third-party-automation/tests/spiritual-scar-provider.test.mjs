@@ -3,13 +3,15 @@ import assert from 'node:assert/strict';
 import {fixture as base} from './glimpse-fixture.mjs';
 import {SPIRITUAL_SCAR_SOURCE} from '../scripts/spiritual-scar-native.mjs';
 import {createReactionBudget} from '../scripts/reaction-budget.mjs';
+import {runDamagePipeline,isUnappliedDamageError} from '../scripts/native-context.mjs';
 let api={};try{api=await import('../scripts/spiritual-scar.mjs')}catch(e){if(e.code!=='ERR_MODULE_NOT_FOUND')throw e}
 const M='pf2e-third-party-automation';
-function apply(target,changes){for(const[path,value]of Object.entries(changes)){const parts=path.split('.');let at=target;for(const p of parts.slice(0,-1))at=at[p]??={};at[parts.at(-1)]=structuredClone(value)}}
+function apply(target,changes){for(const[path,value]of Object.entries(changes)){const parts=path.split('.');let at=target;for(const p of parts.slice(0,-1))at=at[p]??={};const last=parts.at(-1);if(last.startsWith('-='))delete at[last.slice(2)];else at[last]=structuredClone(value)}}
 async function fixture(){
  assert.equal(typeof api.createSpiritualScarProvider,'function');const f=base(),actor=f.ally,token=f.allyToken,combatant=f.combat.turns[2],calls={uses:0,native:0,followups:[],errors:[],manual:[]};let sequence=0;
  const events=new Map(),Hooks={on(name,fn){const id=++sequence;events.set(id,{name,fn});return id},off(_name,id){events.delete(id)},call(name,...args){for(const e of events.values())if(e.name===name&&e.fn(...args)===false)return false;return true}};
  f.game.world={id:'ujx5r8oipw7ercdr'};f.game.system={id:'pf2e',version:'8.5.1'};f.game.time={worldTime:100};f.game.modules=new Map();f.game.pf2e={settings:{iwr:true}};actor.rollOptions={all:{}};actor.attributes={resistances:[]};actor.classDC={dc:21};actor.flags={};actor.system.resources={reactions:{max:1}};
+ actor.update=async changes=>{apply(actor,changes);return actor;};
  f.enemy.system.traits.value=['fiend'];f.roll.instances=[{type:'spirit',persistent:false,total:10}];f.params.rollOptions.add('origin:trait:fiend');
  const ability={id:'scar',uuid:actor.uuid+'.Item.scar',actor,type:'action',sourceId:SPIRITUAL_SCAR_SOURCE,flags:{},system:{slug:'spiritual-scar',actionType:{value:'reaction'},frequency:{max:1,per:'day',value:1}},
   async update(changes,options={}){if(Hooks.call('preUpdateItem',this,changes,options,f.user.id)===false)return;if(ability.mode==='veto')return;apply(this,changes);Hooks.call('updateItem',this,changes,options,f.user.id);return this}};
@@ -38,6 +40,45 @@ async function fixture(){
  }
  return {...f,actor,token,ability,combatant,provider,calls,run,Hooks,events,createMessage:message,followup,decision:value=>decision=value,restriction:value=>restriction=value};
 }
+test('a world with no Scar records bypasses source lookup and the native action runs once',async()=>{
+ const guard=api.createSpiritualScarReceiptGuard({game:{combats:new Map()},getRollContext:()=>assert.fail('ordinary damage has no Scar receipts')});
+ const actor={uuid:'Actor.plain',flags:{}},params={damage:{},token:{uuid:'Scene.map.Token.plain',actor}};
+ let calls=0;await runDamagePipeline({actor,params,providers:[guard],apply:actual=>{calls++;assert.equal(actual,params);}});
+ assert.equal(calls,1);
+});
+
+test('disabling Scar and reloading retains a read-only exact-source guard with no new uses',async()=>{
+ const f=await fixture();await f.run();f.provider.unregister();f.game.world.id='disabled';f.actor.items.delete(f.ability.id);f.game.combats.clear();
+ const reloaded=api.createSpiritualScarReceiptGuard({game:f.game,getRollContext:roll=>roll===f.roll?f.source:null});
+ assert.deepEqual(Object.keys(reloaded),['assertDamageOpen']);
+ let offers=0,native=0;
+ const apply=(params=f.params)=>runDamagePipeline({actor:f.actor,params,providers:[{beforeDamage:()=>{offers++;}},reloaded],apply:()=>++native});
+ await assert.rejects(apply(),isUnappliedDamageError);assert.equal(offers,0);assert.equal(native,0);assert.equal(f.calls.uses,1);
+ f.source.rollIndex=1;await apply();f.source.rollIndex=0;
+ await apply({...f.params,damage:{...f.roll}});
+ assert.equal(native,2);assert.equal(offers,2);assert.equal(f.events.size,0);assert.equal(f.calls.uses,1);
+});
+
+test('a read-only Scar reload also recognizes surviving legacy claims and allows a proven refund',async()=>{
+ const f=await fixture();await f.run();f.provider.unregister();delete f.actor.flags[M].spiritualScarApplications;
+ const readOnly=api.createSpiritualScarReceiptGuard({game:f.game,getRollContext:()=>f.source});
+ assert.throws(()=>readOnly.assertDamageOpen(f.actor,f.params),isUnappliedDamageError);
+ f.combatant.flags[M].spiritualScarClaims[0].status='refunded';
+ assert.doesNotThrow(()=>readOnly.assertDamageOpen(f.actor,f.params));assert.equal(f.events.size,0);
+});
+
+test('a paid Scar damage card cannot apply twice after the item, encounter or fiend departs',async()=>{
+ for(const change of [()=>{},f=>{f.actor.items.delete(f.ability.id);},f=>{f.game.combats.clear();f.scene.tokens.delete(f.enemyToken.id);f.token.object=null;}]){
+  const f=await fixture();await f.run();change(f);await assert.rejects(f.run(),/重复/);
+  assert.equal(f.calls.native,1);assert.equal(f.calls.uses,1);assert.equal(f.calls.followups.length,1);
+  const cold=api.createSpiritualScarProvider({game:f.game,fromUuid:f.fromUuid,getRollContext:()=>f.source});
+  assert.throws(()=>cold.assertDamageOpen(f.actor,f.params),/重复/);
+  f.source.rollIndex=1;assert.equal(cold.needsDamage(f.actor,f.params),false);cold.assertDamageOpen(f.actor,f.params);f.source.rollIndex=0;
+  const other={...f.message,id:'other-damage'};f.game.messages.set(other.id,other);f.source.messageId=other.id;
+  await f.run();assert.equal(f.calls.native,2);assert.equal(f.calls.uses,1);
+ }
+});
+
 test('one private damage scope pays original daily Use and one reaction, then follows actual Scar prevention',async()=>{
  const f=await fixture();assert.equal(await f.run(),'native-return');assert.equal(f.calls.uses,1);assert.equal(f.calls.native,1);assert.equal(f.calls.followups.length,1);assert.equal(f.ability.system.frequency.value,0);assert.equal(f.combatant.flags['pf2e-reaction'].state,false);assert.equal(f.combatant.flags[M].reactionBudget.entries.length,1);assert.equal(f.actor.attributes.resistances.length,0);assert.equal(f.actor.rollOptions.all['spiritual-scar'],undefined);
 });
@@ -58,6 +99,10 @@ test('native damage leaving HP damage does not trigger Will',async()=>{const f=a
 for(const[name,options]of[
  ['immunity',{applications:[{category:'immunity',type:'Spirit',adjustment:-10}]}],['another resistance',{applications:[{category:'resistance',type:'All Damage',adjustment:-10,ignored:false}]}],['redirected resistance',{applications:[{category:'resistance',type:'Spirit from Fiends',adjustment:-10,ignored:false,redirect:'Fire'}]}],['future persistent damage',{persistent:[{type:'spirit',formula:'1d6'}]}]
 ])test(`zero damage from ${name} is not an automatic Scar follow-up`,async()=>{const f=await fixture();await f.run(options);assert.equal(f.calls.followups.length,0);assert.equal(f.calls.uses,1)});
+test('an uncertain Scar damage application stays closed when a new native call arrives',async()=>{
+ const f=await fixture();await assert.rejects(f.run({emit:false}));await assert.rejects(f.run(),/重复/);
+ assert.equal(f.calls.native,1);assert.equal(f.calls.uses,1);
+});
 test('missing native IWR observation or unique damage receipt leaves paid use uncertain and cannot replay',async()=>{
  for(const options of [{emit:false},{card:false}]){const f=await fixture();await assert.rejects(f.run(options));assert.equal(f.calls.followups.length,0);assert.equal(f.ability.system.frequency.value,0);assert.equal(f.combatant.flags['pf2e-reaction'].state,false);assert.equal(f.actor.attributes.resistances.length,0);}
 });
@@ -79,6 +124,7 @@ test('an altered automatic Use marker cannot publish a default-public card befor
 test('failure before original Use begins releases only the proven unattempted reservation',async()=>{
  const f=await fixture(),update=f.combatant.update;f.combatant.update=async changes=>{const result=await update(changes);if(changes['flags.pf2e-reaction.state']===false)f.actor.canAct=false;return result};
  await assert.rejects(f.run());assert.equal(f.calls.uses,0);assert.equal(f.ability.system.frequency.value,1);assert.equal(f.combatant.flags['pf2e-reaction'].state,true);assert.equal(f.combatant.flags[M].spiritualScarClaims[0].status,'refunded');assert.equal(f.combatant.flags[M].reactionBudget.entries.length,0);
+ assert.equal(Object.values(f.actor.flags[M].spiritualScarApplications).length,0);assert.doesNotThrow(()=>f.provider.assertDamageOpen(f.actor,f.params));
 });
 test('pre-Use cancellation does not restore a reaction now spent by another exact entry',async()=>{
  const f=await fixture(),update=f.combatant.update;f.combatant.update=async changes=>{const result=await update(changes);if(changes['flags.pf2e-reaction.state']===false){f.actor.canAct=false;f.combatant.flags[M].reactionBudget.entries.push({type:'reaction',cost:1,slug:'other',msgId:'other-use'})}return result};

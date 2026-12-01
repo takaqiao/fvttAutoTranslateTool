@@ -6,7 +6,7 @@ import {MODULE_ID as ID} from '../scripts/rules.mjs';
 import {Predicate, adjustments as nativeAdjustments, degree as nativeDegree} from './knowledge-pf2e-860-fixture.mjs';
 
 function patch(doc,changes){for(const[path,value]of Object.entries(changes)){const parts=path.split('.');let at=doc;for(const key of parts.slice(0,-1))at=at[key]??={};at[parts.at(-1)]=structuredClone(value);}}
-function fixture({reaction='squawk',cancel=false,settled=false,change}={}){
+function fixture({reaction='squawk',cancel=false,settled=false,change,reviewTargets,choose}={}){
  const gm={id:'gm',isGM:true,active:true},player={id:'player',active:true},users=Object.assign(new Map([[gm.id,gm],[player.id,player]]),{activeGM:gm}),messages=new Map();
  const game={user:gm,users,messages,actors:new Map(),scenes:new Map(),modules:new Map(),time:{worldTime:100}},counts={dice:0,callbacks:0,finalCards:0,pipelinePublications:0},summaries=[];
  const actor={id:'hero',uuid:'Actor.hero',type:'character',items:new Map(),flags:{},system:{details:{languages:{value:['common']}}},testUserPermission:()=>true,hasCondition:()=>false,getCondition:()=>null,getStatistic:()=>({roll(){throw Error('GM rolled')},check:{domains:['diplomacy']}}),async update(changes){patch(this,changes)}};
@@ -22,7 +22,7 @@ function fixture({reaction='squawk',cancel=false,settled=false,change}={}){
  const documents=new Map([actor,origin,...targets,...targets.map(t=>t.actor)].map(doc=>[doc.uuid,doc]));
  const reactions=createReactionChecks({game,fromUuid:async uuid=>documents.get(uuid),choose:async request=>request.choices.some(c=>c.value==='squawk')?reaction:'visible'});
  const roll={_evaluated:true,total:21,dice:[{faces:20,total:12}],options:{degreeOfSuccess:0,totalModifier:9},termOptions:{},toJSON(){return {class:'CheckRoll',formula:'1d20 + 9',total:this.total,evaluated:true,terms:[{class:'Die',faces:20,options:{...this.termOptions,...this.display?{dsnRole:'d20',dsnRoleManaged:true}:{}},results:[{result:this.dice[0].total,active:true,...this.display?{indexThrow:0}:{}}]}],options:structuredClone(this.options)}},async render(){return '<p>12 + 9 = 21</p>'}};
- const provider=createSocialAutomation({game,runNative:async(ctx,request)=>{
+ const provider=createSocialAutomation({game,reviewTargets,choose,runNative:async(ctx,request)=>{
   assert.equal(ctx.user,player);assert.equal(request.targetUuid,undefined);assert.equal(request.dc.value,40);assert.equal(Object.hasOwn(request.dc,'statistic'),false);assert.equal(Object.hasOwn(request.dc,'slug'),false);
   const context={actor,token:origin,type:'skill-check',domains:['diplomacy'],dc:request.dc,options:new Set(request.options),createMessage:false};
   const data={author:player.id,speaker:{actor:actor.id,scene:scene.id,token:origin.id},rolls:[],flags:{pf2e:{context:{type:'skill-check',dc:request.dc,options:[...context.options],domains:['diplomacy'],dosAdjustments:{},outcome:'criticalFailure',unadjustedOutcome:'criticalFailure'}}}};
@@ -39,6 +39,61 @@ function fixture({reaction='squawk',cancel=false,settled=false,change}={}){
 }
 async function setup(options,callback){const config=globalThis.CONFIG,Chat=globalThis.ChatMessage;try{globalThis.CONFIG={Canvas:{polygonBackends:{sound:{testCollision:()=>false}}}};const f=fixture(options);globalThis.ChatMessage={getSpeaker:()=>({actor:f.actor.id}),create:async (data,options)=>{f.summaryOptions=options;f.summaries.push(data);return {id:'summary',...data}}};await callback(f)}finally{globalThis.CONFIG=config;globalThis.ChatMessage=Chat}}
 const socialEffects=actor=>[...actor.items.values()].filter(item=>item.flags?.[ID]?.kind==='social-alarm-immunity');
+
+test('GM corrects wall and language exclusions before the original owner rolls once against multiple DCs',()=>setup({reviewTargets:async rows=>{
+ assert.deepEqual(rows.map(row=>row.barriers),[[],['墙体阻挡'],['目标未记录本次语言']]);
+ return rows.filter((_,index)=>index!==1).map(row=>row.token.uuid);
+}},async f=>{
+ const origin=f.game.scenes.get('scene').tokens.get('origin');
+ origin.object.checkCollision=point=>point===f.targets[1].object.center;
+ f.targets[2].actor.system.details.languages.value=[];
+ f.targets[3].actor.isImmuneTo=()=>true;
+ await f.run();
+ assert.equal(f.counts.dice,1);
+ assert.deepEqual(f.targets.map(target=>target.actor.fear),[3,3,2,3]);
+ assert.deepEqual(f.targets.map(target=>socialEffects(target.actor).length),[1,0,1,0]);
+ assert.deepEqual(f.summaries[0].whisper,['gm']);
+ assert.equal(f.summaries[0].flags[ID].socialAlarm.skipped.length,2);
+}));
+test('closing GM review spends no roll or immunity even when every target is excluded by sound',()=>setup({reviewTargets:async rows=>{
+ assert.equal(rows.length,4);
+ assert.ok(rows.every(row=>row.barriers.includes('声音阻挡')));
+ return null;
+}},async f=>{
+ globalThis.CONFIG.Canvas.polygonBackends.sound.testCollision=()=>true;
+ assert.match(await f.run(),/取消/);
+ assert.equal(f.counts.dice,0);assert.equal(f.actor.flags[ID]?.socialUses,undefined);
+ assert.deepEqual(f.targets.map(t=>socialEffects(t.actor).length),[0,0,0,0]);
+}));
+test('closing the language choice cancels the use before any roll or immunity',()=>{
+ const asked=[];
+ return setup({choose:async request=>{asked.push([request.title,request.prompt]);return null;}},async f=>{
+  f.actor.system.details.languages.value=['common','draconic'];
+  assert.deepEqual(await f.run(),{status:'cancelled',result:'已取消无需惊慌。'});
+  assert.deepEqual(asked,[['无需惊慌','本次使用的语言']]);
+  assert.equal(f.counts.dice,0);assert.equal(f.actor.flags[ID]?.socialUses,undefined);
+  assert.deepEqual(f.targets.map(t=>socialEffects(t.actor).length),[0,0,0,0]);
+ });
+});
+
+test('the local GM form keeps the suggested recipients when submitted unchanged',()=>setup({},async f=>{
+ const old=globalThis.foundry;let shown=0;
+ try{
+  f.targets[3].actor.system.details.languages.value=[];
+  f.targets[3].name='<hidden>';
+  globalThis.foundry={applications:{api:{DialogV2:{async wait(dialog){
+   shown++;
+   assert.match(dialog.content,/&lt;hidden&gt;（目标未记录本次语言）/);
+   assert.doesNotMatch(dialog.content,/<hidden>/);
+   const checked=Array.from(dialog.content.matchAll(/value="(\d+)" checked/g),match=>({value:match[1]}));
+   assert.deepEqual(checked.map(input=>input.value),['0','1','2']);
+   return dialog.buttons[0].callback(null,{form:{querySelectorAll:()=>checked}});
+  }}}}};
+  await f.run();
+  assert.equal(shown,1);assert.equal(f.counts.dice,1);
+  assert.deepEqual(f.targets.map(t=>socialEffects(t.actor).length),[1,1,1,0]);
+ }finally{globalThis.foundry=old;}
+}));
 
 test('real GM-paid Squawk pipeline settles shared Alarm once and converts only raw critical failures',()=>setup({},async f=>{
  assert.match(await f.run(),/已完成/);assert.deepEqual(f.summaryOptions,{notify:false,scroll:false});assert.deepEqual(f.counts,{dice:1,callbacks:1,finalCards:1,pipelinePublications:0});

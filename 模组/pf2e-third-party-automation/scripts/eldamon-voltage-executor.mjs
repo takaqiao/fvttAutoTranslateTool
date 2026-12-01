@@ -6,6 +6,7 @@ import {withDamageMessageTarget} from './damage-message-targets.mjs';
 import {createVoltageContinuationIndex,canReadVoltageMessage} from './eldamon-voltage-continuations.mjs';
 import {manualDamageRoll as rollNativeDamageManually,manualDamagePrivacy as nativeDamagePrivacy} from './manual-native-roll.mjs';
 import {beforeNativeRoll} from './native-owner-operations.mjs';
+import {UserFacingError,failedReply,replyError} from './errors.mjs';
 
 const values=c=>Array.from(c?.values?.()??c??[]),prefix=`${ID}:voltage:`,outcomes={criticalSuccess:0,success:0.5,failure:1,criticalFailure:2};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -14,9 +15,10 @@ const binding=a=>({actorUuid:a.actorUuid,nonce:a.nonce,messageUuid:a.messageUuid
 
 /** Native interactions belong to the clicking owner. The GM only claims and
  * settles durable phases; observing an attack never rolls or applies damage. */
-export function createEldamonVoltageProvider({game,fromUuid,observe,onRefresh,getRollContext,DamageRoll=globalThis.CONFIG?.Dice?.rolls?.find(C=>C.name==='DamageRoll'),manualDamageRoll=rollNativeDamageManually,manualDamagePrivacy=nativeDamagePrivacy,convertRoll=convertSiphonRoll,selectChoice=showNativeChoice,onError=console.error}={}){
+export function createEldamonVoltageProvider({game,fromUuid,observe,onRefresh,getRollContext,DamageRoll=globalThis.CONFIG?.Dice?.rolls?.find(C=>C?.name==='DamageRoll'),manualDamageRoll=rollNativeDamageManually,manualDamagePrivacy=nativeDamagePrivacy,convertRoll=convertSiphonRoll,selectChoice=showNativeChoice,onError=console.error}={}){
  const index=createVoltageContinuationIndex({game}),ledger=createVoltageLedger({game,fromUuid,onRefresh,getSaveCandidates:index.saves}),applications=new Map(),views=new Map(),continuing=new Set();let socket,registered=false,rollHooks=globalThis.Hooks;
  const activeActors={refresh:index.refresh,register:index.register,values:index.actors};
+ const damageAvailable=typeof DamageRoll==='function'&&typeof DamageRoll.prototype?.toMessage==='function'&&typeof DamageRoll.prototype?.alter==='function';
  const active=()=>game.user?.id===game.users.activeGM?.id;
  async function notifyCard(actorUuid,nonce){
   const actor=await fromUuid(actorUuid);activeActors.refresh(actor);const a=actor?.flags?.[ID]?.voltage?.activations?.[nonce];if(!a)return;
@@ -26,16 +28,17 @@ export function createEldamonVoltageProvider({game,fromUuid,observe,onRefresh,ge
  }
  async function coordinate(method,payload,user){
   if(method==='trigger')return trigger(payload,user);
+  if(method==='finishManualDamage'&&damageAvailable)throw new UserFacingError('伤害掷骰可以正常使用，请在反击卡上掷伤害。');
   try{return await ledger[method](payload,user)}
   finally{if(payload.nonce)await notifyCard(payload.actorUuid,payload.nonce).catch(onError)}
  }
  async function request(method,payload){
   if(active())return coordinate(method,payload,game.user);
   if(!socket||!game.users.activeGM)throw Error('高电压需要套接字模块及在线的当前主持人。');
-  const r=await socket.executeAsUser(`voltage:${method}`,game.users.activeGM.id,payload);if(!r?.ok)throw Error(r?.error??'高电压结算器没有响应，请核对原活动后再继续。');return r.value;
+  const r=await socket.executeAsUser(`voltage:${method}`,game.users.activeGM.id,payload);if(!r?.ok)throw replyError(r,'高电压结算器没有响应，请核对原活动后再继续。');return r.value;
  }
  async function trigger(payload,user){
-  if(payload.kind!=='attack'&&payload.confirmed!==true)throw Error('请声明本次实际触碰或未知金属武器命中。');
+  if(payload.kind!=='attack'&&payload.confirmed!==true)throw new UserFacingError('请声明本次实际触碰或未知金属武器命中。');
   const result=await ledger.claim({...payload,nativeInteraction:true},user);await notifyCard(payload.actorUuid,payload.nonce).catch(onError);return result;
  }
  async function abort(payload,status){await request('abortNative',{...payload,status}).catch(onError)}
@@ -48,7 +51,7 @@ export function createEldamonVoltageProvider({game,fromUuid,observe,onRefresh,ge
    if(game.user!==user||game.users.get(user?.id)!==user||!user.active||game.users.activeGM!==gm||game.users.get(gm?.id)!==gm||!gm.active||!gm.isGM)throw Error('高电压原操作者或主GM已交接；结果未确认，不会自动重投。');
    const current=actor?.flags?.[ID]?.voltage?.activations?.[a.nonce],receipt=actor?.flags?.[ID]?.metapower?.receipts?.[a.nonce],proof=message?.flags?.[ID]?.metapowerUse;
    if(!actor||!item||item.actor!==actor||actor.items.get(item.id)!==item||sourceUuid(item)!==HIGH_VOLTAGE_SOURCE||[actor,targetActor].some(doc=>!doc||!doc.isToken&&game.actors.get(doc.id)!==doc)||!currentVoltageToken(origin)||origin.actor!==actor||game.scenes.get(origin.parent?.id)!==origin.parent||!currentVoltageToken(target)||target.parent!==origin.parent||target.actor!==targetActor||targetActor.uuid!==a.trigger.targetActorUuid)throw Error('高电压原角色、能力或绑定Token已改变；结果未确认，不会自动重投。');
-   if(roller?.testUserPermission(user,'OWNER')!==true||game.messages.get(message?.id)!==message||message.uuid!==a.messageUuid||proof?.nonce!==a.nonce||proof.actorUuid!==actor.uuid||proof.itemUuid!==item.uuid||message.flags?.pf2e?.origin?.uuid!==item.uuid||message.flags.pf2e.origin.actor!==actor.uuid||message.speaker?.actor!==actor.id||`Scene.${message.speaker?.scene}.Token.${message.speaker?.token}`!==origin.uuid||(message.author?.id??message.user?.id??message.user)!==a.userId||receipt?.status!=='committed'||receipt.nonce!==a.nonce||receipt.userId!==a.userId||receipt.actorUuid!==actor.uuid||receipt.itemUuid!==item.uuid||receipt.messageUuid!==message.uuid||receipt.sourceUuid!==HIGH_VOLTAGE_SOURCE)throw Error('高电压原活动、费用或拥有者权限已改变；结果未确认，不会自动重投。');
+   if(roller?.testUserPermission(user,'OWNER')!==true||game.messages.get(message?.id)!==message||message.uuid!==a.messageUuid||proof?.nonce!==a.nonce||proof.actorUuid!==actor.uuid||proof.itemUuid!==item.uuid||message.flags?.pf2e?.origin?.uuid!==item.uuid||message.flags.pf2e.origin.actor!==actor.uuid||message.speaker?.actor!==actor.id||`Scene.${message.speaker?.scene}.Token.${message.speaker?.token}`!==origin.uuid||(message.author?.id??message.user?.id??message.user)!==a.userId||receipt?.status!=='committed'||receipt.nonce!==a.nonce||receipt.userId!==a.userId||receipt.actorUuid!==actor.uuid||receipt.itemUuid!==item.uuid||receipt.messageUuid!==message.uuid||receipt.sourceUuid!==HIGH_VOLTAGE_SOURCE)throw new UserFacingError('高电压的活动、消耗或拥有者权限已改变；结果未确认，不会自动重骰。');
    if(current?.status!=='claimed'||current.native?.phase!==phase||current.native?.[kind]?.id!==payload.operationId||current.native[kind].userId!==user.id||input(current)!==expected)throw Error('高电压本次操作认领已改变；结果未确认，不会自动重投。');
    if(kind==='damage'&&(!save||game.messages.get(save.id)!==save||save.uuid!==a.native.save.messageUuid||JSON.stringify({pf:save.flags?.pf2e,rolls:save.rolls?.map(r=>r.toJSON?.()??{total:r.total,evaluated:r._evaluated})})!==saveEvidence))throw Error('高电压绑定原生豁免已改变；结果未确认，不会自动重投。');
   };
@@ -67,6 +70,7 @@ export function createEldamonVoltageProvider({game,fromUuid,observe,onRefresh,ge
   }catch(error){await abort(payload,'uncertain');throw error}
  }
  async function rollDamage(activation){
+  if(!damageAvailable)throw new UserFacingError('读不到伤害掷骰，请 GM 按保留的豁免手动结算本次反击。');
   const started={user:game.user,gm:game.users.activeGM},payload={...binding(activation),operationId:random()},a=await request('beginRoll',payload);
   try{
    const {item,assertLive}=await nativeScope(a,payload,'rolling-damage',started);if(typeof DamageRoll!=='function')throw Error('原生伤害掷骰不可用。');
@@ -141,8 +145,8 @@ export function createEldamonVoltageProvider({game,fromUuid,observe,onRefresh,ge
   const origin=await fromUuid(a.originUuid),selected=values(game.user.targets).map(t=>t.document??t);
   let targetUuid=selectedUuid??(selected.length===1?selected[0].uuid:null);
   if(!targetUuid){const choices=values(origin?.parent?.tokens).filter(t=>currentVoltageToken(t)&&t.actor.uuid!==a.actorUuid).map((t,i)=>({value:t.uuid,label:publicTargetName(t,{game})+`（${i+1}）`}));
-   if(!choices.length)throw Error('当前场景没有可声明触碰的其他生物。');
-   targetUuid=await selectChoice({title:'选择实际触碰高电压使用者的生物',choices});}
+   if(!choices.length)throw new UserFacingError('当前场景没有可声明触碰的其他生物。');
+   targetUuid=await selectChoice({title:'高电压',prompt:'选择实际触碰高电压使用者的生物',choices});}
   if(!targetUuid)return null;
   return request('trigger',{...binding(a),targetUuid,kind:'touch',confirmed:true});
  }
@@ -155,7 +159,7 @@ export function createEldamonVoltageProvider({game,fromUuid,observe,onRefresh,ge
  async function confirmAttack(a,metal=false,selectedUuid){
   let attackUuid=selectedUuid;
   if(!attackUuid){const candidates=index.attacks(a).filter(m=>nativeHit(m,a));if(!candidates.length)throw Error('没有当前可读取、绑定本角色的真实原生近战命中。');
-   attackUuid=await selectChoice({title:metal?'选择本次金属武器命中':'选择本次原生近战命中',choices:candidates.map((m,i)=>({value:m.uuid,label:`原生近战命中（${i+1}）`}))});}
+   attackUuid=await selectChoice({title:'高电压',prompt:metal?'选择本次金属武器命中':'选择本次近战命中',choices:candidates.map((m,i)=>({value:m.uuid,label:`近战命中（${i+1}）`}))});}
   if(!attackUuid)return null;
   const message=await fromUuid(attackUuid);if(!nativeHit(message,a))throw Error('本次命中记录不可读取，或不是本活动绑定的原生近战命中。');
   return request('trigger',{...binding(a),attackUuid,kind:metal?'metal-hit':'attack',...(metal?{confirmed:true}:{})});
@@ -164,34 +168,46 @@ export function createEldamonVoltageProvider({game,fromUuid,observe,onRefresh,ge
  const targetOf=a=>tokenFor(a.trigger?.targetUuid);
  const owner=actor=>actor?.testUserPermission?.(game.user,'OWNER')===true;
  const statusText=a=>a.expiryReason==='no-encounter'?`当前没有已开始的遭遇，反击窗口请由主持人裁定；${a.refreshSuppressed?'本次未刷新威能':'已即时刷新威能'}。`:
-  a.status==='armed'?'已就绪；实际触发后选择一次反击。':a.status==='claimed'?({'awaiting-save':'等待绑定目标的原生反射豁免。','awaiting-damage':'豁免已记录；可先英雄点重掷，再由施法者点击投掷伤害。','awaiting-application':'伤害已发布；请在原生伤害卡对绑定目标按全额应用。','rolling-save':'原生豁免处理中，请勿重复操作。','rolling-damage':'伤害投掷处理中，请勿重复操作。',applying:'伤害应用处理中，请勿重复操作。'}[a.native?.phase]??'等待主持人核对原始记录，请勿重新操作。'):
-  a.status==='done'?'已按原生伤害回执结算。':a.status==='uncertain'?'结果不确定；等待主持人核对原记录，请勿重复操作。':a.status==='cancelled'?'已取消，本次触发已消耗。':'已到期。';
+  a.status==='armed'?'已就绪；实际触发后选择一次反击。':a.status==='claimed'?({'awaiting-save':'等目标进行反射豁免。','awaiting-damage':'豁免已记录；可以先消耗英雄点重骰。保留大成功则无伤害结束，其余结果由施法者掷伤害。','awaiting-application':'伤害已掷出；请在伤害卡上对目标按全额应用。','rolling-save':'豁免处理中，请勿重复操作。','rolling-damage':'伤害投掷处理中，请勿重复操作。',applying:'伤害应用处理中，请勿重复操作。'}[a.native?.phase]??'待 GM 确认，请勿重新操作。'):
+  a.status==='done'?(a.result?.manual?'GM 已按原豁免手工结算本次反击。':a.result?.amount===0?'已保留大成功，零伤害；本次反击已消耗。':'已按伤害结果结算。'):a.status==='uncertain'?'结果不确定，待 GM 确认，请勿重复操作。':a.status==='cancelled'?'已取消，本次触发已消耗。':'已到期。';
  function describe(entry,message){
   const {actor,activation:a}=entry,target=targetOf(a),sourceOwner=owner(actor),targetOwner=!!target&&target.actor?.uuid===a.trigger?.targetActorUuid&&owner(target.actor);
   if(!sourceOwner&&!targetOwner)return null;
   const item=actor.items?.get(a.itemUuid?.split('.').at(-1)),origin=tokenFor(a.originUuid),original=game.messages.get(a.messageUuid?.split('.').at(-1)),changed=original?.uuid!==a.messageUuid||!currentVoltageToken(origin)||origin.actor?.uuid!==a.actorUuid||sourceUuid(item)!==HIGH_VOLTAGE_SOURCE||!!a.trigger&&(!currentVoltageToken(target)||target.actor?.uuid!==a.trigger.targetActorUuid);
-  const actions=[];
-  if(changed)return {...binding(a),status:a.status,phase:a.native?.phase??null,label:'高电压原来源或目标已改变，等待主持人核对原活动。',actions};
+  const actions=[];let label=statusText(a);
+  if(changed)return {...binding(a),status:a.status,phase:a.native?.phase??null,label:'高电压的来源或目标已改变，待 GM 确认。',actions};
   if(a.status==='armed'&&sourceOwner){
-   if(message&&nativeHit(message,a))actions.push({action:'hit',label:'高电压反击',attackUuid:message.uuid},{action:'metal-hit',label:'金属武器命中反击',attackUuid:message.uuid});
-   else if(!message||message.uuid===a.messageUuid){if(index.attacks(a).some(m=>nativeHit(m,a)))actions.push({action:'hit',label:'选择原生命中反击'},{action:'metal-hit',label:'选择金属武器命中反击'});actions.push({action:'touch',label:'声明实际触碰反击'});}
+   if(message&&nativeHit(message,a))actions.push({action:'hit',label:'声明本次相邻、无武装或金属近战命中，触发反击',attackUuid:message.uuid});
+   else if(!message||message.uuid===a.messageUuid){if(index.attacks(a).some(m=>nativeHit(m,a)))actions.push({action:'hit',label:'选择相邻、无武装或金属近战命中'});actions.push({action:'touch',label:'声明实际触碰反击'});}
   }
-  if(a.status==='claimed'&&a.native?.phase==='awaiting-save'&&targetOwner)actions.push({action:'save',label:'绑定目标：原生反射豁免'});
-  if(a.status==='claimed'&&a.native?.phase==='awaiting-damage'&&sourceOwner)actions.push({action:'damage',label:'投掷原生伤害'});
-  return {...binding(a),status:a.status,phase:a.native?.phase??null,label:`${sourceOwner?item?.name??'高电压':'高电压'}：${statusText(a)}`,actions};
+  if(a.status==='claimed'&&a.native?.phase==='awaiting-save'&&targetOwner)actions.push({action:'save',label:'目标：反射豁免'});
+  if(a.status==='claimed'&&a.native?.phase==='awaiting-damage'){
+   const saved=game.messages.get(a.native.save?.messageUuid?.split('.').at(-1));
+   const candidates=saved?[saved]:index.saves(a).filter(m=>m.flags.pf2e.context?.isReroll&&m.flags.pf2e.context.options?.includes('check:reroll'));
+   const kept=candidates.length===1&&canReadVoltageMessage(candidates[0],game.user)?candidates[0]:null;
+   if(kept?.flags.pf2e.context.outcome==='criticalSuccess'){
+    if(targetOwner)actions.push({action:'keep-zero',label:'保留大成功，零伤害结束反击',saveUuid:kept.uuid});
+   }else if(!damageAvailable){
+    label=`伤害掷骰不可用。请按保留的豁免手动结算 ${a.level+1}d6 电击${a.snapshot?.siphon?.applies?'及虹吸调整':''}。`;
+    if(active())actions.push({action:'manual-damage',label:'GM 已手工结算本次反击'});
+   }else if(sourceOwner)actions.push({action:'damage',label:'掷伤害'});
+  }
+  return {...binding(a),status:a.status,phase:a.native?.phase??null,label:`${sourceOwner?item?.name??'高电压':'高电压'}：${label}`,actions};
  }
  function getContinuations(actorOrUuid){return index.forActor(typeof actorOrUuid==='string'?actorOrUuid:actorOrUuid?.uuid).map(e=>describe(e)).filter(Boolean)}
  async function continueActivity(input={}){
-  if(!input.nonce){const choices=getContinuations(input.actorUuid).flatMap(entry=>entry.actions.map(action=>({...entry,activityLabel:entry.label,...action})));if(!choices.length)throw Error('当前角色没有可继续的高电压步骤。');
-   const choice=await selectChoice({title:'继续本次高电压',choices:choices.map((c,i)=>({value:String(i),label:c.activityLabel+' · '+c.label}))});if(choice===null||choice===undefined)return null;input=choices[Number(choice)];if(!input)return null;}
+  if(!input.nonce){const choices=getContinuations(input.actorUuid).flatMap(entry=>entry.actions.map(action=>({...entry,activityLabel:entry.label,...action})));if(!choices.length)throw new UserFacingError('当前角色没有可继续的高电压步骤。');
+   const choice=await selectChoice({title:'高电压',prompt:'继续本次高电压',choices:choices.map((c,i)=>({value:String(i),label:c.activityLabel+' · '+c.label}))});if(choice===null||choice===undefined)return null;input=choices[Number(choice)];if(!input)return null;}
   const actor=await fromUuid(input.actorUuid),a=actor?.flags?.[ID]?.voltage?.activations?.[input.nonce];
   if(!a||input.messageUuid&&input.messageUuid!==a.messageUuid)throw Error('原高电压活动已改变，不能继续此入口。');
-  const available=describe({actor,activation:a});if(!available?.actions.some(c=>c.action===input.action))throw Error('本步骤已结束、处理中或结果不确定；请核对原活动，不要重新执行。');
+  const available=describe({actor,activation:a});if(!available?.actions.some(c=>c.action===(input.action==='metal-hit'?'hit':input.action)))throw new UserFacingError('这一步已结束、正在处理或结果不确定，待 GM 确认，不要重新执行。');
   const key=a.actorUuid+':'+a.nonce;if(continuing.has(key))return null;continuing.add(key);
   try{
    if(input.action==='hit'||input.action==='metal-hit')return await confirmAttack(a,input.action==='metal-hit',input.attackUuid);
    if(input.action==='touch')return await confirmTouch(a,input.targetUuid);
    if(input.action==='save')return await rollSave(a);
+   if(input.action==='keep-zero')return await request('keepZero',{...binding(a),saveUuid:input.saveUuid??available.actions.find(c=>c.action==='keep-zero').saveUuid});
+   if(input.action==='manual-damage')return await request('finishManualDamage',{...binding(a),confirmed:true});
    if(input.action==='damage')return await rollDamage(a);
   }finally{continuing.delete(key);refreshViews(a.actorUuid)}
  }
@@ -221,9 +237,9 @@ export function createEldamonVoltageProvider({game,fromUuid,observe,onRefresh,ge
  function closeSheet(app){for(const [root,view]of views)if(view.app===app||!view.app&&view.actor===(app.actor??app.document))views.delete(root)}
  function register({Hooks,socket:api}={}){
   if(registered)return;registered=true;socket=api;rollHooks=Hooks;activeActors.register(Hooks);
-  for(const method of ['channel','refreshActivity','trigger','beginSave','finishSave','beginRoll','finishRoll','beginDamage','finishDamage','abortNative'])socket.register(`voltage:${method}`,async function(payload){try{return {ok:true,value:await coordinate(method,payload,game.users.get(this.socketdata.userId))}}catch(error){return {ok:false,error:error.message}}});
+  for(const method of ['channel','refreshActivity','trigger','beginSave','finishSave','keepZero','finishManualDamage','beginRoll','finishRoll','beginDamage','finishDamage','abortNative'])socket.register(`voltage:${method}`,async function(payload){try{return {ok:true,value:await coordinate(method,payload,game.users.get(this.socketdata.userId))}}catch(error){return failedReply(error)}});
   const sweep=()=>{if(!active())return;return Promise.all(activeActors.values().map(actor=>{const nonce=actor.flags?.[ID]?.voltage?.activeNonce;return nonce?ledger.expire({actorUuid:actor.uuid},game.user).then(()=>notifyCard(actor.uuid,nonce)).catch(onError):null}))};
-  Hooks.on('createChatMessage',capture);
+  Hooks.on('createChatMessage',(message,...args)=>{capture(message,...args);if(message.flags?.pf2e?.context?.isReroll)for(const e of index.forCard(message))refreshViews(e.actor.uuid)});
   Hooks.on('updateActor',actor=>refreshViews(actor.uuid));
   Hooks.on('deleteChatMessage',message=>{for(const actorUuid of new Set(index.forCard(message).map(entry=>entry.actor.uuid)))refreshViews(actorUuid)});
   const refreshToken=token=>{for(const entry of index.forToken(token.uuid))refreshViews(entry.actor.uuid)};

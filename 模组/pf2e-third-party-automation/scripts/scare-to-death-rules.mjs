@@ -57,44 +57,24 @@ export function assertScareTokens(origin,target){
   nativeToken(origin.actor?.getActiveTokens?.(true,true)?.[0])?.uuid!==origin.uuid||nativeToken(target.actor?.getActiveTokens?.(true,true)?.[0])?.uuid!==target.uuid)throw Error('肝胆俱裂的原生来源或目标 Token 不匹配。');
 }
 
-/** Test the two token-specific native detection sources independently. Do not
- * consult combined GM visibility, which includes unrelated vision sources. */
-export function scareSensePair(origin,target,{canvas=globalThis.canvas,CONFIG=globalThis.CONFIG}={}){
- const visibility=canvas?.visibility,modes=CONFIG?.Canvas?.detectionModes;
- if(!visibility?._createVisibilityTestConfig||!modes||origin?.parent!==target?.parent)throw Error('无法确定肝胆俱裂双方的原生感知。');
+/** Positive hearing establishes perception. Walls, hidden subjects and special
+ * senses do not establish lack of perception for this particular observer. */
+export function scareSensePair(origin,target,{CONFIG=globalThis.CONFIG}={}){
  function detect(observer,subject){
-  const token=observer?.object;
-  if(!token||!subject?.object||subject.hidden||observer.actor?.isDead||observer.actor?.hasCondition?.('unconscious'))return {senses:false,hears:false};
-  function hearing(){
-   if(observer.actor?.hasCondition?.('deafened')||!subject.actor?.emitsSound||subject.actor?.hasCondition?.('undetected','unnoticed'))return false;
-   const range=observer.parent.flags?.pf2e?.hearingRange??Infinity,distance=token.distanceTo?.(subject.object);
-   if(!Number.isFinite(distance)||distance>range)return false;
-   const backend=CONFIG.Canvas.polygonBackends?.sound,level=observer.parent.levels?.get(observer._source?.level??observer.level);
-   if(!backend?.testCollision||!level)throw Error('无法确认本场景层级的原生声音传播。');
-   return !backend.testCollision({...token.center,elevation:observer.elevation??0},{...subject.object.center,elevation:subject.elevation??0},{type:'sound',mode:'any',level});
-  }
-  // Without token vision, core deliberately omits NPC detection modes. Sight
-  // simulation is off, but actual blindness, invisible subjects and scene
-  // walls still apply; ordinary hearing is not removed by that UI setting.
-  if(observer.parent.tokenVision===false){
-   const hears=hearing(),hidden=['invisible','hidden','undetected','unnoticed'].some(c=>subject.actor?.hasCondition?.(c));
-   const sees=observer.actor?.canSee!==false&&!observer.actor?.hasCondition?.('blinded')&&!hidden&&typeof token.checkCollision==='function'&&!token.checkCollision(subject.object.center,{origin:token.center,type:'sight',mode:'any'});
-   return {senses:hears||sees,hears};
-  }
-  const temporary=!token.vision,source=token.vision??token._createSharedFogVisionSource?.();
-  if(!source)throw Error('缺少本次 Token 的独立感知源。');
-  try{
-   if(temporary){Object.assign(source.blinded,token._getVisionBlindedStates());source.initialize(token._getVisionSourceData());}
-   const detected=[];
-   for(const [id,mode]of Object.entries(observer.detectionModes??{})){
-    if(!mode?.enabled||typeof modes[id]?.testVisibility!=='function')continue;
-    if(id==='hearing'&&observer.actor?.hasCondition?.('deafened'))continue;
-    const config=visibility._createVisibilityTestConfig([subject.object.center],{object:subject.object,tolerance:2});
-    if(modes[id].testVisibility(source,mode,config)===true)detected.push(id);
-   }
-   const hears=detected.includes('hearing')||!Object.hasOwn(observer.detectionModes??{},'hearing')&&hearing();
-   return {senses:detected.length>0||hears,hears};
-  }finally{if(temporary)source.destroy();}
+  if(observer.actor?.isDead||observer.actor?.hasCondition?.('unconscious'))return {senses:false,hears:false};
+  if(observer.actor?.hasCondition?.('deafened'))return {senses:null,hears:false};
+  const object=observer.object,scene=observer.parent;
+  if(!object||!subject.object||subject.parent!==scene||subject.hidden||subject.actor?.hasCondition?.('undetected','unnoticed'))return {senses:null,hears:null};
+  const distance=object.distanceTo?.(subject.object),range=scene.flags?.pf2e?.hearingRange??Infinity;
+  if(!Number.isFinite(distance)||typeof subject.actor?.emitsSound!=='boolean')return {senses:null,hears:null};
+  if(distance>range||!subject.actor.emitsSound)return {senses:null,hears:false};
+  const sound=CONFIG?.Canvas?.polygonBackends?.sound,level=scene.levels?.get(observer.level?.id??observer.level);
+  if(!sound?.testCollision||!level)return {senses:null,hears:null};
+  let blocked;
+  try{blocked=sound.testCollision({...object.center,elevation:observer.elevation??0},{...subject.object.center,elevation:subject.elevation??0},{type:'sound',mode:'any',level});}
+  catch{return {senses:null,hears:null};}
+  if(typeof blocked!=='boolean')return {senses:null,hears:null};
+  return {senses:blocked?null:true,hears:!blocked};
  }
  const forward=detect(origin,target),reverse=detect(target,origin);
  return {originSensesTarget:forward.senses,targetSensesOrigin:reverse.senses,targetHearsOrigin:reverse.hears};

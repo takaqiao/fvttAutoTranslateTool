@@ -15,6 +15,12 @@ test('active actor index seeds once including synthetic actors and never rescans
  assert.deepEqual(index.values(),[f.active,f.synthetic,f.idle]);f.active.active=false;f.hooks.get('updateItem')({actor:f.active},{});
  assert.deepEqual(index.values(),[f.synthetic,f.idle]);
 });
+test('an HP update refreshes each current dependent with one Token actor lookup',()=>{
+ const f=fixture(),index=createActorStateIndex({game:f.game,matches:a=>a.active});index.register(f.Hooks);
+ const reads=[0,0];f.active.getDependentTokens=()=>[f.active,f.synthetic].map((actor,i)=>({get actor(){reads[i]++;return actor}}));
+ f.synthetic.active=false;f.hooks.get('updateActor')(f.active,{'system.attributes.hp.value':1});
+ assert.deepEqual(index.values(),[f.active]);assert.deepEqual(reads,[1,1]);
+});
 test('token movement does not inspect actor state, while deletion and actor reassignment update membership',()=>{
  assert.equal(typeof createActorStateIndex,'function');const f=fixture();let reads=0;const index=createActorStateIndex({game:f.game,matches:a=>{reads++;return a.active}});index.register(f.Hooks);reads=0;
  f.hooks.get('updateToken')({actor:f.synthetic},{x:100,y:100});assert.equal(reads,0);

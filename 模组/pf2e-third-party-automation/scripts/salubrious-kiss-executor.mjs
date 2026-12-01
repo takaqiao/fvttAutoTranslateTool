@@ -5,15 +5,14 @@ import {treatmentOutcome,kissState} from './salubrious-kiss-rules.mjs';
 import {identityKeys,sameClaim,claimOf,marker,outcomes,contextFor,assertSource,assertPatient,assertClaimPrivacy,fail} from './salubrious-kiss-context.mjs';
 import {manualDamageRoll as rollManualDamage,manualDamagePrivacy} from './manual-native-roll.mjs';
 import {beforeNativeRoll} from './native-owner-operations.mjs';
+import {TreatmentAudienceHandoff} from './salubrious-kiss-check-scope.mjs';
+import {failedReply,replyError} from './errors.mjs';
 const proof=(claim,kind)=>({kind,...Object.fromEntries(identityKeys.map(k=>[k,claim[k]])),...claim.privacy?{privacy:structuredClone(claim.privacy)}:{}});
 const author=m=>m.author?.id??m.author??m.user?.id??m.user;
 const dataRoll=r=>typeof r==='string'?JSON.parse(r):r;
 const evaluated=r=>Number.isFinite(r?.total)&&(r._evaluated===true||r.evaluated===true);
 const checkMarker=claim=>marker('check',claim);
 const skip='skip-handling-message';
-// Only a local executor can enroll an exact, opaque exploration claim. Socket
-// payload fields and public booleans cannot select this native automatic path.
-const automaticTreatments=new WeakMap();
 
 export function validateSalubriousCard({game,message,claim,damage=false,stored=true,decorated=true}){
  const pf=message?.flags?.pf2e,c=pf?.context,r=dataRoll(message?.rolls?.[0]),degree=outcomes.indexOf(c?.outcome),p=message?.flags?.[MODULE_ID]?.salubriousKiss;
@@ -30,10 +29,9 @@ export function validateSalubriousCard({game,message,claim,damage=false,stored=t
 /** Use the prepared Occultism Statistic and native DamageRoll. Numeric-DC
  * Statistic legitimately keeps context.target null; exact patient is separately
  * persisted in this module's proof, never invented as a native target context. */
-export async function rollSalubriousTreatment({game,actor,item,token,target,claim,Hooks=globalThis.Hooks,checkScope,createMessage=data=>globalThis.ChatMessage.create(data),DamageRoll,manualDamageRoll=rollManualDamage,assertLive=()=>{}}={}){
- const targetActor=target.actor,owner=game.user,assertAutomatic=automaticTreatments.get(claim),automatic=!!assertAutomatic;
- const live=()=>{assertAutomatic?.();assertLive();assertSource({game,actor,item,token,user:owner,privacy:claim.privacy});assertPatient({game,actor,token,target,user:owner});assertClaimPrivacy({game,claim,token,item,target,user:owner});if(game.user!==owner||target.actor!==targetActor)throw fail('原拥有者或患者绑定已改变');};
- assertAutomatic?.();
+export async function rollSalubriousTreatment({game,actor,item,token,target,claim,Hooks=globalThis.Hooks,checkScope,createMessage=data=>globalThis.ChatMessage.create(data),DamageRoll,manualDamageRoll=rollManualDamage,assertLive=()=>{},onCard=()=>{}}={}){
+ const targetActor=target.actor,owner=game.user;
+ const live=()=>{assertLive();assertSource({game,actor,item,token,user:owner,privacy:claim.privacy});assertPatient({game,actor,token,target,user:owner});assertClaimPrivacy({game,claim,token,item,target,user:owner});if(game.user!==owner||target.actor!==targetActor)throw fail('原拥有者或患者绑定已改变');};
  assertLive();
  assertSource({game,actor,item,token,user:game.user,privacy:claim.privacy});assertPatient({game,actor,token,target,user:game.users.get(claim.userId)});
  assertClaimPrivacy({game,claim,token,item,target,user:game.user});
@@ -49,7 +47,7 @@ export async function rollSalubriousTreatment({game,actor,item,token,target,clai
    const key=JSON.stringify(data);if(fingerprint&&fingerprint!==key)throw fail('同一次检定出现多个不同最终草稿');fingerprint=key;draft=data;
   }catch(error){callbackError=error;throw error}
  };
-  const roll=await beforeNativeRoll({Hooks,marker:checkMarker(claim),showDialog:!automatic,commit:async()=>{},assertLive:live,native:()=>checkScope.run({actor,item,token,claim},()=>native.roll({token,item,action:'treat-wounds',dc:{value:claim.dc,visible:true},traits:['exploration','healing','manipulate','vitality'],skipDialog:automatic,event:null,messageMode:claim.privacy?.mode??'public',createMessage:false,
+  const roll=await beforeNativeRoll({Hooks,marker:checkMarker(claim),showDialog:true,commit:async()=>{},assertLive:live,native:()=>checkScope.run({actor,item,token,claim},()=>native.roll({token,item,action:'treat-wounds',dc:{value:claim.dc,visible:true},traits:['exploration','healing','manipulate','vitality'],skipDialog:false,event:null,messageMode:claim.privacy?.mode??'public',createMessage:false,
   extraRollOptions:['action:treat-wounds',checkMarker(claim),'item:trait:healing','item:trait:vitality'],callback}))});
  if(callbackError)throw callbackError;if(!roll||!draft)throw fail('原生医疗取消或没有最终草稿');
  assertSource({game,actor,item,token,user:game.user,privacy:claim.privacy});assertPatient({game,actor,token,target,user:game.users.get(claim.userId)});
@@ -57,11 +55,12 @@ export async function rollSalubriousTreatment({game,actor,item,token,target,clai
  assertLive();
  draft.flags.pf2e.context.options=[...new Set([...draft.flags.pf2e.context.options,skip])];draft.flags.pf2e.suppressDamageButtons=true;
  draft.flags[MODULE_ID]={...draft.flags[MODULE_ID],salubriousKiss:proof(claim,'check')};
- const check=await createMessage(draft),degree=validateSalubriousCard({game,message:check,claim});
+ const check=await createMessage(draft);if(check?.id)onCard('checkId',check.id);
+ const degree=validateSalubriousCard({game,message:check,claim});
  const outcome=treatmentOutcome({degree,tier:claim.tier});if(!outcome.formula)return {check,damage:null,degree};
  DamageRoll??=game.pf2e?.DamageRoll??globalThis.CONFIG?.Dice?.rolls?.find(cls=>cls.name==='DamageRoll');if(typeof DamageRoll!=='function')throw fail('原生DamageRoll类不可用');
  live();
- const mode=claim.privacy?.mode??'public',rawDamage=new DamageRoll(outcome.formula),damageRoll=automatic?await rawDamage.evaluate({allowInteractive:mode!=='blind'}):await manualDamageRoll({game,roll:rawDamage,messageMode:mode,assertLive:live});
+ const mode=claim.privacy?.mode??'public',rawDamage=new DamageRoll(outcome.formula),damageRoll=await manualDamageRoll({game,roll:rawDamage,messageMode:mode,assertLive:live});
  live();
  if(!damageRoll)throw fail('已取消本次医疗伤害投骰');
  const selected=manualDamagePrivacy(damageRoll);if(selected?.messageMode!==undefined&&selected.messageMode!==mode)throw fail('原生窗口改变了本次固定医疗受众，尚未发布伤害');
@@ -69,22 +68,13 @@ export async function rollSalubriousTreatment({game,actor,item,token,target,clai
  assertClaimPrivacy({game,claim,token,item,target,user:game.user});
  const flags=structuredClone(check.flags);flags.pf2e.origin={...flags.pf2e.origin,messageId:check.id};flags.pf2e.context.options.push(marker('damage',claim));flags[MODULE_ID].salubriousKiss=proof(claim,'damage');
  const damage=await createMessage({author:claim.userId,speaker:structuredClone(check.speaker),flavor:outcome.kind==='healing'?'仙露三吻：医疗恢复':'仙露三吻：医疗大失败',...salubriousPrivacyData(claim),flags,rolls:[damageRoll.toJSON()]});
+ if(damage?.id)onCard('damageId',damage.id);
  validateSalubriousCard({game,message:damage,claim,damage:true});return {check,damage,degree};
 }
 
-export function createSalubriousExecutor({game,fromUuid=globalThis.fromUuid,Hooks=globalThis.Hooks,checkScope,createMessage,DamageRoll,manualDamageRoll=rollManualDamage,authorizeDamage,hpPools,isExplorationContext=()=>false,timeoutMs=60000}={}){
+export function createSalubriousExecutor({game,fromUuid=globalThis.fromUuid,Hooks=globalThis.Hooks,checkScope,createMessage,DamageRoll,manualDamageRoll=rollManualDamage,authorizeDamage,hpPools,timeoutMs=60000}={}){
  let socket;const tasks=new Map(),writes=new SerialActions();
  const requireGM=user=>{if(!user?.active||!user.isGM||game.users.get(user.id)!==user||game.users.activeGM!==user)throw fail('请求者不是当前主GM');};
- function explorationGuard(claim,scope){
-  if(scope===undefined)return null;
-  const activity=scope?.activity,ctx=scope?.ctx;
-  const validate=()=>{
-   requireGM(game.user);
-   if(!activity||!isExplorationContext(ctx,activity.id)||activity.id!==claim.nonce||activity.actorUUID!==claim.actorUuid||activity.patientUUIDs?.length!==1||activity.patientUUIDs[0]!==claim.targetActorUuid||activity.startedAt!==claim.startedAt||activity.providerId!=='refocus'||activity.options?.threePecks!==true||activity.source?.type!=='coordinator'||activity.source.manual||game.user.id!==claim.userId||game.time.worldTime!==activity.endsAt||game.combat?.started)throw fail('缺少本次已确认的私有探索恢复上下文');
-   ctx.validate();
-  };
-  validate();return validate;
- }
  function waitFor(read,event,match){const first=read();if(first)return Promise.resolve(first);if(!Hooks?.on)throw fail('来源文档尚未同步');return new Promise((resolve,reject)=>{let id,timer,done=false;const finish=(error,value)=>{if(done)return;done=true;clearTimeout(timer);Hooks.off(event,id);error?reject(error):resolve(value)};const check=()=>{try{const v=read();if(v)finish(null,v)}catch(e){finish(e)}};id=Hooks.on(event,(...args)=>{if(match(...args))check()});timer=setTimeout(()=>finish(fail('准确文档同步超时')),timeoutMs);check()})}
  const card=id=>{if(typeof id!=='string'||!id)throw fail('没有准确原生卡ID');return waitFor(()=>game.messages.get(id),'createChatMessage',m=>m.id===id)};
  async function ownerReply(context,claim,invoke){
@@ -96,6 +86,7 @@ export function createSalubriousExecutor({game,fromUuid=globalThis.fromUuid,Hook
    const current=claimOf(actor,claim.nonce);if(!sameClaim(current,claim)||current.state!=='rolling')throw fail('原医疗认领已改变');
    const records=(actor.flags?.[MODULE_ID]?.salubriousKissExecutions??[]).filter(record=>record.nonce===claim.nonce);
    if(records.length>1||records[0]?.state==='uncertain')throw fail('原拥有者执行结果未确认，不能重掷');
+   if(records[0]?.state==='manual'&&records[0].result?.manualReason==='audience')return {manualReason:'audience'};
    return records[0]?.state==='done'?structuredClone(records[0].result):null;
   };
   let resolveSaved,rejectSaved;
@@ -103,7 +94,7 @@ export function createSalubriousExecutor({game,fromUuid=globalThis.fromUuid,Hook
   const inspect=()=>{try{const result=read();if(result)resolveSaved(result)}catch(error){rejectSaved(error)}};
   for(const event of ['updateActor','updateUser','userConnected','deleteActor','deleteItem','deleteChatMessage'])registrations.push([event,Hooks.on(event,inspect)]);
   const reply=Promise.resolve().then(invoke).then(async response=>{
-   if(!response?.ok)throw fail(response?.error??'原拥有者未确认');
+   if(!response?.ok)throw replyError(response,'原拥有者未确认',fail);
    // Only completed native work starts the document-sync deadline. Time spent
    // choosing modifiers in the original owner's window has no UI deadline.
    return waitFor(read,'updateActor',changed=>changed===actor);
@@ -111,11 +102,10 @@ export function createSalubriousExecutor({game,fromUuid=globalThis.fromUuid,Hook
   inspect();
   try{return await Promise.race([saved,reply])}finally{for(const [event,id]of registrations)Hooks.off(event,id)}
  }
- async function ownerRoll(payload,requester,explorationScope){
+ async function ownerRoll(payload,requester){
   requireGM(requester);const actor=await fromUuid(payload?.actorUuid);if(!actor)throw fail('原角色不存在');
   const read=()=>{requireGM(requester);return claimOf(actor,payload.nonce)},claim=await waitFor(()=>{const c=read();return c&&c.state!=='choosing'?c:null},'updateActor',a=>a===actor);
   const context=await contextFor({game,fromUuid,claim});if(game.user!==context.user)throw fail('本客户端不是原医疗拥有者');
-  const assertExploration=explorationGuard(claim,explorationScope);
   if(claim.state!=='rolling')throw fail('医疗已开始或状态不允许重复');
   const key=actor.uuid+':'+claim.nonce;if(tasks.has(key))return tasks.get(key);
   const promise=(async()=>{
@@ -125,26 +115,36 @@ export function createSalubriousExecutor({game,fromUuid=globalThis.fromUuid,Hook
     if(JSON.stringify(actor.flags?.[MODULE_ID]?.salubriousKissExecutions?.find(r=>r.nonce===claim.nonce))!==JSON.stringify(next))throw fail('原拥有者执行记录没有持久保存');
    });
    await write('started');
-   const assertLive=()=>{assertExploration?.();requireGM(requester);if(game.user!==context.user||!sameClaim(read(),claim)||read().state!=='rolling')throw fail('投骰期间拥有者或认领已改变');};
+   const published={};
+   const assertLive=()=>{requireGM(requester);if(game.user!==context.user||!sameClaim(read(),claim)||read().state!=='rolling')throw fail('投骰期间拥有者或认领已改变');};
    try{assertLive();
-    if(assertExploration)automaticTreatments.set(claim,assertExploration);
-    const output=await rollSalubriousTreatment({game,...context,claim,Hooks,checkScope,createMessage,DamageRoll,manualDamageRoll,assertLive});assertLive();
+    const output=await rollSalubriousTreatment({game,...context,claim,Hooks,checkScope,createMessage,DamageRoll,manualDamageRoll,assertLive,onCard:(key,id)=>{published[key]=id}});assertLive();
     const result={checkId:output.check.id,damageId:output.damage?.id??null};await write('done',result);return result;
-   }catch(error){await write('uncertain').catch(()=>{});throw error}finally{automaticTreatments.delete(claim)}
+   }catch(error){
+    if(error instanceof TreatmentAudienceHandoff&&!published.checkId){const result={manualReason:'audience'};await write('manual',result);return result}
+    await write('uncertain',published.checkId?published:undefined).catch(()=>{});
+    if(published.checkId)globalThis.ui?.notifications?.warn?.('再聚能已完成，仙露三吻的神秘检定已经掷过。检定卡、治疗免疫和已应用的结果待 GM 确认，不要再掷骰或应用。');
+    throw error;
+   }
   })();tasks.set(key,promise);promise.finally(()=>{if(tasks.get(key)===promise)tasks.delete(key)}).catch(()=>{});return promise;
  }
- async function roll(claim,explorationScope){
-  requireGM(game.user);const assertExploration=explorationGuard(claim,explorationScope),context=await contextFor({game,fromUuid,claim}),{actor,user}=context;assertExploration?.();if(!sameClaim(claimOf(actor,claim.nonce),claim)||claimOf(actor,claim.nonce).state!=='rolling')throw fail('GM医疗认领未持久保存');
+ async function roll(claim){
+  requireGM(game.user);const context=await contextFor({game,fromUuid,claim}),{actor,user}=context;if(!sameClaim(claimOf(actor,claim.nonce),claim)||claimOf(actor,claim.nonce).state!=='rolling')throw fail('GM医疗认领未持久保存');
   const payload={actorUuid:actor.uuid,nonce:claim.nonce};let result;
-  if(game.user===user)result=await ownerRoll(payload,game.user,explorationScope);else{if(!socket?.executeAsUser)throw fail('缺少原拥有者通讯');result=await ownerReply(context,claim,()=>socket.executeAsUser('salubrious-kiss:roll',user.id,payload));}
-  assertExploration?.();
+  if(game.user===user)result=await ownerRoll(payload,game.user);else{if(!socket?.executeAsUser)throw fail('缺少原拥有者通讯');result=await ownerReply(context,claim,()=>socket.executeAsUser('salubrious-kiss:roll',user.id,payload));}
+  if(result.manualReason==='audience'){
+   requireGM(game.user);
+   const records=(actor.flags?.[MODULE_ID]?.salubriousKissExecutions??[]).filter(record=>record.nonce===claim.nonce);
+   if(records.length!==1||records[0].state!=='manual'||records[0].result?.manualReason!=='audience'||records[0].result.checkId||records[0].result.damageId)throw fail('缺少原操作者未开骰的交接回执');
+   return {manualReason:'audience'};
+  }
   requireGM(game.user);const check=await card(result.checkId),degree=validateSalubriousCard({game,message:check,claim});
   if(result.degree!==undefined&&degree!==result.degree)throw fail('GM收到的成功度不一致');if(degree!==1){const damage=await card(result.damageId);validateSalubriousCard({game,message:damage,claim,damage:true});if(damage.flags.pf2e.origin.messageId!==check.id)throw fail('医疗伤害未关联原检定')}else if(result.damageId)throw fail('医疗失败不应有伤害卡');
-  requireGM(game.user);await contextFor({game,fromUuid,claim});assertExploration?.();if(!sameClaim(claimOf(actor,claim.nonce),claim)||claimOf(actor,claim.nonce).state!=='rolling')throw fail('拥有者执行期间GM医疗认领已改变');return {...result,degree};
+  requireGM(game.user);await contextFor({game,fromUuid,claim});if(!sameClaim(claimOf(actor,claim.nonce),claim)||claimOf(actor,claim.nonce).state!=='rolling')throw fail('拥有者执行期间GM医疗认领已改变');return {...result,degree};
  }
- async function apply(claim,result,explorationScope){
+ async function apply(claim,result){
   if(typeof authorizeDamage!=='function')throw fail('缺少私有原生应用权限接口');
-  requireGM(game.user);const assertExploration=explorationGuard(claim,explorationScope),live=()=>{requireGM(game.user);assertExploration?.();};
+  requireGM(game.user);const live=()=>requireGM(game.user);
   const {actor,item,token,target}=await contextFor({game,fromUuid,claim,allowImmune:true}),saved=claimOf(actor,claim.nonce),check=await card(result.checkId),damage=await card(result.damageId);live();
   if(!sameClaim(saved,claim)||saved.state!=='applying'||['checkId','damageId'].some(k=>saved.result?.[k]!==result?.[k])||kissState(target.actor).pending?.nonce!==claim.nonce||kissState(target.actor).pending.actorUuid!==actor.uuid)throw fail('没有本次准确应用认领');
   const degree=validateSalubriousCard({game,message:check,claim});validateSalubriousCard({game,message:damage,claim,damage:true});
@@ -163,7 +163,7 @@ export function createSalubriousExecutor({game,fromUuid=globalThis.fromUuid,Hook
   const params={damage:degree===0?dice.alter(1,0):-dice.total,token:target,item,skipIWR:degree!==0,final:false,shieldBlockRequest:false,outcome:outcomes[degree],rollOptions:new Set([...opts.filter(o=>!/^(?:self|target)(?::|$)/.test(o)),...originOptions,...recipient.getSelfRollOptions(),source,application])};
   await writes.run(actor.uuid,async()=>{live();const current=claimOf(actor,claim.nonce);if(!sameClaim(current,claim)||current.state!=='applying'||current.application)throw fail('该次治疗应用已经开始，不能重复');const claims=structuredClone(kissState(actor).claims),application={userId:game.user.id,damageId:damage.id,targetUuid:target.uuid,state:'started'};claims.find(c=>c.nonce===claim.nonce).application=application;await actor.update({[`flags.${MODULE_ID}.salubriousKiss.claims`]:claims});live();const saved=claimOf(actor,claim.nonce);if(!sameClaim(saved,claim)||saved.state!=='applying'||JSON.stringify(saved.application)!==JSON.stringify(application))throw fail('治疗应用记录没有持久保存');});live();
   if(!Hooks?.on||!Hooks.off)throw fail('无法观察原生应用回执');const captured=new Set();let error,hook;
-  const revoke=await authorizeDamage({reactor:actor,actor:recipient,item,token,target,check,message:damage,claim,params,...explorationScope?{explorationScope}:{}});
+  const revoke=await authorizeDamage({reactor:actor,actor:recipient,item,token,target,check,message:damage,claim,params});
   if(typeof revoke!=='function')throw fail('私有应用权限没有返回释放接口');
   try{
   live();
@@ -179,6 +179,6 @@ export function createSalubriousExecutor({game,fromUuid=globalThis.fromUuid,Hook
   try{live();}catch(error){error.salubriousReceipt=completed;throw error}return completed;}
   finally{if(hook!==undefined)Hooks.off('createChatMessage',hook);revoke();}
  }
- function register({socket:api}={}){if(socket&&socket!==api)throw fail('通讯重复注册');socket=api;socket?.register('salubrious-kiss:roll',async function(payload){try{return {ok:true,value:await ownerRoll(payload,game.users.get(this.socketdata?.userId))}}catch(error){return {ok:false,error:String(error.message??error)}}})}
+ function register({socket:api}={}){if(socket&&socket!==api)throw fail('通讯重复注册');socket=api;socket?.register('salubrious-kiss:roll',async function(payload){try{return {ok:true,value:await ownerRoll(payload,game.users.get(this.socketdata?.userId))}}catch(error){return failedReply(error)}})}
  return {roll,apply,ownerRoll,register};
 }

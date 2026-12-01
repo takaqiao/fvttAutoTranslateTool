@@ -1,8 +1,10 @@
-import {getSourceId,isActiveGM,resolveMessageTargets,publicTargetName} from './native-context.mjs';
+import {getSourceId,isActiveGM,publicTargetName} from './native-context.mjs';
 import {MODULE_ID} from './rules.mjs';
 import {SerialActions,requireOwner} from './runtime.mjs';
 import {BOB2_AUTOMATION_WORLDS} from './world-gates.mjs';
 import {isActualUseMessage} from './usage-events.mjs';
+import {requireReactionPermitted} from './reaction-restriction.mjs';
+import {UserFacingError} from './errors.mjs';
 
 export const BOB2_RULE_SOURCES=Object.freeze({
  blood:'Compendium.pf2e.feat-effects.Item.52owimBcCQNBuNfM',
@@ -35,6 +37,31 @@ const own=item=>item?.flags?.[MODULE_ID]?.overture;
 const skills=['acrobatics','arcana','athletics','crafting','deception','diplomacy','intimidation','medicine','nature','occultism','performance','religion','society','stealth','survival','thievery'];
 const skillKeys=actor=>[...new Set([...skills,...Object.keys(actor.skills??{})])];
 const route=`${MODULE_ID}:usage:bob2:aid`;
+const escape=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+export function showOverturePreparation({candidates}){
+ const choices=rows=>rows.map(({value,label})=>`<option value="${escape(value)}">${escape(label)}</option>`).join('');
+ const single=candidates.length===1,first=candidates[0];
+ const target=single?`<p>受益人：${escape(first.label)}</p>`:`<label>受益人 <select name="target">${choices(candidates)}</select></label>`;
+ return globalThis.foundry.applications.api.DialogV2.wait({
+  window:{title:'振奋序曲'},content:`<p>选择 60 尺内愿意接受表演协助的盟友及其将要使用的技能。</p>${target}
+   <label>准备协助的技能 <select name="skill">${choices(first.skills)}</select></label>`,
+  render:(_event,dialog)=>{
+   const target=dialog.element.querySelector('select[name=target]');
+   target?.addEventListener('change',()=>{
+    const skills=candidates.find(row=>row.value===target.value).skills;
+    dialog.element.querySelector('select[name=skill]').innerHTML=choices(skills);
+   });
+  },
+  buttons:[{action:'prepare',label:'施放并准备协助',default:true,callback:(_event,button)=>({targetUuid:single?first.value:button.form.elements.target.value,skill:button.form.elements.skill.value})},{action:'cancel',label:'取消施法',callback:()=>false}],rejectClose:false,
+ });
+}
+
+function showAidDC(){
+ return globalThis.foundry.applications.api.DialogV2.prompt({window:{title:'振奋序曲 · 裁定协助 DC'},
+  content:'<label>本次协助 DC <input type="number" name="dc" value="15" step="1" required></label>',
+  ok:{label:'使用此 DC',callback:(_event,button)=>button.form.elements.dc.valueAsNumber},rejectClose:false});
+}
 
 export function buildBob2RuleLinkRepairs(original,{game}={}){
  const rules=structuredClone(original),changes=[];
@@ -44,19 +71,46 @@ export function buildBob2RuleLinkRepairs(original,{game}={}){
  for(const [index,rule]of (Array.isArray(group.baseRules)?group.baseRules:[]).entries()){
   if(rule.type!=='base'||rule.triggerType!=='postInfo'||rule.target!=='TargetEffect'||rule.value!==BOB2_RULE_SOURCES.aidEffect||!Array.isArray(rule.predicate)||!rule.predicate.includes('origin:item:aid')||rule.predicate.some(p=>p?.not===route))continue;
   const before=structuredClone(rule.predicate);rule.predicate.push({not:route});
-  changes.push({path:`5tMRJEGX3HmeZu3s.baseRules.${index}.predicate`,before,after:structuredClone(rule.predicate),reason:'序曲协助由原生表演结果授予一次收益；普通协助保留原处理。'});
+  changes.push({path:`5tMRJEGX3HmeZu3s.baseRules.${index}.predicate`,before,after:structuredClone(rule.predicate),reason:'序曲协助按表演结果给一次收益；普通协助照旧。'});
  }
  return {rules,changes};
 }
 
 /** Native Cast prepares the ally's skill; the later original Aid Use owns the
  * reaction, Performance roll and one native Aid effect. */
-export function createBob2RuleLinks({game,fromUuid=globalThis.fromUuid,choose,runNative,castEvents}){
- const queue=new SerialActions();
+export function createBob2RuleLinks({game,fromUuid=globalThis.fromUuid,choose,runNative,castEvents,reactionRestriction,choosePreparation=showOverturePreparation,chooseDC=showAidDC}){
+ const queue=new SerialActions(),castInputs=new Map(),selecting=new Set();
  const overture=item=>enabled(game)&&item?.type==='spell'&&getSourceId(item)===BOB2_RULE_SOURCES.overture;
  const prepared=actor=>values(actor?.items).filter(i=>liveEffect(i)&&getSourceId(i)===BOB2_RULE_SOURCES.overtureEffect&&own(i)?.castMessageId);
- const resolveAction=item=>overture(item)?'bob2:overture':enabled(game)&&item?.type==='action'&&getSourceId(item)===BOB2_RULE_SOURCES.aid&&prepared(item.actor).length?'bob2:aid':undefined;
+ function resolveAction(item,message){
+  if(overture(item)){
+   const flags=message?.flags?.[MODULE_ID];
+   return !message||flags?.nativeCast?.id&&flags.overturePreparation?'bob2:overture':undefined;
+  }
+  if(enabled(game)&&item?.type==='action'&&getSourceId(item)===BOB2_RULE_SOURCES.aid&&prepared(item.actor).length)return 'bob2:aid';
+ }
  castEvents.addMatcher(overture);
+ castEvents.addCapture('overturePreparation',item=>castInputs.get(item.uuid));
+ castEvents.addCastMiddleware(async({item,options={}},native)=>{
+  if(!overture(item)||options.consume===false||options.message===false)return native();
+  const scene=game.scenes?.current,actor=item.actor,user=game.user;
+  if(!scene||!actor?.testUserPermission(user,'OWNER')||!game.users.activeGM)return native();
+  if(selecting.has(item.uuid))throw new UserFacingError('本次序曲的准备尚未完成。');
+  const eligible=t=>t.parent===scene&&scene.tokens.get(t.id)===t&&t.actor&&t.actor.uuid!==actor.uuid&&(user.isGM||!t.hidden&&t.object?.isVisible===true);
+  const selected=values(user.targets).map(t=>t.document??t),tokens=(selected.length?selected:values(scene.tokens)).filter(eligible);
+  if(!tokens.length)return native();
+  selecting.add(item.uuid);
+  try{
+   const candidates=tokens.map((t,index)=>{const name=publicTargetName(t,{game,user});
+    return {value:t.uuid,label:name==='目标'?`目标 ${index+1}`:name,skills:skillKeys(t.actor).map(value=>({value,label:t.actor.skills?.[value]?.label??game.i18n?.localize?.(globalThis.CONFIG?.PF2E?.skills?.[value]?.label??value)??value}))};
+   });
+   const choice=await choosePreparation({candidates});if(!choice)return;
+   const target=tokens.find(t=>t.uuid===choice.targetUuid);
+   if(!target||!eligible(target)||!skillKeys(target.actor).includes(choice.skill))throw new UserFacingError('序曲受益人或技能已改变。');
+   castInputs.set(item.uuid,{targetUuid:target.uuid,targetActorUuid:target.actor.uuid,skill:choice.skill});
+   return await native();
+  }finally{castInputs.delete(item.uuid);selecting.delete(item.uuid);}
+ });
  const save=(message,record)=>message.update({[`flags.${MODULE_ID}.overtureUse`]:record});
  const load=async uuid=>{const source=await fromUuid(uuid);if(source?.type!=='effect'||!source.toObject)throw Error('无法读取序曲或协助的原生效果。');const data=source.toObject();delete data._id;data._stats={...data._stats,compendiumSource:uuid};return data;};
  function sourceContext({actor,item,message,user,action}){
@@ -64,44 +118,46 @@ export function createBob2RuleLinks({game,fromUuid=globalThis.fromUuid,choose,ru
   const origin=message?.flags?.pf2e?.origin,author=message?.author?.id??message?.user?.id??message?.user;
   const source=action==='bob2:overture'?BOB2_RULE_SOURCES.overture:action==='bob2:aid'?BOB2_RULE_SOURCES.aid:null;
   if(!source||getSourceId(item)!==source||item.actor!==actor||actor.items.get(item.id)!==item||game.messages.get(message?.id)!==message||author!==user.id||message.speaker?.actor!==actor.id||origin?.uuid!==item.uuid||origin.actor!==actor.uuid||message.isRoll||message.rolls?.length)throw Error('序曲协助需要原操作者的原始使用消息。');
-  if(action==='bob2:overture'&&!message.flags?.[MODULE_ID]?.nativeCast)throw Error('需要本次真实施法回执，展示法术卡不准备协助。');
-  if(action==='bob2:aid'&&!isActualUseMessage(message))throw Error('需要实际使用协助反应。');
+  if(action==='bob2:overture'&&!message.flags?.[MODULE_ID]?.nativeCast)throw new UserFacingError('需要本次真实施法回执，展示法术卡不准备协助。');
+  if(action==='bob2:aid'&&!isActualUseMessage(message))throw new UserFacingError('需要实际使用协助反应。');
  }
  async function executeUsage(context){
   const {actor,item,message,user,action}=context;sourceContext(context);
   return queue.run(actor.uuid,async()=>{
    sourceContext(context);const prior=message.flags?.[MODULE_ID]?.overtureUse;
    if(prior?.status==='done'||prior?.status==='cancelled')return prior.result;
-   if(prior)throw Error('此序曲活动已开始但结果未确认；请核对原卡，不会自动重试。');
+   if(prior)throw new UserFacingError('此序曲活动已开始但结果未确认；请看卡上的结果，不会自动重试。');
    const cancel=async()=>{const result='已取消；未使用序曲协助。';await save(message,{status:'cancelled',result});return result;};
    if(action==='bob2:overture'){
+    const input=message.flags?.[MODULE_ID]?.overturePreparation;
+    if(!input)return '请从施法卡手动准备本次序曲协助。';
+    const scene=game.scenes.get(message.speaker.scene),target=await fromUuid(input.targetUuid),skill=input.skill;
+    const validTarget=()=>target?.documentName==='Token'&&target.parent===scene&&scene?.tokens.get(target.id)===target&&target.actor&&target.actor.uuid===input.targetActorUuid&&target.actor.uuid!==actor.uuid&&skillKeys(target.actor).includes(skill);
+    if(!validTarget())throw new UserFacingError('序曲受益人或技能已改变，请看施法卡。');
     await castEvents.ensurePaid(context);sourceContext(context);
-    const scene=game.scenes.get(message.speaker.scene),recorded=await resolveMessageTargets(message,{fromUuid});
-    const candidates=(recorded.length?recorded:values(scene?.tokens)).filter(t=>t.parent===scene&&t.actor&&t.actor.uuid!==actor.uuid);
-    if(!candidates.length)throw Error('请选择一名接受本次序曲协助的盟友。');
-    const targetUuid=await choose({actor,user,title:'振奋序曲：选择接受协助的盟友（60尺内）',choices:candidates.map(t=>({value:t.uuid,label:publicTargetName(t,{game,user})}))});if(!targetUuid)return cancel();
-    const target=candidates.find(t=>t.uuid===targetUuid);
-    if(!target)throw Error('序曲受益人选择无效。');
-    const beneficiary=target.actor;
-    const skill=await choose({actor,user,title:'振奋序曲：准备协助盟友的哪项技能',choices:skillKeys(beneficiary).map(value=>({value,label:beneficiary.skills?.[value]?.label??game.i18n?.localize?.(globalThis.CONFIG?.PF2E?.skills?.[value]?.label??value)??value}))});if(!skill)return cancel();
-    sourceContext(context);if(scene.tokens.get(target.id)!==target||target.actor!==beneficiary||!skillKeys(beneficiary).includes(skill))throw Error('序曲受益人或技能选择已改变。');
     const data=await load(BOB2_RULE_SOURCES.overtureEffect);sourceContext(context);
+    if(!validTarget())throw new UserFacingError('序曲受益人或技能已改变，请看施法卡。');
     data.system.start={value:game.time.worldTime,initiative:game.combat?.combatant?.initiative??null};
     data.flags={...data.flags,[MODULE_ID]:{...data.flags?.[MODULE_ID],overture:{castMessageId:message.id,targetUuid:target.uuid,targetActorUuid:target.actor.uuid,skill}}};
     await save(message,{status:'preparing'});
     const old=prepared(actor);if(old.length)await actor.deleteEmbeddedDocuments('Item',old.map(i=>i.id));
     await actor.createEmbeddedDocuments('Item',[data]);
-    const result='已准备振奋序曲；盟友进行所选技能检定前，使用原生协助反应。';await save(message,{status:'done',result});return result;
+    const result='已准备振奋序曲；盟友进行所选技能检定前，使用协助反应。';await save(message,{status:'done',result});return result;
    }
-   const effects=prepared(actor);if(effects.length!==1)throw Error('没有唯一且未到期的序曲准备效果。');
+   const effects=prepared(actor);if(effects.length!==1)throw new UserFacingError('没有唯一且未到期的序曲准备效果。');
    const effect=effects[0],preparation=structuredClone(own(effect)),target=await fromUuid(preparation.targetUuid);
    const assertReady=()=>{
     sourceContext(context);
-    if(!liveEffect(effect)||actor.items.get(effect.id)!==effect||!target?.actor||target.actor.uuid!==preparation.targetActorUuid||game.scenes.get(target.parent?.id)?.tokens.get(target.id)!==target||target.parent.id!==message.speaker.scene||!skillKeys(target.actor).includes(preparation.skill)||own(effect)?.aidMessageId&&own(effect).aidMessageId!==message.id)throw Error('序曲效果、受益人或本次协助已改变。');
-   };assertReady();
-   const answer=await choose({actor,user,title:'振奋序曲：盟友即将进行所选技能检定；确认其自愿、表演适用且可以使用协助反应（DC 15）',choices:[{value:'aid',label:'使用协助反应并投表演'},{value:'cancel',label:'取消'}]});if(answer!=='aid')return cancel();assertReady();
-   const native=await runNative(context,{type:'check',nativeAction:'aid',statistic:'performance',action:'aid',itemUuid:item.uuid,sourceUuid:BOB2_RULE_SOURCES.aid,tokenUuid:`Scene.${message.speaker.scene}.Token.${message.speaker.token}`,targetUuid:target.uuid,targetActorUuid:target.actor.uuid,dc:{value:15},options:['action:aid','action:aid:performance',route]},undefined,async()=>{
-    assertReady();await effect.update({[`flags.${MODULE_ID}.overture.aidMessageId`]:message.id});await save(message,{status:'rolling'});
+    if(!liveEffect(effect)||actor.items.get(effect.id)!==effect||!target?.actor||target.actor.uuid!==preparation.targetActorUuid||game.scenes.get(target.parent?.id)?.tokens.get(target.id)!==target||target.parent.id!==message.speaker.scene||!skillKeys(target.actor).includes(preparation.skill)||own(effect)?.aidMessageId&&own(effect).aidMessageId!==message.id)throw new UserFacingError('序曲效果、受益人或本次协助已改变。');
+   };assertReady();requireReactionPermitted(actor,reactionRestriction);
+   const answer=await choose({actor,user,title:'振奋序曲',prompt:'盟友即将检定，自愿且表演适用时可使用协助反应。',choices:[{value:'aid',label:'使用协助反应（DC 15）'},{value:'custom',label:'使用协助反应，由 GM 裁定特殊 DC'},{value:'cancel',label:'保留协助反应'}]});
+   if(answer!=='aid'&&answer!=='custom')return cancel();
+   assertReady();const dc=answer==='custom'?await chooseDC():15;
+   if(dc===null||dc===false||dc===undefined)return cancel();
+   if(!Number.isSafeInteger(dc))throw new UserFacingError('协助 DC 必须是整数。');
+   assertReady();
+   const native=await runNative(context,{type:'check',nativeAction:'aid',statistic:'performance',action:'aid',itemUuid:item.uuid,sourceUuid:BOB2_RULE_SOURCES.aid,tokenUuid:`Scene.${message.speaker.scene}.Token.${message.speaker.token}`,targetUuid:target.uuid,targetActorUuid:target.actor.uuid,dc:{value:dc},options:['action:aid','action:aid:performance',route]},undefined,async()=>{
+    assertReady();requireReactionPermitted(actor,reactionRestriction);await effect.update({[`flags.${MODULE_ID}.overture.aidMessageId`]:message.id});await save(message,{status:'rolling'});
    });
    if(native?.status==='cancelled')return cancel();assertReady();
    const outcome=native?.check?.rolls?.[0]?.options?.degreeOfSuccess,rank=actor.getStatistic('performance')?.rank;

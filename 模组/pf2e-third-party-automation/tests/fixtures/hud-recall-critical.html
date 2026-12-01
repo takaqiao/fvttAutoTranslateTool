@@ -1,0 +1,76 @@
+<!-- Minimal PF2e HUD 2.57.1 fixture, unverified against a live card: templates/recall-knowledge.hbs rendered with stub data (one NPC target; die 12; Arcana +19 (critical success) and Nature +3 (failure) at DC 18; expected degree 3). flavor passed through Foundry 14.371.0 dist/database/validators.mjs cleanHTML. -->
+<div class="pf2e-hud-rk pf2e-hud-colors">
+    <h4 class="action">
+        <span class="pf2-icon larger">A</span>
+        <strong>
+            Recall Knowledge
+        </strong>
+    </h4>
+    <div class="target-dc">
+        <span data-visibility="all" data-whose="target">Target:
+            Owlbear</span>
+    </div>
+    <div class="tags">
+        <span class="tag" data-slug="concentrate" data-description="PF2E.TraitDescriptionConcentrate">
+            Concentrate
+        </span>
+        <span class="tag" data-slug="secret" data-description="PF2E.TraitDescriptionSecret">
+            Secret
+        </span>
+    </div>
+    <hr>
+    <div class="rk-skills" style="--nb-rows:4">
+        <span></span>
+        <span></span>
+        <span class="header">1st</span>
+        <span class="header">2nd</span>
+        <span class="header">3rd</span>
+        <span class="header">4th</span>
+
+        <span class="header">Skill</span>
+        <span></span>
+        <span class="header">DC 18</span>
+        <span class="header">DC 20</span>
+        <span class="header">DC 23</span>
+        <span class="header">DC 28</span>
+
+        <span class="name rank 2" data-tooltip="Expert">
+            Arcana
+        </span>
+        <u class="success " data-tooltip="Int +15&lt;br&gt;Expert +4">
+            31
+        </u>
+        <span class="success 3" data-tooltip="PF2E.Check.Result.Degree.Check.criticalSuccess">
+            <i class="fa-solid fa-check"></i><i class="fa-solid fa-check"></i>
+        </span>
+        <span class="success 3" data-tooltip="PF2E.Check.Result.Degree.Check.criticalSuccess">
+            <i class="fa-solid fa-check"></i><i class="fa-solid fa-check"></i>
+        </span>
+        <span class="success 2" data-tooltip="PF2E.Check.Result.Degree.Check.success">
+            <i class="fa-solid fa-check"></i>
+        </span>
+        <span class="success 2" data-tooltip="PF2E.Check.Result.Degree.Check.success">
+            <i class="fa-solid fa-check"></i>
+        </span>
+        <span class="name rank 2" data-tooltip="Expert">
+            Nature
+        </span>
+        <u class="success " data-tooltip="Int +-1&lt;br&gt;Expert +4">
+            15
+        </u>
+        <span class="success 1" data-tooltip="PF2E.Check.Result.Degree.Check.failure">
+            <i class="fa-solid fa-xmark-large"></i>
+        </span>
+        <span class="success 1" data-tooltip="PF2E.Check.Result.Degree.Check.failure">
+            <i class="fa-solid fa-xmark-large"></i>
+        </span>
+        <span class="success 1" data-tooltip="PF2E.Check.Result.Degree.Check.failure">
+            <i class="fa-solid fa-xmark-large"></i>
+        </span>
+        <span class="success 0" data-tooltip="PF2E.Check.Result.Degree.Check.criticalFailure">
+            <i class="fa-solid fa-xmark-large"></i><i class="fa-solid fa-xmark-large"></i>
+        </span>
+    </div>
+</div>
+
+

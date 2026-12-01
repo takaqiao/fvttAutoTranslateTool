@@ -134,15 +134,18 @@ export function createPilgrimMedia({game,canvas=globalThis.canvas,fromUuid=globa
  }
  async function clearArea(item,nonce){await end(item,'area',nonce);}
  function nativeStrike(message) {
-  const item=message?.item,actor=message?.actor,pf=message?.flags?.pf2e,context=pf?.context,roll=message?.rolls?.[0];
-  if(!ready()||!message?.id||game.messages?.get(message.id)!==message||!item||!actor||item.actor!==actor)return false;
+  const pf=message?.flags?.pf2e,context=pf?.context,roll=message?.rolls?.[0];
+  // Only an attack roll can be a branch swing; ChatMessagePF2e#item rebuilds the item on every read.
+  if(!ready()||!message?.id||game.messages?.get(message.id)!==message||message.isCheckRoll!==true||context?.type!=='attack-roll')return false;
+  const item=message.item,actor=message.actor;
+  if(!item||!actor||item.actor!==actor)return false;
   const owned=actor.items?.get(item.id);
   if(!owned||owned.actor!==actor||owned.uuid!==item.uuid||rewardKey(owned)!=='branch')return false;
   // PF2e prepares alternate usage Items outside the actor's embedded collection.
   if(owned!==item&&!values(actor.system?.actions).some(action=>[action,...action.altUsages??[]].some(usage=>usage.type==='strike'&&usage.item===item)))return false;
   // The branch scatters leaves on every swing, hit or miss.
   const degree=degrees[context?.outcome]??null;
-  return message.isCheckRoll===true&&context?.type==='attack-roll'&&pf.origin?.uuid===item.uuid&&pf.origin?.actor===actor.uuid&&degree!==null&&roll?._evaluated===true&&Number.isFinite(roll.total)&&roll.options?.degreeOfSuccess===degree;
+  return pf.origin?.uuid===item.uuid&&pf.origin?.actor===actor.uuid&&degree!==null&&roll?._evaluated===true&&Number.isFinite(roll.total)&&roll.options?.degreeOfSuccess===degree;
  }
  async function existingAttack(item) {
   const api=globalThis.triggerAnimations?.api;

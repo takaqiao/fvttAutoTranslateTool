@@ -2,7 +2,7 @@
   max-width: calc(100vw - 32px);
 }
 
-.tpa-native-choice .form-footer {
+.tpa-option-buttons .form-footer {
   flex-direction: column;
   flex-wrap: nowrap;
   align-items: stretch;
@@ -12,7 +12,7 @@
   padding: 3px;
 }
 
-.tpa-native-choice .form-footer button {
+.tpa-option-buttons .form-footer button {
   flex: 0 0 auto;
   justify-content: flex-start;
   height: auto;
@@ -23,7 +23,65 @@
   line-height: 1.4;
 }
 
-.tpa-native-choice .form-footer button span {
+.tpa-option-buttons .form-footer button span {
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.tpa-choice-list fieldset {
+  min-inline-size: 0;
+}
+
+.tpa-choice-list legend {
+  max-width: 100%;
+  white-space: normal;
+}
+
+.tpa-choice-options {
+  max-height: min(45vh, 20rem);
+  overflow-y: auto;
+}
+
+.tpa-choice-options label {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding: 0.4rem;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.tpa-choice-options label:focus-within {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+
+.message-content:has(> .tpa-counter-cast-receipt) > .third-party-usage-result {
+  display: none;
+}
+
+.application.dialog.tpa-counter-performance-setup {
+  max-height: calc(100dvh - 32px);
+}
+
+.tpa-counter-performance-setup .dialog-form,
+.tpa-counter-performance-setup .dialog-content {
+  min-height: 0;
+}
+
+.tpa-counter-performance-setup .dialog-content {
+  overflow-y: auto;
+}
+
+.tpa-counter-performance-setup .form-footer {
+  flex-flow: row nowrap;
+  flex-shrink: 0;
+}
+
+.tpa-counter-performance-setup .form-footer button {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: center;
+  text-align: center;
+  padding: 0.4rem;
 }

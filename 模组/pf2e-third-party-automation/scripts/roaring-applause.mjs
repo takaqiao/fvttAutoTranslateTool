@@ -3,7 +3,9 @@ import {createRoaringSource,reduceRoaringSource,projectRoaringConditions} from '
 import {createRoaringSaveEvidence} from './roaring-save-evidence.mjs';
 import {isActiveGM,getSourceId} from './native-context.mjs';
 import {SerialActions} from './runtime.mjs';
+import {watchActorDocuments} from './actor-state-index.mjs';
 import {ROARING_APPLAUSE_WORLDS} from './world-gates.mjs';
+import {failedReply} from './errors.mjs';
 
 const ID='pf2e-third-party-automation',KIND='roaring-applause';
 const PROOF='roaring-applause:proof',COMPLETE='roaring-applause:complete',NOTICE='roaring-applause:notice';
@@ -13,54 +15,66 @@ const canonical=v=>JSON.stringify(v,(_k,x)=>x&&typeof x==='object'&&!Array.isArr
 const same=(a,b)=>canonical(a)===canonical(b),bounded=s=>typeof s==='string'&&/^[A-Za-z0-9-]{1,80}$/.test(s);
 const author=m=>m?.author?.id??m?.user?.id??m?.user;
 const demand=(value,message)=>{if(!value)throw Error(`Roaring Applause: ${message}`)};
+const sourcePath='flags.'+ID+'.roaringApplause';
+function touchesSource(changes,path){
+ return Object.entries(changes??{}).some(([key,value])=>{
+  const field=key.replaceAll('-=','');
+  if(field===path||field.startsWith(path+'.'))return true;
+  if(!path.startsWith(field+'.'))return false;
+  return key.includes('-=')||value===null||touchesSource(value,path.slice(field.length+1));
+ });
+}
 async function hash(v){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(canonical(v)));return [...new Uint8Array(b)].map(n=>n.toString(16).padStart(2,'0')).join('');}
 const shape=item=>canonical({source:getSourceId(item),system:item.system});
 const transport=o=>({status:o.status,castNonce:o.castNonce,input:copy(o.input),receipt:copy(o.receipt),messageUuid:o.message?.uuid??null,completedWorldTime:o.completedWorldTime});
 
 /** Current public rank-3 source coordinator. No matcher, extra payment, native
  * save, Sustain completion, reaction-resource mutation or reconstructed roll. */
-export function createRoaringApplause({game,fromUuid=globalThis.fromUuid,nativeCasts,effects,saveEvidence,onError=()=>{},onManual:manualNotice=()=>{},onClap=()=>globalThis.ui?.notifications?.info?.('轰然喝彩：目标起回合需要鼓掌（操控）。请GM核对可触发的反应。'),randomId=()=>globalThis.crypto.randomUUID()}={}){
+export function createRoaringApplause({game,fromUuid=globalThis.fromUuid,nativeCasts,effects,saveEvidence,onError=()=>{},onManual:manualNotice=()=>{},onClap=()=>{},randomId=()=>globalThis.crypto.randomUUID()}={}){
  demand(nativeCasts&&effects,'native Cast and owned effect store required');
  const system=game.system,systemVersion=system?.version;
  const currentSystem=()=>game.system===system&&system?.id==='pf2e'&&typeof systemVersion==='string'&&systemVersion.length>0&&system.version===systemVersion;
 
  const scopes=new Map(),byItem=new Map(),queue=new SerialActions(),hooks=[],reported=new Set(),resume=new Set(),lastStarts=new Map();let socket,Hooks,installed=false,electedGM=null,authorityGeneration=0;
  const evidence=saveEvidence??createRoaringSaveEvidence({game,fromUuid,lookupSource,onVerified,onManual,onError,randomId});
- const allActors=()=>[...new Map([...values(game.actors),...values(game.scenes).flatMap(s=>values(s.tokens).map(t=>t.actor))].filter(Boolean).map(a=>[a.uuid,a])).values()];
- const liveActor=uuid=>allActors().find(a=>a.uuid===uuid);
- const records=()=>allActors().flatMap(actor=>(effects.list(actor)??[]).map(record=>({actor,record})));
- // UI membership only: every result is read again from the current actor.
- // This index never grants save, reaction or Sustain authority.
- const messageActors=new Map(),actorMessages=new Map();let sourceIndexReady=false;
- const invalidateSources=()=>{sourceIndexReady=false;messageActors.clear();actorMessages.clear();};
+ const actorMessages=new Map(),messageActors=new Map(),pendingActors=new Set();
+ const messageMembership={
+  keys:()=>actorMessages.keys(),
+  delete(uuid){
+   for(const message of actorMessages.get(uuid)??[]){
+    const owners=messageActors.get(message);owners.delete(uuid);if(!owners.size)messageActors.delete(message);
+   }
+   return actorMessages.delete(uuid);
+  }
+ };
  const indexedActor=uuid=>{
   const p=uuid?.split('.')??[];
   const actor=p.length===2&&p[0]==='Actor'?game.actors.get(p[1]):p.length===6&&p[0]==='Scene'&&p[2]==='Token'&&p[4]==='Actor'?game.scenes.get(p[1])?.tokens.get(p[3])?.actor:null;
   return actor?.uuid===uuid?actor:null;
  };
+ const needsLifecycle=r=>r.state.status!=='ended'||r.effects?.status!=='ended';
  function indexActor(actor){
-  if(!sourceIndexReady||!actor?.uuid)return;
-  for(const uuid of actorMessages.get(actor.uuid)??[]){const owners=messageActors.get(uuid);owners?.delete(actor.uuid);if(!owners?.size)messageActors.delete(uuid);}
-  const messages=new Set((effects.list(actor)??[]).map(r=>r.state.source.originalMessageUuid));
-  if(messages.size)actorMessages.set(actor.uuid,messages);else actorMessages.delete(actor.uuid);
-  for(const uuid of messages){const owners=messageActors.get(uuid)??new Set();owners.add(actor.uuid);messageActors.set(uuid,owners);}
+  if(!actor?.uuid||actor.pack)return;
+  const rows=effects.list(actor)??[];
+  if(rows.some(needsLifecycle))pendingActors.add(actor.uuid);else pendingActors.delete(actor.uuid);
+  messageMembership.delete(actor.uuid);
+  if(!rows.length)return;
+  const messages=new Set(rows.map(r=>r.state.source.originalMessageUuid));
+  actorMessages.set(actor.uuid,messages);
+  for(const message of messages){const owners=messageActors.get(message)??new Set();owners.add(actor.uuid);messageActors.set(message,owners);}
  }
- function indexActorUpdate(actor){
-  if(!sourceIndexReady)return;
-  indexActor(actor);
-  // Core rebuilds inherited synthetic data on a base Actor update without an
-  // additional updateActor hook for each dependent Token.
-  if(!actor?.isToken)for(const token of actor?.getDependentTokens?.({concreteOnly:true})??[])if(token.actor&&token.actor!==actor)indexActor(token.actor);
+ let documents;
+ function* records(owners=actorMessages.keys(),message){
+  for(const uuid of [...owners]){
+   const actor=indexedActor(uuid);if(!actor)continue;
+   for(const record of effects.list(actor)??[])if(!message||record.state.source.originalMessageUuid===message.uuid)yield {actor,record};
+  }
  }
  function listSources({message,actor}={}){
   if(actor)return (effects.list(actor)??[]).map(record=>({actor,record:copy(record)}));
-  if(!message)return records().map(({actor,record})=>({actor,record:copy(record)}));
-  if(!sourceIndexReady){sourceIndexReady=true;try{for(const a of allActors())indexActor(a);}catch(error){invalidateSources();throw error;}}
-  return [...(messageActors.get(message.uuid)??[])].flatMap(uuid=>{
-   const current=indexedActor(uuid);return current?(effects.list(current)??[]).filter(r=>r.state.source.originalMessageUuid===message.uuid).map(record=>({actor:current,record:copy(record)})):[];
-  });
+  return [...records(message?messageActors.get(message.uuid)??[]:actorMessages.keys(),message)].map(({actor,record})=>({actor,record:copy(record)}));
  }
- const find=nonce=>{const found=records().filter(x=>x.record.state.sourceNonce===nonce);return found.length===1?found[0]:null;};
+ const find=nonce=>{const found=[...records()].filter(x=>x.record.state.sourceNonce===nonce);return found.length===1?found[0]:null;};
  function ownContext(actor){
   const tokens=values(actor.getActiveTokens?.(false,true)).map(t=>t.document??t),token=tokens[0],sceneId=game.scenes?.current?.id??globalThis.canvas?.scene?.id;
   demand(tokens.length===1&&token?.parent?.id===sceneId,'需要场景中唯一的实际施法者Token。');
@@ -136,7 +150,7 @@ export function createRoaringApplause({game,fromUuid=globalThis.fromUuid,nativeC
    const prior=effects.get(resolved.target.actor,i.sourceNonce);
    demand(!prior||same(prior.state,state)&&same(prior.context,context),'已存在不同来源状态，不能重建。');
    const record=prior??await effects.claim({actor:resolved.target.actor,state,context});
-   indexActorUpdate(resolved.target.actor);
+   documents.refresh(resolved.target.actor);
    demand(isActiveGM(game)&&game.user.id===i.gmId&&record&&same(record.state,state)&&same(record.context,context)&&same(effects.get(resolved.target.actor,i.sourceNonce),record),'来源认领未持久保存。');
    const marker={schema:1,sourceNonce:i.sourceNonce,castNonce:p.id,targetUuid:i.targetUuid,actorUuid:i.targetActorUuid};
    demand(!message.flags?.[ID]?.roaringSource||same(message.flags[ID].roaringSource,marker),'原卡已有冲突来源标记。');
@@ -153,12 +167,18 @@ export function createRoaringApplause({game,fromUuid=globalThis.fromUuid,nativeC
   });
  }
  async function interceptCast({item:castItem,entry,options={}},next){
-  const actor=castItem.actor,user=game.user,a=assessRoaringCast({game,actor,item:castItem,entry,user,options});if(!a.handled)return next();demand(a.eligible,a.reason);
+  const actor=castItem.actor,user=game.user,a=assessRoaringCast({game,actor,item:castItem,entry,user,options});if(!a.eligible||!installed||!currentSystem()||typeof next.withOutcome!=='function'||game.modules?.get('pf2e-toolbelt')?.active!==true)return next();
   const item=a.base;demand(!byItem.has(item.uuid),'这个法术已有正在进行的施法。');
   // This scope records the table's adjudication boundary, not sensory or
   // line-of-effect evidence. Only the native source and target are authenticated.
-  const s={game,actor,item,castItem,entry,options,user,gmId:game.users.activeGM.id,sourceNonce:randomId(),stage:'preparing',facts:{status:'table-adjudicated'},itemShape:shape(item),...ownContext(actor)};
-  demand(bounded(s.sourceNonce),'来源nonce无效。');s.turn=roaringOwnTurn(s);s.dc=entry.statistic?.withRollOptions?.({item:castItem})?.dc?.value??entry.statistic?.dc?.value;demand(Number.isFinite(s.dc),'原生施法DC未知。');
+  const s={game,actor,item,castItem,entry,options,user,gmId:game.users.activeGM.id,sourceNonce:randomId(),stage:'preparing',facts:{status:'table-adjudicated'},itemShape:shape(item)};
+  try{
+   Object.assign(s,ownContext(actor));validateRoaringTarget(s);s.turn=roaringOwnTurn(s);
+   noOtherSource(s.targets[0],s.sourceNonce);immunity(s.targets[0].actor,item);
+  }catch{return next();}
+  s.dc=entry.statistic?.withRollOptions?.({item:castItem})?.dc?.value??entry.statistic?.dc?.value;
+  if(!Number.isFinite(s.dc))return next();
+  demand(bounded(s.sourceNonce),'这张卡的记录已失效，请重新使用该能力。');
   scopes.set(s.sourceNonce,s);byItem.set(item.uuid,s);
   try{
    liveScope(s,{beforePayment:true});s.fingerprint=await hash(identity(s));s.stage='casting';
@@ -173,14 +193,15 @@ export function createRoaringApplause({game,fromUuid=globalThis.fromUuid,nativeC
  }
  function lookupSource(message){
   if(!installed||game.messages.get(message?.id)!==message)return null;const m=message.flags?.[ID]?.roaringSource;if(m?.schema!==1||!bounded(m.sourceNonce))return null;
-  const actor=liveActor(m.actorUuid),r=actor&&effects.get(actor,m.sourceNonce),s=r?.state,scope=s?.source;
+  const actor=indexedActor(m.actorUuid),r=actor&&effects.get(actor,m.sourceNonce),s=r?.state,scope=s?.source;
   if(!s||!['awaiting-save','active'].includes(s.status)||r.context.gmId!==game.users.activeGM?.id||scope.originalMessageUuid!==message.uuid||scope.castNonce!==m.castNonce||scope.targetTokenUuid!==m.targetUuid||scope.targetActorUuid!==actor.uuid||message.flags?.[ID]?.nativeCast?.id!==scope.castNonce||message.flags.pf2e?.origin?.uuid!==scope.itemUuid||author(message)!==r.context.userId)return null;
   return {sourceNonce:s.sourceNonce,castNonce:scope.castNonce,originalMessageUuid:message.uuid,casterActorUuid:scope.casterActorUuid,casterTokenUuid:scope.casterTokenUuid,entryUuid:scope.entryUuid,itemUuid:scope.itemUuid,targetUuid:scope.targetTokenUuid,targetActorUuid:scope.targetActorUuid,rank:3,dc:r.context.dc,status:s.status,gmId:r.context.gmId};
  }
  function observation(state){
-  const d=state.timing.deadline,combat=game.combats?.get(d.combatId),turns=values(combat?.turns),c=turns.find(c=>c.id===d.combatantId),actor=liveActor(d.actorUuid),token=values(game.scenes).flatMap(s=>values(s.tokens)).find(t=>t.uuid===d.tokenUuid);
+  const d=state.timing.deadline,combat=game.combats?.get(d.combatId),turns=values(combat?.turns),c=turns.find(c=>c.id===d.combatantId),actor=indexedActor(d.actorUuid);
+  const parts=d.tokenUuid.split('.'),token=parts.length===4&&parts[0]==='Scene'&&parts[2]==='Token'?game.scenes.get(parts[1])?.tokens.get(parts[3]):null;
   const worldTime=game.time.worldTime;
-  if(!combat?.started||!c||!actor||c.actor!==actor||c.token!==token||token?.actor!==actor||!Number.isInteger(combat.round)||combat.round<1||!Number.isInteger(combat.turn)||!turns[combat.turn])return {worldTime,turn:null};
+  if(!combat?.started||!c||!actor||c.actor!==actor||c.token!==token||token?.uuid!==d.tokenUuid||token.actor!==actor||!Number.isInteger(combat.round)||combat.round<1||!Number.isInteger(combat.turn)||!turns[combat.turn])return {worldTime,turn:null};
   const matching=values(game.combats).filter(c=>c.started).flatMap(c=>values(c.turns).filter(t=>t.token?.uuid===token.uuid));
   if(matching.length!==1||matching[0]!==c)return {worldTime,turn:null};
   const ended=turns.map(c=>c.flags?.pf2e?.roundOfLastTurnEnd).filter(Number.isInteger);
@@ -233,7 +254,7 @@ export function createRoaringApplause({game,fromUuid=globalThis.fromUuid,nativeC
   return queue.run(actor.uuid,async()=>{
    const generation=authorityGeneration;
    async function applyStep(step){
-   demand(isActiveGM(game),'主GM已改变。');const r=effects.get(actor,nonce);demand(r,'缺少持久来源。');
+   demand(isActiveGM(game)&&indexedActor(actor.uuid)===actor,'主GM或目标角色已改变。');const r=effects.get(actor,nonce);demand(r,'缺少持久来源。');
    const reduced=reduceRoaringSource(r.state,{...step,sourceNonce:nonce,observation:observation(r.state)});
    if(!same(reduced.source,r.state))await effects.saveState({actor,nonce,state:reduced.source,expectedRevision:r.revision});
    demand(isActiveGM(game)&&same(effects.get(actor,nonce)?.state,reduced.source),'来源状态保存未确认。');
@@ -272,7 +293,10 @@ export function createRoaringApplause({game,fromUuid=globalThis.fromUuid,nativeC
  async function reconcile(){
   if(!installed||!isActiveGM(game))return;
   const failures=[];
-  for(const {actor,record}of records()){
+  for(const candidate of records(pendingActors)){
+   if(!isActiveGM(game))break;
+   const actor=indexedActor(candidate.actor.uuid),nonce=candidate.record.state.sourceNonce;
+   const record=actor&&effects.get(actor,nonce);if(!record||!needsLifecycle(record))continue;
    try{
    if(record.state.status==='ended'){
     // Logical termination is not evidence of completed document deletion. The
@@ -281,9 +305,9 @@ export function createRoaringApplause({game,fromUuid=globalThis.fromUuid,nativeC
     if(record.effects.status!=='ended')await effects.end({actor,nonce:record.state.sourceNonce});
     continue;
    }
-   const nonce=record.state.sourceNonce;
-   if(record.state.status!=='ended')await applyLifecycleEvent({actor,nonce,event:{type:resume.has(nonce)||record.context.gmId!==game.users.activeGM?.id?'continuity-unverified':'reconcile'}});
-   const fresh=effects.get(actor,record.state.sourceNonce);
+   await applyLifecycleEvent({actor,nonce,event:{type:resume.has(nonce)||record.context.gmId!==game.users.activeGM?.id?'continuity-unverified':'reconcile'}});
+   if(!isActiveGM(game)||indexedActor(actor.uuid)!==actor)continue;
+   const fresh=effects.get(actor,nonce);
    if(fresh?.state.status==='active'&&['creating','uncertain'].includes(fresh.effects.status)){
     // A lost native create reply may leave parentId null despite a real parent.
     // In these two phases the store only observes the exact operation marker;
@@ -316,21 +340,35 @@ export function createRoaringApplause({game,fromUuid=globalThis.fromUuid,nativeC
   if(!targetTurn||!isActiveGM(game))return;
   const combat=game.combats.get(targetTurn.combatId),c=values(combat?.turns).find(c=>c.id===targetTurn.combatantId);
   if(!combat?.started||combat.round!==targetTurn.round||values(combat.turns)[combat.turn]!==c||c?.actor?.uuid!==targetTurn.actorUuid||c.token?.uuid!==targetTurn.tokenUuid||c.flags?.pf2e?.roundOfLastTurn!==targetTurn.lastTurnStart)return;
-  for(const found of records())if(found.record.state.source.targetTokenUuid===targetTurn.tokenUuid&&found.record.state.status==='active'&&found.record.context.immunity.spell===false){
+  if(!pendingActors.has(targetTurn.actorUuid))return;
+  for(const found of records([targetTurn.actorUuid]))if(found.record.state.source.targetTokenUuid===targetTurn.tokenUuid&&found.record.state.status==='active'&&found.record.context.immunity.spell===false){
    await applyLifecycleEvent({actor:found.actor,nonce:found.record.state.sourceNonce,event:{type:'target-start',targetTurn}});
   }
  }
  function register({Hooks:api,socket:rpc}){
   if(installed)return cleanup;installed=true;Hooks=api;socket=rpc;nativeCasts.addInvocationAdapter(KIND,{validate:validateInvocation,consumePolicy});evidence.register({Hooks,socket});
   electedGM=game.users.activeGM?.id??null;authorityGeneration++;
-  for(const {record}of records())if(record.state.status!=='ended')resume.add(record.state.sourceNonce);seedStarts();
   const on=(name,fn)=>hooks.push([name,Hooks.on(name,fn)]),changed=()=>reconcile().catch(error=>{const key=String(error?.message??error);if(!reported.has(key)){reported.add(key);onError(error);}});
+  documents=watchActorDocuments({game,remember:indexActor,memberships:[messageMembership,pendingActors]});
+  documents.register({on(name,fn){
+   // Source membership lives on Actor flags. Embedded Item changes cannot add a source.
+   if(name.endsWith('Item')||name==='updateActor')return;
+   if(name==='updateToken')on(name,(token,changes={},options)=>{
+    if('actorId' in changes||'actorLink' in changes)fn(token,changes);
+    else if(options?.diff===false||touchesSource(changes,'delta.'+sourcePath))fn(token,{actorId:token.actorId});
+   });
+   else on(name,fn);
+  }},()=>{
+   const seen=new Set();
+   documents.scan(actor=>{if(actor?.uuid&&!seen.has(actor.uuid)){seen.add(actor.uuid);indexActor(actor);}});
+  });
+  for(const {record}of records(pendingActors))if(record.state.status!=='ended')resume.add(record.state.sourceNonce);seedStarts();
   for(const name of ['pf2e.endTurn','pf2e.startTurn','updateCombat','deleteCombat','deleteCombatant','deleteToken','deleteScene','deleteActor','updateWorldTime'])on(name,changed);
   // Core emits userConnected after changing user.active. Invalidate before
   // any await, even when the same GM returns before reconciliation finishes.
   const authorityChanged=()=>{
    const current=game.users.activeGM?.id??null;
-   if(current!==electedGM){electedGM=current;authorityGeneration++;for(const {record}of records())if(record.state.status!=='ended')resume.add(record.state.sourceNonce);}
+   if(current!==electedGM){electedGM=current;authorityGeneration++;for(const {record}of records(pendingActors))if(record.state.status!=='ended')resume.add(record.state.sourceNonce);}
    return changed();
   };
   for(const name of ['userConnected','updateUser'])on(name,authorityChanged);
@@ -340,19 +378,25 @@ export function createRoaringApplause({game,fromUuid=globalThis.fromUuid,nativeC
   // Actor source flags and the original-card marker are separate broadcasts.
   // Whichever arrives second can enroll the still-empty row on this client;
   // a late already-populated row remains manual in the evidence adapter.
-  on('updateActor',actor=>{indexActorUpdate(actor);for(const r of effects.list(actor)??[]){const message=game.messages.get(r.state.source.originalMessageUuid.split('.').at(-1));if(message&&lookupSource(message))evidence.track(message);}});
-  for(const name of ['createActor','deleteActor','createToken','deleteToken','createScene','updateScene','deleteScene','canvasReady'])on(name,invalidateSources);
-  const movementFields=new Set(['x','y','elevation','rotation','level','movementAction','_movementHistory','_regions','_id','_stats']);
-  on('updateToken',(_token,changes={})=>{if(!Object.keys(changes).every(k=>movementFields.has(k)))invalidateSources();});
+  on('updateActor',(actor,changes,options)=>{
+   if(changes&&!touchesSource(changes,sourcePath)&&options?.diff!==false)return;
+   documents.refresh(actor);
+   for(const uuid of actorMessages.get(actor.uuid)??[]){const message=game.messages.get(uuid.split('.').at(-1));if(message&&lookupSource(message))evidence.track(message);}
+  });
+  on('updateScene',(scene,changes={},options)=>{
+   if(options?.diff!==false&&!Object.keys(changes).some(k=>k==='tokens'||k==='-=tokens'||k.startsWith('tokens.')))return;
+   for(const owners of [messageMembership,pendingActors])for(const uuid of owners.keys())if(uuid.startsWith('Scene.'+scene.id+'.Token.'))owners.delete(uuid);
+   for(const token of values(scene.tokens))indexActor(token.actor);
+  });
   on('deleteItem',(item,_options,userId)=>{
    if(!isActiveGM(game)||!game.users.get(userId))return;const own=effects.identifyOwnedItem?.(item,{deleted:true});if(!own)return;
    applyLifecycleEvent({actor:own.actor,nonce:own.nonce,event:{type:own.isParent?'own-parent-deleted':'own-child-deleted',condition:own.condition,itemUuid:own.itemUuid,receiptId:randomId()}}).catch(onError);
   });
-  socket.register(PROOF,async function(p){try{return {ok:true,value:await localProof(p,this.socketdata?.userId)}}catch(e){return {ok:false,error:e.message}}});
-  socket.register(COMPLETE,async function(p){try{return {ok:true,value:await complete(p,this.socketdata?.userId)}}catch(e){return {ok:false,error:e.message}}});
-  socket.register(NOTICE,async function(p){try{demand(this.socketdata?.userId===game.users.activeGM?.id,'来源广播必须来自当前主GM。');const message=await fromUuid(p?.messageUuid);demand(lookupSource(message),'广播来源尚未持久生效。');return {ok:evidence.track(message)};}catch(e){return {ok:false,error:e.message}}});
+  socket.register(PROOF,async function(p){try{return {ok:true,value:await localProof(p,this.socketdata?.userId)}}catch(e){return failedReply(e)}});
+  socket.register(COMPLETE,async function(p){try{return {ok:true,value:await complete(p,this.socketdata?.userId)}}catch(e){return failedReply(e)}});
+  socket.register(NOTICE,async function(p){try{demand(this.socketdata?.userId===game.users.activeGM?.id,'来源广播必须来自当前主GM。');const message=await fromUuid(p?.messageUuid);demand(lookupSource(message),'广播来源尚未持久生效。');indexActor(indexedActor(message.flags[ID].roaringSource.actorUuid));return {ok:evidence.track(message)};}catch(e){return {ok:false,error:e.message}}});
   return cleanup;
  }
- function cleanup(){installed=false;for(const[n,id]of hooks.splice(0))Hooks.off(n,id);scopes.clear();byItem.clear();resume.clear();lastStarts.clear();invalidateSources();evidence.cleanup();}
- return {interceptCast,lookupSource,onVerified,onManual,applyLifecycleEvent,reconcile,reactionRestriction,register,cleanup,listSources,diagnostic:()=>({installed,activeScopes:scopes.size,sourceCount:records().length,reactionRestrictionQuery:installed,automaticSustain:false})};
+ function cleanup(){installed=false;for(const[n,id]of hooks.splice(0))Hooks.off(n,id);scopes.clear();byItem.clear();resume.clear();lastStarts.clear();actorMessages.clear();messageActors.clear();pendingActors.clear();evidence.cleanup();}
+ return {interceptCast,lookupSource,onVerified,onManual,applyLifecycleEvent,reconcile,reactionRestriction,register,cleanup,listSources};
 }

@@ -37,7 +37,7 @@ export function createPilgrimFan({game,fromUuid=globalThis.fromUuid,media={},onE
  function remaining(item,leaf) {
   const data={type:'effect',name:'金叶',system:{duration:{...duration},start:{...leaf.start},context:{origin:{actor:item.actor.uuid,item:item.uuid,rollOptions:[]}},traits:{value:[],otherTags:[]},rules:[],badge:null}};
   const result=nativeRemaining(data,item.actor);
-  if(typeof result?.expired!=='boolean'||!Number.isFinite(result.remaining))throw new PilgrimError('无法确认金叶的剩余时间，请核对灵扇。');
+  if(typeof result?.expired!=='boolean'||!Number.isFinite(result.remaining))throw new PilgrimError('无法确认金叶的剩余时间，请看一眼灵扇。');
   return result;
  }
  function validLeaves(item,state=getFanState(item)) {
@@ -47,11 +47,11 @@ export function createPilgrimFan({game,fromUuid=globalThis.fromUuid,media={},onE
   validate();
   await item.update({[`flags.${M}.${PILGRIM_FLAG}.fan`]:state});
   authority();
-  if(!owned(item)||!same(getFanState(item),state))throw new PilgrimError('金叶未能保存，请核对灵扇。');
+  if(!owned(item)||!same(getFanState(item),state))throw new PilgrimError('金叶未能保存，请看一眼灵扇。');
  }
  async function remove(actor,uuid) {
   authority();const effects=ownedEffects(actor,uuid);
-  if(effects.length){await actor.deleteEmbeddedDocuments('Item',effects.map(effect=>effect.id),synced);authority();if(ownedEffects(actor,uuid).length)throw new PilgrimError('灵扇光芒未能熄灭，请核对效果。');}
+  if(effects.length){await actor.deleteEmbeddedDocuments('Item',effects.map(effect=>effect.id),synced);authority();if(ownedEffects(actor,uuid).length)throw new PilgrimError('灵扇光芒未能熄灭，请手动移除效果。');}
  }
  async function syncEffect(item,kind,state) {
   source(item);
@@ -70,11 +70,11 @@ export function createPilgrimFan({game,fromUuid=globalThis.fromUuid,media={},onE
    if(Object.keys(patch).length){await effect.update(patch,synced);source(item);}
   }else{
    [effect]=await item.actor.createEmbeddedDocuments('Item',[data]);source(item);
-   if(!effect||item.actor.items.get(effect.id)!==effect)throw new PilgrimError('金叶效果未能保存，请核对灵扇。');
+   if(!effect||item.actor.items.get(effect.id)!==effect)throw new PilgrimError('金叶效果未能保存，请看一眼灵扇。');
    // PF2e resets an embedded effect's start on creation, including restoration.
    if(!same(effect._source?.system?.start??effect.system.start,data.system.start)){await effect.update({'system.start':data.system.start},synced);source(item);}
   }
-  if(!same(effect._source?.system?.start??effect.system.start,data.system.start)||kind==='leaves'&&effect.system.badge?.value!==state.leaves.length)throw new PilgrimError('金叶数量或时限未能保存，请核对灵扇。');
+  if(!same(effect._source?.system?.start??effect.system.start,data.system.start)||kind==='leaves'&&effect.system.badge?.value!==state.leaves.length)throw new PilgrimError('金叶数量或时限未能保存，请看一眼灵扇。');
   if(existing.length>1){await item.actor.deleteEmbeddedDocuments('Item',existing.slice(1).map(other=>other.id),synced);source(item);}
  }
  async function sync(item,state) {
@@ -84,9 +84,9 @@ export function createPilgrimFan({game,fromUuid=globalThis.fromUuid,media={},onE
  }
  /** A saved attack with the fan; a miss matters only as a reroll, which may put out the leaf it replaces. */
  async function strikeSource(message) {
-  if(!isActiveGM(game)||!message?.id||game.messages?.get(message.id)!==message||message.isCheckRoll!==true)return null;
+  if(!isActiveGM(game)||!message?.id||game.messages?.get(message.id)!==message||message.isCheckRoll!==true||message.flags?.pf2e?.context?.type!=='attack-roll')return null;
   const item=message.item,actor=message.actor,pf=message.flags?.pf2e,c=pf?.context,roll=message.rolls?.[0],degree=degrees[c?.outcome]??null;
-  if(!item||!owned(item)||!usableReward(item)||actor!==item.actor||pf.origin?.actor!==actor.uuid||pf.origin.uuid!==item.uuid||c?.type!=='attack-roll'||degree===null||roll?._evaluated!==true||!Number.isFinite(roll.total)||roll.total<0||roll.options?.degreeOfSuccess!==degree||!Number.isFinite(c.dc?.value)||c.dc.value<=0)return null;
+  if(!item||!owned(item)||!usableReward(item)||actor!==item.actor||pf.origin?.actor!==actor.uuid||pf.origin.uuid!==item.uuid||degree===null||roll?._evaluated!==true||!Number.isFinite(roll.total)||roll.total<0||roll.options?.degreeOfSuccess!==degree||!Number.isFinite(c.dc?.value)||c.dc.value<=0)return null;
   const hit=degree>=2,reroll=c.isReroll===true||message.isReroll===true;
   if(!hit&&!reroll)return null;
   const target=await fromUuid(c.target?.token);
@@ -127,7 +127,7 @@ export function createPilgrimFan({game,fromUuid=globalThis.fromUuid,media={},onE
    }
    if(!current.hit)return null;
    const start={value:game.time.worldTime,initiative:game.combat?.combatant?.initiative??null};
-   if(!validStart(start))throw new PilgrimError('无法确认金叶亮起的时刻，请核对灵扇。');
+   if(!validStart(start))throw new PilgrimError('无法确认金叶亮起的时刻，请看一眼灵扇。');
    const count=traits(target.actor).has('undead')?3:Math.min(leaves.length+1,3);
    while(leaves.length<count)leaves.push({messageId:message.id,start:{...start}});
    const next={leaves,hitIds:[...state.hitIds,message.id]};
@@ -159,7 +159,7 @@ export function createPilgrimFan({game,fromUuid=globalThis.fromUuid,media={},onE
   });
  }
  async function clearAfterRelease(item) {
-  const validate=()=>{authority();if(!owned(item))throw new PilgrimError('灵扇已改变，请联系主持人核对金叶。');};
+  const validate=()=>{authority();if(!owned(item))throw new PilgrimError('灵扇已改变，请联系 GM 确认金叶。');};
   validate();const state=getFanState(item);state.leaves=[];
   await save(item,state,validate);await remove(item.actor,item.uuid);await play('leaves',item,0);
  }
@@ -182,7 +182,7 @@ export function createPilgrimFan({game,fromUuid=globalThis.fromUuid,media={},onE
   const validate=()=>{if(target.actor!==targetActor||releaseTarget(item,target,selectedSource)!==undead)throw new PilgrimError('目标已改变，请重新选择。');};
   const message=await card({item,target,nonce,label:'灵魂连携',formula:undead?'(3d8+8)[vitality]':'(3d8+8)[healing]',...undead?{save:{type:'fortitude',dc:23,basic:true}}:{},validate});
   if(!message)return null;
-  if(!message.id||game.messages?.get(message.id)!==message)throw new PilgrimError('启动结果未能保存，请联系主持人核对。');
+  if(!message.id||game.messages?.get(message.id)!==message)throw new PilgrimError('启动结果未能保存，请联系 GM。');
   // Publication is the release boundary; later time changes cannot undo it.
   await clearAfterRelease(item);await play('release',item,target);return {messageId:message.id};
  }

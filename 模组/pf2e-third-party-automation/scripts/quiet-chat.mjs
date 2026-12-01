@@ -1,4 +1,5 @@
 import {MODULE_ID as ID} from './rules.mjs';
+import {canReviewFlatCheck} from './dual-strike-flat-checks.mjs';
 
 const HELPER='pf2e-flatcheck-helper',HIDDEN='tpa-quiet-message';
 const own=message=>message?.flags?.[ID]??{};
@@ -76,6 +77,7 @@ export function createQuietChat({game,refresh=message=>globalThis.ui?.chat?.upda
  function hidden(message){
   const flags=own(message),damage=flags.nativeOwnerDamageResult;
   if(damage&&message.blind===true&&gmWhisper(message)&&string(damage.activityMessageId)&&string(damage.nonce)&&string(damage.actorUuid)&&['damage','spell-damage','formula-damage'].includes(damage.type))return true;
+  if(flags.dualStrikeFlatCheck?.status==='review')return !canReviewFlatCheck(game,message);
   const proof=receiptProof(message);
   if(proof)return proof.status!=='failed'||!!flatSource(message);
   const receipt=game.messages.get(flags.dualStrikeFlatCheckRoll?.receiptId),flat=receipt&&flatSource(receipt);

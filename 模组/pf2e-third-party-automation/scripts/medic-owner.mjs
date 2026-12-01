@@ -1,4 +1,5 @@
 import {MODULE_ID} from './rules.mjs';
+import {UserFacingError,failedReply,replyError} from './errors.mjs';
 
 const sessions=new WeakMap();
 const activity=message=>message?.flags?.[MODULE_ID]?.medic;
@@ -28,10 +29,10 @@ export function createMedicOwner({game,fromUuid,context,execute,syncTimeoutMs=15
   const state=await waitFor(()=>{authority(requester);const state=activity(card);return state?.nativeKind?state:null;},['updateChatMessage']);
   if(state.nonce!==payload.nonce||state.userId!==game.user.id)throw Error('本客户端不是原医疗操作者。');
   const ctx=await context(card),healer=await fromUuid(state.healerUuid),target=await fromUuid(state.targetUuid);
-  if(healer?.actor!==ctx.actor||!target?.actor)throw Error('原医疗Token不存在。');
+  if(healer?.actor!==ctx.actor||!target?.actor||state.targetActorUuid&&target.actor.uuid!==state.targetActorUuid)throw new UserFacingError('原医疗Token不存在。');
   const guard=()=>{
    authority(requester);const current=activity(card);
-   if(game.messages.get(card.id)!==card||game.user!==ctx.user||!ctx.user.active||!ctx.actor.testUserPermission(ctx.user,'OWNER')||ctx.actor.items.get(ctx.item.id)!==ctx.item||ctx.actor.flags?.[MODULE_ID]?.medicUses?.[state.nonce]!==card.id||current?.nonce!==state.nonce||current.nativeKind!==state.nativeKind||current.healerUuid!==healer.uuid||current.targetUuid!==target.uuid||current.userId!==ctx.user.id||!['rolling','treatment'].includes(current.status))throw Error('原医疗执行身份或状态已变化，不能重复执行。');
+   if(game.messages.get(card.id)!==card||game.user!==ctx.user||!ctx.user.active||!ctx.actor.testUserPermission(ctx.user,'OWNER')||ctx.actor.items.get(ctx.item.id)!==ctx.item||ctx.actor.flags?.[MODULE_ID]?.medicUses?.[state.nonce]!==card.id||current?.nonce!==state.nonce||current.nativeKind!==state.nativeKind||current.healerUuid!==healer.uuid||current.targetUuid!==target.uuid||state.targetActorUuid&&target.actor?.uuid!==state.targetActorUuid||current.userId!==ctx.user.id||!['rolling','treatment'].includes(current.status))throw Error('原医疗执行身份或状态已变化，不能重复执行。');
   };
   guard();const key=`${card.id}:${state.nonce}`;
   if(pending.has(key))return pending.get(key);
@@ -42,7 +43,7 @@ export function createMedicOwner({game,fromUuid,context,execute,syncTimeoutMs=15
    await save('started');guard();
    try{
     const result=await execute({...ctx,healer,target,state,dc:payload.dc,validate:guard});guard();
-    if(!['cancelled','delegated'].includes(result?.status)||result.status==='delegated'&&typeof result.checkId!=='string')throw Error('原生医疗没有准确结果消息。');
+    if(!['cancelled','delegated','handoff'].includes(result?.status)||result.status==='handoff'&&state.branch!=='battle-medicine'||result.status==='delegated'&&typeof result.checkId!=='string')throw Error('原生医疗没有准确结果消息。');
     await save('done',result);return result;
    }catch(error){await save('uncertain').catch(()=>{});throw error;}
   })();
@@ -55,7 +56,7 @@ export function createMedicOwner({game,fromUuid,context,execute,syncTimeoutMs=15
   else{
    if(!socket?.executeAsUser)throw Error('缺少原医疗操作者连接；未在GM客户端代投。');
    const response=await socket.executeAsUser('medic:execute',ctx.user.id,payload);
-   if(!response?.ok)throw Error(response?.error??'未收到操作者的医疗执行结果。');result=response.value;
+   if(!response?.ok)throw replyError(response,'未收到操作者的医疗执行结果。');result=response.value;
   }
   authority(game.user);
   const saved=await waitFor(()=>{const value=execution(ctx.message);return value?.status==='done'?value:null;},['updateChatMessage']);
@@ -64,7 +65,7 @@ export function createMedicOwner({game,fromUuid,context,execute,syncTimeoutMs=15
  }
  function register({socket:providedSocket,Hooks:providedHooks}={}){
   socket=providedSocket;Hooks=providedHooks;
-  socket?.register?.('medic:execute',async function(payload){try{return {ok:true,value:await ownerExecute(payload,game.users.get(this.socketdata?.userId))};}catch(error){return {ok:false,error:error.message};}});
+  socket?.register?.('medic:execute',async function(payload){try{return {ok:true,value:await ownerExecute(payload,game.users.get(this.socketdata?.userId))};}catch(error){return failedReply(error);}});
  }
  return {run,register};
 }

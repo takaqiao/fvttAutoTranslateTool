@@ -1,6 +1,7 @@
 import {MODULE_ID} from './rules.mjs';
 import {SerialActions} from './runtime.mjs';
 import {reactionEpoch} from './reaction-budget.mjs';
+import {UserFacingError,failedReply,replyError} from './errors.mjs';
 
 const instances=new WeakMap();
 const source=item=>item?.sourceId??item?._stats?.compendiumSource??item?.flags?.core?.sourceId??null;
@@ -10,6 +11,19 @@ const gm=game=>!!game.user?.id&&game.user.id===game.users.activeGM?.id;
 const author=message=>message?.author?.id??message?.user?.id??message?.user;
 const copy=data=>globalThis.foundry?.utils?.deepClone?.(data)??structuredClone(data);
 const asError=error=>error instanceof Error?error:Error(String(error));
+const sameInput=(a,b)=>['actorUuid','itemUuid','sourceId','entryUuid','rank','slotId','focusPoints','overlayIds'].every(key=>JSON.stringify(a[key]??null)===JSON.stringify(b[key]??null));
+
+function input(item,{rank=item.rank,slotId}={}){
+ const entry=item.spellcasting??item.actor.items.get(item.system.location?.value);
+ // Native sheets pass Number(undefined) when a nonprepared entry has no slot index.
+ if(Number.isNaN(slotId)&&entry?.isPrepared===false)slotId=null;
+ return {actorUuid:item.actor.uuid,itemUuid:item.uuid,sourceId:source(item),entryUuid:entry?.uuid,
+  rank,slotId:slotId??null,focusPoints:item.system.cast?.focusPoints??0,overlayIds:values(item.appliedOverlays)};
+}
+const messageInput=(item,message)=>message.flags?.[MODULE_ID]?.nativeCastInput??input(item,{rank:message.flags?.pf2e?.origin?.castRank??item.rank});
+export function matchesNativeCastMessageInput(receipt,item,message){
+ return sameInput(receipt,messageInput(item,message));
+}
 
 /** One resource queue per game, shared by all feature providers. */
 export function getNativeCastEvents(options={}){
@@ -25,10 +39,16 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
  // A local capability, never serialized or accepted from a socket payload.
  const nativeCapability=Object.freeze({});let socket,installed=false,focusCall=null,slotCall=null,slotHookAvailable=false;
  const focusRequests=new Map();
- const matches=item=>[...matchers].some(match=>match(item));
- const managed=actor=>[...actorMatchers].some(match=>match(actor))||values(actor?.items).some(matches);
- const captureData=item=>Object.fromEntries([...captures].map(([key,capture])=>[key,capture(item)]).filter(([,value])=>value!==undefined));
- const sameInput=(a,b)=>['actorUuid','itemUuid','sourceId','entryUuid','rank','slotId','focusPoints','overlayIds'].every(key=>JSON.stringify(a[key]??null)===JSON.stringify(b[key]??null));
+ const matches=(item,context)=>[...matchers].some(match=>match(item,context));
+ const managed=actor=>[...actorMatchers].some(match=>match(actor))||values(actor?.items).some(item=>matches(item,{actorScan:true}));
+ function captureData(item,prior){
+  const data=[];
+  for(const [key,{capture,recheck}] of captures){
+   const value=prior&&!recheck?prior[key]:capture(item);
+   if(value!==undefined)data.push([key,value]);
+  }
+  return Object.fromEntries(data);
+ }
  const ledger=actor=>actor.flags?.[MODULE_ID]?.nativeCasts??[];
  const save=(actor,receipts)=>{if(!gm(game))throw Error('主GM已切换，停止旧客户端的施法资源操作。');return actor.update({[`flags.${MODULE_ID}.nativeCasts`]:receipts},{render:false});};
  const owner=(actor,user)=>{if(!gm(game)||!user||!actor?.testUserPermission?.(user,'OWNER'))throw Error('施法资源必须由主GM验证角色所有者后结算。');};
@@ -37,7 +57,7 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
  function liveEnrollment(scope){
   const item=scope.item,actor=item.actor,original=item.original??item;
   if(enrollments.get(scope.castNonce)!==scope||scope.closed||scope.user!==game.user||scope.user.active!==true||game.users.activeGM?.id!==scope.invocation.gmId||game.actors?.get(actor.id)!==actor||actor.items.get(original.id)!==original||actor.items.get(scope.entry.id)!==scope.entry||!actor.testUserPermission(scope.user,'OWNER')||!sameInput(scope.input,input(item,scope.options))||scope.options.messageMode!=='public')throw Error('本次原生施法的调用能力已失效。');
-  const token=sourceToken(actor);if(token.tokenUuid!==scope.tokenContext.tokenUuid||token.token!==scope.tokenContext.token)throw Error('本次施法的准确来源Token已改变。');
+  const token=sourceToken(actor);if(token.tokenUuid!==scope.tokenContext.tokenUuid||token.token!==scope.tokenContext.token)throw new UserFacingError('本次施法的准确来源Token已改变。');
  }
  function invocationProof(payload,sender){
   const scope=enrollments.get(payload?.id);
@@ -52,22 +72,18 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
   const proof=user.id===game.user.id?invocationProof(request,game.user.id):await socket?.executeAsUser('native-cast-invocation-proof',user.id,request);
   invocationGM(payload.invocation);if(proof!==true)throw Error('原操作者没有本次真实施法调用，未授权支付。');
  }
- function input(item,{rank=item.rank,slotId}={}){
-  const entry=item.spellcasting??item.actor.items.get(item.system.location?.value);
-  // Native sheets pass Number(undefined) when a nonprepared entry has no slot index.
-  if(Number.isNaN(slotId)&&entry?.isPrepared===false)slotId=null;
-  return {actorUuid:item.actor.uuid,itemUuid:item.uuid,sourceId:source(item),entryUuid:entry?.uuid,
-   rank,slotId:slotId??null,focusPoints:item.system.cast?.focusPoints??0,overlayIds:values(item.appliedOverlays)};
- }
  async function resolve(payload,user){
   const actor=await fromUuid(payload?.actorUuid);owner(actor,user);
   let item=await fromUuid(payload.itemUuid);const entry=await fromUuid(payload.entryUuid);
   if(item?.type!=='spell'||item.actor?.uuid!==actor.uuid||source(item)!==payload.sourceId||entry?.type!=='spellcastingEntry'||entry.actor?.uuid!==actor.uuid||item.system.location?.value!==entry.id)throw Error('施法者、法术来源或施法条目不匹配。');
-  if(!matches(item)&&!managed(actor)&&!invocationAdapters.has(payload.invocation?.kind))throw Error('此法术不属于已启用的施法资源适配。');
+  if(!matches(item,{payment:payload})&&!managed(actor)&&!invocationAdapters.has(payload.invocation?.kind)){
+   const prior=ledger(actor).find(r=>r.id===payload.id);
+   if(!prior||!['paid','used'].includes(prior.state)||prior.userId!==user.id||!sameInput(prior,payload))throw Error('此法术不属于已启用的施法资源适配。');
+  }
   if(!Number.isInteger(payload.rank)||payload.rank<1||payload.rank>10||payload.slotId!==null&&(!Number.isInteger(payload.slotId)||payload.slotId<0))throw Error('实际施法环级或法术位编号无效。');
   if(payload.invocation&&(payload.messageMode!=='public'||payload.invocation.data?.messageMode!=='public'))throw Error('本次施法调用没有明确的公开消息模式。');
   if(payload.overlayIds?.length||item.rank!==payload.rank)item=item.loadVariant?.({castRank:payload.rank,overlayIds:payload.overlayIds??[]})??item;
-  if((item.system.cast?.focusPoints??0)!==payload.focusPoints)throw Error('施法增幅配置已改变，请按当前配置重新使用法术。');
+  if((item.system.cast?.focusPoints??0)!==payload.focusPoints)throw new UserFacingError('施法增幅配置已改变，请按当前配置重新使用法术。');
   return {actor,item,entry};
  }
  async function pay(payload,user,{activity=null}={}){
@@ -107,7 +123,7 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
      if(enteredNative||focusRequest||!Number.isInteger(before)||!Number.isInteger(cost)||cost<1||before<cost||cost!==payload.focusPoints||typeof changes!=='function')throw Error('原生聚能提交配置无效或重复。');
      focusRequest={actor,item,entry,before,cost,changes,castNonce:payload.id,captured:false};
     },expectSlotCommit:({before,cost=1,changes})=>{
-     if(!payload.invocation||enteredNative||slotRequest||!slotHookAvailable||entry.isSpontaneous!==true||!Number.isInteger(payload.rank)||payload.rank<1||payload.rank>3||payload.slotId!==null||payload.focusPoints!==0||item.atWill||item.isCantrip||!Number.isInteger(before)||before<1||cost!==1||typeof changes!=='function')throw Error('原生法术位提交配置无效或重复。');
+     if(!payload.invocation||enteredNative||slotRequest||!slotHookAvailable||entry.isSpontaneous!==true||!Number.isInteger(payload.rank)||payload.rank<1||payload.rank>10||payload.slotId!==null||payload.focusPoints!==0||item.atWill||item.isCantrip||!Number.isInteger(before)||before<1||cost!==1||typeof changes!=='function')throw Error('原生法术位提交配置无效或重复。');
      slotRequest={actor,item,entry,before,cost,rank:payload.rank,changes,castNonce:payload.id,userId:user.id,gmId:payload.invocation.gmId,captured:false,witness:false,returned:false};
     }};
     const native=async()=>{owner(actor,user);if(payload.invocation){invocationGM(payload.invocation);if(user.active!==true||actor.items.get((item.original??item).id)!==(item.original??item)||actor.items.get(entry.id)!==entry||source(item)!==payload.sourceId||!slotRequest)throw Error('本次原生施法的来源或法术位提交见证已失效。');}if(enteredNative)throw Error('同一施法只能调用一次原生资源消费，拒绝重复支付。');enteredNative=true;return item.atWill||await entry.consume(item,payload.rank,payload.slotId??undefined,nativeCapability);};
@@ -123,10 +139,10 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
      if(!slotRequest.captured||!slotRequest.witness||!slotRequest.returned||!equal(entry.flags?.[MODULE_ID]?.nativeSlotCommit,slotRequest.proof)||entry.system.slots[`slot${slotRequest.rank}`].value!==slotRequest.before-slotRequest.cost)throw Error('原生法术位写入未获得同步调用、实际更新和持久回执的共同证明。');
      receipt.slotCommit=copy(slotRequest.proof);
     }
-    receipt.state=paid?(matches(item)||activity||payload.nativeCastScope?'paid':'used'):'rejected';
+    receipt.state=paid?(matches(item,{payment:payload})||activity||payload.nativeCastScope?'paid':'used'):'rejected';
     await save(actor,ledger(actor).map(r=>r.id===receipt.id?receipt:r));
     owner(actor,user);
-    if(!paid)throw Error('法术资源不足，无法支付本次施法。');
+    if(!paid)throw new UserFacingError('法术资源不足，无法完成本次施法。');
     return copy(receipt);
    }catch(error){
     if(receipt.state==='claiming'&&gm(game)){receipt.state=enteredNative?'uncertain':'rejected';await save(actor,ledger(actor).map(r=>r.id===receipt.id?receipt:r));}
@@ -137,9 +153,9 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
  }
  async function remotePay(payload){
   if(gm(game))return pay(payload,game.user);
-  if(!socket||!game.users.activeGM)throw Error('自动施法支付需要在线主GM。');
+  if(!socket||!game.users.activeGM)throw new UserFacingError('自动扣除施法资源需要在线主GM。');
   const response=await socket.executeAsUser('native-cast-pay',game.users.activeGM.id,payload);
-  if(!response?.ok){const error=Error(response?.error??'原生施法支付失败。');error.code=response?.code;throw error;}return response.value;
+  if(!response?.ok){const error=replyError(response,'原生施法支付失败。');error.code=response?.code;throw error;}return response.value;
  }
  function sourceToken(actor){
   const sceneId=game.scenes?.current?.id??globalThis.canvas?.scene?.id;
@@ -166,9 +182,9 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
  async function remoteFinishPaidCast(scope,state,detail={}){
   const payload={id:scope.receipt.id,input:copy(scope.input),state,reason:detail.reason,eventId:detail.eventId};
   if(gm(game))return finishPaidCast(payload,scope.user);
-  if(!socket||!game.users.activeGM)throw Error('原生施法中断结算需要在线主GM。');
+  if(!socket||!game.users.activeGM)throw new UserFacingError('施法中断后的结算需要在线主GM。');
   const response=await socket.executeAsUser('native-cast-outcome',game.users.activeGM.id,payload);
-  if(!response?.ok)throw Error(response?.error??'原生施法中断结算未能确认。');return response.value;
+  if(!response?.ok)throw replyError(response,'原生施法中断结算未能确认。');return response.value;
  }
  async function bindInvocation(payload,user){
   const actor=await fromUuid(payload.input?.actorUuid);owner(actor,user);
@@ -179,7 +195,7 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
    const timeProof=timed?{completedWorldTime:payload.completedWorldTime}:{};
    if(timed&&(!Number.isFinite(payload.completedWorldTime)||payload.completedWorldTime!==game.time?.worldTime||prior.state==='used'&&prior.completedWorldTime!==payload.completedWorldTime))throw Error('本次施法的完成时间未能确认。');
    await verifyInvocation({...prior,...timeProof},user);owner(actor,user);
-   if(timed&&payload.completedWorldTime!==game.time?.worldTime)throw Error('确认施法完成时间期间游戏时钟已改变，请核对持续时长。');
+   if(timed&&payload.completedWorldTime!==game.time?.worldTime)throw new UserFacingError('确认施法完成时间期间游戏时钟已改变，持续时间请手动调整。');
    const message=await fromUuid(`ChatMessage.${payload.messageId}`),proof=message?.flags?.[MODULE_ID]?.nativeCast;
    invocationGM(prior.invocation);
    if(!message?.id||game.messages.get(message.id)!==message||author(message)!==user.id||message.rolls?.length||message.isRoll||message.blind!==false||!Array.isArray(message.whisper)||message.whisper.length||proof?.id!==prior.id||proof.actorUuid!==actor.uuid||proof.itemUuid!==prior.itemUuid||proof.userId!==user.id||message.flags?.pf2e?.origin?.uuid!==prior.itemUuid||message.flags.pf2e.origin.actor!==actor.uuid||!sameInput(message.flags?.[MODULE_ID]?.nativeCastInput??{},prior)||message.flags[MODULE_ID].nativeCastInput.messageMode!==prior.messageMode||prior.messageId&&prior.messageId!==message.id)throw Error('原生施法消息与本次调用的支付来源不一致。');
@@ -195,12 +211,12 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
   const timeProof={};
   if(scope.invocation.data.captureCompletionTime===true){
    const value=game.time?.worldTime;
-   if(!Number.isFinite(value))throw Error('本次施法的原生完成时间不可用，请手工核对持续时长。');
+   if(!Number.isFinite(value))throw new UserFacingError('读不到本次施法的完成时间，持续时间请手动调整。');
    scope.completedWorldTime=value;timeProof.completedWorldTime=value;
   }
   const payload={id:scope.castNonce,input:copy(scope.input),invocation:copy(scope.invocation),messageId:scope.finalMessage.id,...timeProof};
   const response=gm(game)?{ok:true,value:await bindInvocation(payload,scope.user)}:await socket?.executeAsUser('native-cast-invocation-bind',scope.invocation.gmId,payload);
-  liveEnrollment(scope);if(!response?.ok)throw Error(response?.error??'本次施法原卡绑定未获主GM确认。');scope.receipt=response.value;
+  liveEnrollment(scope);if(!response?.ok)throw replyError(response,'本次施法原卡绑定未获主GM确认。');scope.receipt=response.value;
   return {status:'completed',castNonce:scope.castNonce,input:copy(scope.input),receipt:copy(scope.receipt),message:scope.finalMessage,nativeResult,...timeProof};
  }
  async function uncertainCast(scope,error){
@@ -238,7 +254,7 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
  }
  async function consumeForCast(scope,request){
   try{
-   const receipt=await remotePay({...request,id:scope?.castNonce??id(),...(scope?.policies.length||scope?.invocation?{nativeCastScope:{castNonce:scope.castNonce,tokenUuid:scope.tokenContext.tokenUuid}}:{}),...(scope?.invocation?{invocation:copy(scope.invocation)}:{})});
+   const receipt=await remotePay({...request,id:scope?.castNonce??id(),...(scope&&matches(scope.item)?{matchedCast:true}:{}),...(scope?.policies.length||scope?.invocation?{nativeCastScope:{castNonce:scope.castNonce,tokenUuid:scope.tokenContext.tokenUuid}}:{}),...(scope?.invocation?{invocation:copy(scope.invocation)}:{})});
    if(scope)scope.receipt=receipt;
    if(scope?.invocation)liveEnrollment(scope);
    if(scope?.error&&!scope.policies.length)return false;
@@ -318,10 +334,10 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
  async function ensurePaid({actor,item,message,user}){
   owner(actor,user);
   const proof=message.flags?.[MODULE_ID]?.nativeCast;
-  if(!matches(item)&&!proof?.activityMessageId||item.actor?.uuid!==actor.uuid||author(message)!==user.id||game.messages.get(message?.id)!==message||message.flags?.pf2e?.origin?.uuid!==item.uuid)throw Error('支付需要原作者的真实法术消息。');
+  if(!matches(item,{message})&&!proof?.activityMessageId||item.actor?.uuid!==actor.uuid||author(message)!==user.id||game.messages.get(message?.id)!==message||message.flags?.pf2e?.origin?.uuid!==item.uuid)throw Error('支付需要原作者的真实法术消息。');
   // A receipt is consumed by a message, not a provider: one spell can grant
   // several legal class benefits without paying several times.
-  const request=message.flags?.[MODULE_ID]?.nativeCastInput??input(item,{rank:message.flags?.pf2e?.origin?.castRank??item.rank});
+  const request=messageInput(item,message);
   if(request.actorUuid!==actor.uuid||request.itemUuid!==item.uuid||request.sourceId!==source(item))throw Error('施法消息参数与角色法术不匹配。');
   const receiptId=proof?.id??'chat:'+message.id;
   if(proof){
@@ -348,10 +364,10 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
  }
  function register({libWrapper=globalThis.libWrapper,socket:socketApi,Hooks=globalThis.Hooks}={}){
   if(installed)return ()=>{};if(!libWrapper)throw Error('施法资源适配需要 libWrapper。');installed=true;socket=socketApi;
-  socket?.register('native-cast-pay',async function(payload){try{return {ok:true,value:await pay(payload,game.users.get(this.socketdata.userId))};}catch(error){return {ok:false,error:error.message,code:error.code};}});
-  socket?.register('native-cast-outcome',async function(payload){try{return {ok:true,value:await finishPaidCast(payload,game.users.get(this.socketdata.userId))};}catch(error){return {ok:false,error:error.message};}});
+  socket?.register('native-cast-pay',async function(payload){try{return {ok:true,value:await pay(payload,game.users.get(this.socketdata.userId))};}catch(error){return {...failedReply(error),code:error.code};}});
+  socket?.register('native-cast-outcome',async function(payload){try{return {ok:true,value:await finishPaidCast(payload,game.users.get(this.socketdata.userId))};}catch(error){return failedReply(error);}});
   socket?.register('native-cast-invocation-proof',function(payload){return invocationProof(payload,this.socketdata.userId)});
-  socket?.register('native-cast-invocation-bind',async function(payload){try{return {ok:true,value:await bindInvocation(payload,game.users.get(this.socketdata.userId))};}catch(error){return {ok:false,error:error.message};}});
+  socket?.register('native-cast-invocation-bind',async function(payload){try{return {ok:true,value:await bindInvocation(payload,game.users.get(this.socketdata.userId))};}catch(error){return failedReply(error);}});
   slotHookAvailable=typeof Hooks?.on==='function';
   const slotHook=Hooks?.on?.('updateItem',(entry,changes,options,userId)=>{
    const request=slotRequests.get(entry.actor?.uuid)?.();
@@ -410,7 +426,7 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
    scope.capturePromise=new Promise(resolve=>{scope.resolveCapture=resolve;});
    scope.consumeSignal=new Promise(resolve=>{scope.resolveConsume=resolve;});
    return localCasts.run(item.actor.uuid,async()=>{
-    if(!sameInput(scope.input,input(item,options))||JSON.stringify(scope.captured)!==JSON.stringify(captureData(item)))throw Error('排队期间施法配置已改变，请重新使用法术。');
+    if(!sameInput(scope.input,input(item,options))||JSON.stringify(scope.captured)!==JSON.stringify(captureData(item,scope.captured)))throw new UserFacingError('排队期间施法配置已改变，请重新使用法术。');
     scopes.set(item.uuid,scope);
     try{
      if(enrollment){enrollments.set(scope.castNonce,scope);liveEnrollment(scope);if(scope.invocation.data.sourceTokenUuid!==scope.tokenContext.tokenUuid)throw Error('原生施法调用的来源Token与冻结分配不一致。');}
@@ -454,7 +470,7 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
      if(data.messageMode!=='public'||(options.messageMode??game.settings?.get('core','messageMode'))!=='public')throw Error('本次施法调用只支持已选择的公开消息模式。');
      options={...options,messageMode:'public'};
      const original=item.original??item,Spell=globalThis.CONFIG?.PF2E?.Item?.documentClasses?.spell,rank=options.rank??item.rank;
-     if(typeof Spell!=='function'||!(item instanceof Spell)||!(original instanceof Spell)||original.actor.items.get(original.id)!==original||!Number.isInteger(rank)||rank<1||rank>3||values(item.appliedOverlays).length)throw Error('本次调用需要准确的原生法术或无覆盖升环实例。');
+     if(typeof Spell!=='function'||!(item instanceof Spell)||!(original instanceof Spell)||original.actor.items.get(original.id)!==original||!Number.isInteger(rank)||rank<1||rank>10||values(item.appliedOverlays).length)throw Error('本次调用需要准确的原生法术或无覆盖升环实例。');
      // PF8.5.1's native factory performs late preparation and binds .original.
      // With no requested rank its same-rank path still creates a fresh instance.
      const privateItem=original.loadVariant({castRank:rank})??original.loadVariant({});
@@ -497,5 +513,5 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
  // payment flows are not native paid-cast events. Policies must validate any
  // unsupportedReason before using a source token for positional reactions.
  function addInvocationAdapter(kind,adapter){if(typeof kind!=='string'||!/^[-a-z0-9]{1,80}$/.test(kind)||invocationAdapters.has(kind)||typeof adapter?.validate!=='function'||typeof adapter?.consumePolicy!=='function')throw Error('原生施法调用适配注册无效或重复。');invocationAdapters.set(kind,Object.freeze({...adapter}));}
- return {addInvocationAdapter,addActorUpdateMiddleware:middleware=>{actorUpdateMiddlewares.add(middleware);return()=>actorUpdateMiddlewares.delete(middleware)},withActorResourceLock:(actor,operation)=>queue.run(actor.uuid,operation),addCastMiddleware:middleware=>castMiddlewares.add(middleware),addMatcher:matcher=>matchers.add(matcher),addActivityMatcher:matcher=>activityMatchers.add(matcher),addActorMatcher:matcher=>actorMatchers.add(matcher),addConsumePolicy:policy=>consumePolicies.add(policy),addPaidCastPolicy:policy=>paidCastPolicies.add(policy),addCapture:(key,capture)=>captures.set(key,capture),captureUsage,captureMessageOutcome,ensurePaid,payForActivity,finishActivityWithoutSpell,register};
+ return {addInvocationAdapter,addActorUpdateMiddleware:middleware=>{actorUpdateMiddlewares.add(middleware);return()=>actorUpdateMiddlewares.delete(middleware)},withActorResourceLock:(actor,operation)=>queue.run(actor.uuid,operation),addCastMiddleware:middleware=>castMiddlewares.add(middleware),addMatcher:matcher=>matchers.add(matcher),addActivityMatcher:matcher=>activityMatchers.add(matcher),addActorMatcher:matcher=>actorMatchers.add(matcher),addConsumePolicy:policy=>consumePolicies.add(policy),addPaidCastPolicy:policy=>paidCastPolicies.add(policy),addCapture:(key,capture,{recheck=true}={})=>captures.set(key,{capture,recheck}),captureUsage,captureMessageOutcome,ensurePaid,payForActivity,finishActivityWithoutSpell,register};
 }

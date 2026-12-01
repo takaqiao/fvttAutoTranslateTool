@@ -20,10 +20,10 @@ test('Devise native cancellation returns no die or card for its downstream strat
 });
 const nativeBundle=process.env.FVTT_PF2E_BUNDLE??'';
 test('installed native Check builds the complete self context and opens Devise confirmation despite disabled dialog preferences',{skip:!fs.existsSync(nativeBundle)},async()=>{
- const bundle=fs.readFileSync(nativeBundle,'utf8'),start=bundle.indexOf('static async roll(e, t = {}, n = null, r) {',bundle.indexOf('Sa = class Check {')),end=bundle.indexOf('let s = [], c = t.isReroll',start);assert.ok(start>=0&&end>start);
+ const bundle=fs.readFileSync(nativeBundle,'utf8'),head='static async roll(e, t = {}, n = null, r) {',checkClass=bundle.search(/\b\w+ = class Check \{/),start=bundle.indexOf(head,checkClass),end=start+bundle.slice(start).search(/let \w+ = \[\], \w+ = t\.isReroll \?\? !1;/);assert.ok(checkClass>=0&&start>checkClass&&end>start);
  const {game}=context();game.settings={get:()=> 'public'};game.pf2e={settings:{metagame:{secretChecks:false}}};const actor={id:'hero',uuid:'Actor.hero'},item={name:'出谋划策'};let dialogs=0;
  class CheckModifiersDialog{constructor(_check,resolve,context){this.resolve=resolve;this.context=context;}render(){dialogs++;assert.equal(this.context.origin.self,true);assert.equal(this.context.origin.item,item);this.resolve(true);}}
- const prefix=bundle.slice(start+'static async roll(e, t = {}, n = null, r) {'.length,end);
+ const prefix=bundle.slice(start+head.length,end);
  const enter=new Function('game','foundry','CONFIG','CheckModifiersDialog','objectHasKey',`return async function(e,t,n){${prefix};return true;};`)(game,{utils:{mergeObject:Object.assign}},{ChatMessage:{modes:{public:0,blind:1}}},CheckModifiersDialog,(object,key)=>Object.hasOwn(object,key));
  game.pf2e.CheckModifier=class{constructor(){this.modifiers=[];}calculateTotal(){}};game.pf2e.Check={async roll(check,parameters,event){assert.equal(await enter(check,parameters,event),true);return {dice:[{total:12}]};}};
  const result=await knowledge.rollKnowledgeD20({game,actor,item,globals:{Roll:{fromTerms:terms=>({total:terms[0].total})}}});assert.equal(result.total,12);assert.equal(dialogs,1);
@@ -38,7 +38,8 @@ test('Strategist Stance native cancellation has no cooldown or effect even when 
 test('Circadian rest cancellation leaves recovery state and health untouched after requiring its native window',async t=>{
  const {game,player}=context(),oldGame=globalThis.game;t.after(()=>{globalThis.game=oldGame});globalThis.game=game;let writes=0;
  const actor={uuid:'Actor.hero',type:'character',level:3,flags:{},items:[{sourceId:SOURCES.circadian}],testUserPermission:()=>true,skills:{survival:{async roll(parameters){assert.equal(parameters.skipDialog,false);assert.equal(parameters.event,null);return null;}}},async update(){writes++;}};
- assert.match(await createUsageExecutor()({actor,item:actor.items[0],message:{id:'source'},user:player,action:'rest'}),/未完成/);assert.equal(writes,0);
+ const result=await createUsageExecutor({choose:async()=>null})({actor,item:actor.items[0],message:{id:'source'},user:player,action:'rest'});
+ assert.equal(result.status,'cancelled');assert.equal(writes,0);
 });
 test('Shake It Off native cancellation preserves the source sickened condition while retaining its earlier frightened reduction',async()=>{
  const {game,player}=context();const sickened={id:'sickened',flags:{'patreon-v3':{dc:20}}},frightened={id:'frightened'},decreases=[];

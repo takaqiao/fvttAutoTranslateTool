@@ -2,17 +2,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {MODULE_ID as ID} from '../scripts/rules.mjs';
 import {createBardFamiliarProvider,BARD_FAMILIAR_SOURCES as S} from '../scripts/bard-familiar.mjs';
-import {registerUsageEvents} from '../scripts/usage-events.mjs';
+import {registerUsageEvents,usageStatusHTML} from '../scripts/usage-events.mjs';
 import {getNativeCastEvents} from '../scripts/amp-cast-events.mjs';
+import {native861} from './native-iwr-861-fixture.mjs';
 
 function assign(doc,changes){for(const[path,value]of Object.entries(changes)){const parts=path.split('.');let obj=doc;for(const part of parts.slice(0,-1))obj=obj[part]??={};obj[parts.at(-1)]=structuredClone(value);}}
 class Modifier {constructor(data){Object.assign(this,data);}clone(){return new Modifier({...this});}}
-class CheckModifier {constructor(slug,check,extra=[],options=new Set()){this.slug=slug;this.modifiers=[...check.modifiers.map(m=>m.clone()),...extra];this.options=options;this.totalModifier=this.modifiers.filter(m=>m.type!=='circumstance').reduce((n,m)=>n+m.modifier,0)+Math.max(0,...this.modifiers.filter(m=>m.type==='circumstance').map(m=>m.modifier));}}
+const stack=Function(`${native861.regions.stackingRegion};return applyStackingRules`)();
+class CheckModifier {
+ constructor(slug,check,extra=[],options=new Set()){this.slug=slug;this.modifiers=[...check.modifiers.map(m=>m.clone()),...extra];this.options=options;this.calculateTotal();}
+ calculateTotal(){this.totalModifier=stack(this.modifiers);}
+}
 function fixture({focus=1,max=2,rank=2,confirm=async()=> 'yes'}={}){
  const user={id:'player'},gm={id:'gm',isGM:true},users=new Map([[user.id,user],[gm.id,gm]]);users.activeGM=gm;
  const mk=(id,type)=>({id,uuid:`Actor.${id}`,type,flags:{},system:{},items:new Map(),canAct:true,isDead:false,updates:[],testUserPermission:u=>u?.id===user.id||u?.isGM,async update(changes){this.updates.push(changes);assign(this,changes);return this;}});
  const master=mk('master','character'),familiar=mk('familiar','familiar');master.system.resources={focus:{value:focus,max}};master.skills={performance:{rank}};master.getStatistic=slug=>master.skills[slug];familiar.system.master={id:master.id};Object.defineProperty(familiar,'master',{get:()=>game.actors.get(familiar.system.master.id)});
  const makeItem=(id,source)=>({id,uuid:`${familiar.uuid}.Item.${id}`,type:'action',sourceId:source,actor:familiar,flags:{},system:{category:'familiar'},updates:[],async update(changes){this.updates.push(changes);assign(this,changes);return this;}});
+ master.familiar=familiar;
  const focusItem=makeItem('focus',S.focus),accompanist=makeItem('accompanist',S.accompanist);focusItem.system.frequency={value:1,max:1,per:'day'};familiar.items.set('focus',focusItem);familiar.items.set('accompanist',accompanist);
  const docs=new Map([master,familiar,focusItem,accompanist].map(d=>[d.uuid,d]));const game={user:gm,users,actors:new Map([[master.id,master],[familiar.id,familiar]]),messages:new Map(),pf2e:{Modifier,CheckModifier}};
  const callbacks=new Map(),Hooks={on(name,fn){const all=callbacks.get(name)??[];all.push(fn);callbacks.set(name,all);return fn;},off(name,fn){callbacks.set(name,(callbacks.get(name)??[]).filter(f=>f!==fn));}};
@@ -68,6 +74,12 @@ test('real UsageEvents tracker and hook order bind the native payment and dispat
  const ctx=f.pay();assert.notEqual(ctx.frequencyReceipt.id,'receipt-1');const receive=f.callbacks.get('createChatMessage')[0];await Promise.all([receive(ctx.message,{},f.user.id),receive(ctx.message,{},f.user.id)]);
  assert.equal(ctx.message.flags[ID].usage.status,'done');assert.equal(dispatches,1);assert.equal(f.master.system.resources.focus.value,2);assert.equal(f.focusItem.system.frequency.value,0);assert.equal(f.errors.length,0);unregister();
 });
+test('a familiar that cannot act stops the real usage card with the reason shown as written',async()=>{
+ const f=fixture();const unregister=registerUsageEvents({...f.options,Hooks:f.Hooks,libWrapper:null,canvas:null,resolveAction:f.provider.resolveAction,requiresActualUse:f.provider.requiresActualUse,tracksFrequency:f.provider.tracksFrequency,executeUsage:f.provider.executeUsage});
+ const ctx=f.pay();f.familiar.canAct=false;await f.callbacks.get('createChatMessage')[0](ctx.message,{},f.user.id);
+ const usage=ctx.message.flags[ID].usage;assert.equal(usage.status,'error');assert.equal(usage.userFacing,true);assert.equal(usage.error,'魔宠目前不能行动。');assert.ok(usageStatusHTML(usage).includes('魔宠目前不能行动。'));
+ assert.equal(f.master.system.resources.focus.value,1);assert.equal(f.master.updates.length,0);unregister();
+});
 test('real tracker observes daily recharge before the second payment and denies the old refund',async()=>{
  const f=fixture();const unregister=registerUsageEvents({...f.options,Hooks:f.Hooks,libWrapper:null,canvas:null,resolveAction:f.provider.resolveAction,tracksFrequency:f.provider.tracksFrequency,executeUsage:f.provider.executeUsage});const old=f.pay();
  f.focusItem.system.frequency.value=1;f.emit('updateItem',f.focusItem,{'system.frequency.value':1},{},f.user.id);const fresh=f.pay();f.master.system.resources.focus.value=2;
@@ -80,19 +92,21 @@ test('source master reassignment to another owned character cannot redirect an a
  const f=fixture(),ctx=f.pay(),other={...f.master,id:'other',uuid:'Actor.other'};f.game.actors.set(other.id,other);f.familiar.system.master.id=other.id;await assert.rejects(f.provider.executeUsage(ctx),/付款/);assert.equal(f.master.updates.length,0);
 });
 
-test('native Performance gets Accompanist without a separate proximity confirmation',async()=>{
- const f=fixture();f.game.user=f.user;let received;const result=await f.provider.interceptCheck((...args)=>{received=args;return 'native';},f.check,f.context,'event','callback');assert.equal(result,'native');assert.equal(received[0].totalModifier,11);assert.equal(f.check.modifiers.length,1);assert.equal(received[1],f.context);assert.deepEqual(received.slice(2),['event','callback']);assert.equal(f.prompts.length,0);assert.equal(received[0].modifiers.at(-1).type,'circumstance');
+test('native Performance offers Accompanist unchecked and adds it only on the player’s selection',async()=>{
+ const f=fixture();f.game.user=f.user;let received;const result=await f.provider.interceptCheck((...args)=>{received=args;return 'native';},f.check,f.context,'event','callback');assert.equal(result,'native');const check=received[0],bonus=check.modifiers.at(-1);
+ assert.equal(check.totalModifier,10);assert.equal(bonus.enabled,false);assert.equal(bonus.type,'circumstance');bonus.ignored=false;check.calculateTotal();assert.equal(check.totalModifier,11);
+ assert.equal(f.check.modifiers.length,1);assert.equal(received[1],f.context);assert.deepEqual(received.slice(2),['event','callback']);assert.equal(f.prompts.length,0);
 });
-test('native master Performance proficiency raises Accompanist to +2',async()=>{const f=fixture({rank:3});await f.provider.interceptCheck(c=>assert.equal(c.totalModifier,12),f.check,f.context);});
+test('native master Performance proficiency raises the selected bonus to +2',async()=>{const f=fixture({rank:3});await f.provider.interceptCheck(c=>{assert.equal(c.totalModifier,10);c.modifiers.at(-1).ignored=false;c.calculateTotal();assert.equal(c.totalModifier,12);},f.check,f.context);});
 test('native stacking retains a stronger circumstance bonus and other status modifiers',async()=>{
- const f=fixture();f.check.modifiers.push(new Modifier({slug:'other',modifier:3,type:'circumstance'}),new Modifier({slug:'status',modifier:1,type:'status'}));await f.provider.interceptCheck(c=>assert.equal(c.totalModifier,14),f.check,f.context);
+ const f=fixture();f.check.modifiers.push(new Modifier({slug:'other',modifier:3,type:'circumstance'}),new Modifier({slug:'status',modifier:1,type:'status'}));await f.provider.interceptCheck(c=>{c.modifiers.at(-1).ignored=false;c.calculateTotal();assert.equal(c.totalModifier,14);},f.check,f.context);
 });
 for(const[reason,mutate]of[
  ['another skill',f=>{f.check.slug='diplomacy';f.context.domains=['diplomacy'];}],['attack roll',f=>f.context.type='attack-roll'],['wrong ability source',f=>f.accompanist.sourceId='fake'],['familiar cannot act',f=>f.familiar.canAct=false],['dead familiar',f=>f.familiar.isDead=true],['wrong native master',f=>f.familiar.system.master.id='other'],['unowned master',f=>f.master.testUserPermission=()=>false],['native reroll',f=>f.context.isReroll=true],
 ])test(`Accompanist bypasses ${reason}`,async()=>{const f=fixture();mutate(f);await f.provider.interceptCheck(c=>assert.equal(c,f.check),f.check,f.context);assert.equal(f.prompts.length,0);});
 test('removing Accompanist before the native check leaves that check intact',async()=>{const f=fixture();f.familiar.items.delete('accompanist');await f.provider.interceptCheck(c=>assert.equal(c,f.check),f.check,f.context);assert.equal(f.prompts.length,0);});
 test('native contextual clone resolves the current master and one repeated middleware adds only once',async()=>{
- const f=fixture();f.context.actor={...f.master};await f.provider.interceptCheck((check,context)=>f.provider.interceptCheck(c=>assert.equal(c.totalModifier,11),check,context),f.check,f.context);assert.equal(f.prompts.length,0);
+ const f=fixture();f.context.actor={...f.master};await f.provider.interceptCheck((check,context)=>f.provider.interceptCheck(c=>{assert.equal(c.modifiers.length,2);assert.equal(c.totalModifier,10);},check,context),f.check,f.context);assert.equal(f.prompts.length,0);
 });
 
 test('sheet rerender replaces its old capture listener and close releases the current root',()=>{

@@ -1,105 +1,244 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {createForceBarrageBridge} from '../scripts/force-barrage.mjs';
-const ID='pf2e-third-party-automation';
-function fixture(overrides={}){
- const user={id:'gm',active:true,isGM:true},actor={id:'a',uuid:'Actor.a',type:'character',canAct:true,isDead:false,items:new Map(),testUserPermission:u=>u===user};
- const entry={id:'e',uuid:'Actor.a.Item.e',actor,system:{slots:{slot3:{value:2}}}},item={id:'s',uuid:'Actor.a.Item.s',actor,system:{},flags:{}};actor.items.set('s',item);actor.items.set('e',entry);
- const users=new Map([['gm',user]]);users.activeGM=user;const game={user,users,actors:new Map([['a',actor]]),messages:new Map(),settings:{get:()=> 'public'}};
- const scene={id:'sc',tokens:new Map()},token={id:'src',uuid:'Scene.sc.Token.src',actor,parent:scene},targets=[1,2].map(i=>({id:`t${i}`,uuid:`Scene.sc.Token.t${i}`,actor:{type:'npc'},parent:scene}));
- const docs=new Map([actor,item,entry,token,...targets].map(d=>[d.uuid,d]));const calls=[],rpcs=new Map(),adapters=new Map(),hooks=new Map();let record,seq=0;
- const ledger={current:()=>record,assertCastIntent:()=>true};
- for(const method of ['claim','startCast','bindCast','startTarget','recordRoll','beginPublication','finishPublication','uncertain','finishWithoutDamage'])ledger[method]=async p=>{calls.push([method,p]);if(method==='claim')record={...p,nonce:'bridge',status:'claimed'};if(method==='bindCast')record={...record,castNonce:p.outcome.castNonce,originalMessageUuid:p.outcome.message.uuid};if(method==='finishPublication'){record.targets??=[];record.targets.push({targetUuid:p.targetUuid,status:'published',messageUuid:p.message.uuid});record.status=record.targets.length===2?'delivered':'producing';}return record;};
- const nativeCasts={addInvocationAdapter:(k,a)=>adapters.set(k,a),withActorResourceLock:(_a,fn)=>fn()};
- const Hooks={on:(n,f)=>{hooks.set(n,f);return f},off:()=>{}};
- let answer={actions:3,allocations:targets.map((t,i)=>({targetUuid:t.uuid,count:i?2:4}))};
- let rolling=0,publishing=0,native=0;const rolls=[];
- const adapter={getMissileCount:()=>6,run:async p=>{calls.push(['adapter',p]);await p.bridge.payAndBindOriginalCast();for(const a of p.allocations){if(!a.count)continue;const roll={async evaluate(){rolling++;this.total=a.count*2;return this},toJSON(){return {class:'DamageRoll',formula:`${a.count}d4+${a.count}`,total:this.total,terms:[]}},async toMessage(data,opts){if(hooks.get('preCreateChatMessage')?.(data)===false)return;publishing++;const m={id:`d${publishing}`,uuid:`ChatMessage.d${publishing}`,...data};game.messages.set(m.id,m);calls.push(['publish',opts]);return m;}};rolls.push(roll);await p.bridge.publishTarget({roll,messageData:{flags:{'pf2e-toolbelt.targetHelper.targets':[a.targetUuid]},flavor:'native',speaker:{actor:'a',token:'src',scene:'sc'}},targetUuid:a.targetUuid});}return {status:'completed'};}};
- const outcome={status:'completed',castNonce:'cast',message:{id:'c',uuid:'ChatMessage.c'},receipt:{state:'used'}};
- const next=async()=>{native++;return 'original'};next.withOutcome=async p=>{native++;calls.push(['cast',p]);return outcome};
- docs.set(outcome.message.uuid,outcome.message);
- const config={game,nativeCasts,ledger,manualDamageRoll:async({roll})=>roll.evaluate(),fromUuid:async u=>docs.get(u)??[...game.messages.values()].find(m=>m.uuid===u),choose:async()=>answer,loadWorkbench:async()=>adapter,assess:()=>({handled:true,eligible:true,rank:3,base:item}),validateTargets:()=>targets,getContext:()=>({token,targets}),randomId:()=>`inv-${++seq}`,onError:()=>{}};
- Object.assign(config,overrides);const bridge=createForceBarrageBridge(config);bridge.register({Hooks,socket:{register:(k,f)=>rpcs.set(k,f)}});
- return {game,user,actor,item,entry,token,targets,calls,ledger,adapter,adapters,rpcs,hooks,bridge,config,next,outcome,rolls,set answer(v){answer=v},get counts(){return {rolling,publishing,native}},run:()=>bridge.interceptCast({item,entry,options:{rank:3}},next)};
+import {readFile} from 'node:fs/promises';
+import {createForceBarrageBridge,skipDamageDialogEvent} from '../scripts/force-barrage.mjs';
+import {FORCE_BARRAGE_SOURCE} from '../scripts/force-barrage-rules.mjs';
+import {MODULE_ID as ID} from '../scripts/rules.mjs';
+
+const CAST='origin:action:slug:cast-a-spell',SPLIT=`flags.${ID}.forceBarrageSplit`;
+function setPath(doc,changes){
+ for(const [path,value] of Object.entries(changes)){const keys=path.split('.'),last=keys.pop();keys.reduce((obj,key)=>obj[key]??={},doc)[last]=structuredClone(value);}
 }
-test('allocation without a visibility checkbox pays once and publishes each positive target once with exact provenance',async()=>{
- const f=fixture();await f.run();assert.deepEqual(f.counts,{native:1,rolling:2,publishing:2});
- const steps=f.calls.map(c=>c[0]);assert.ok(steps.indexOf('cast')<steps.indexOf('startTarget'));assert.equal(steps.at(-1),'finishPublication');
- for(const [i,m]of [...f.game.messages.values()].entries()){
-  assert.deepEqual(m.flags['pf2e-toolbelt'].targetHelper.targets,[f.targets[i].uuid]);
-  assert.equal(m.flags[ID].forceBarrage.castNonce,'cast');assert.equal(m.flags.pf2e.origin.uuid,f.item.uuid);assert.equal(m.flags.pf2e.origin.castRank,3);assert.deepEqual(m.whisper,[]);assert.equal(m.blind,false);
+function place(scene,{id,name,actor}){
+ const doc={id,uuid:`Scene.${scene.id}.Token.${id}`,documentName:'Token',parent:scene,name,actor};
+ doc.object={document:doc};scene.tokens.set(id,doc);return doc;
+}
+
+function fixture({count=2,rank=3,showDamageDialogs=false,choose,nativeDialog=false,volley}={}){
+ const player={id:'player',settings:{showDamageDialogs},targets:new Set()},stranger={id:'stranger',settings:{},targets:new Set()};
+ const actor={id:'a',uuid:'Actor.a',type:'character',items:new Map(),owners:new Set([player]),testUserPermission(user,level){return level==='OWNER'&&this.owners.has(user)}};
+ const entry={id:'e',type:'spellcastingEntry',actor,isSpontaneous:true,system:{prepared:{value:'spontaneous'},slots:{[`slot${rank}`]:{value:1,max:2}}}};
+ const base={id:'s',uuid:'Actor.a.Item.s',type:'spell',rank:1,sourceId:FORCE_BARRAGE_SOURCE,actor,flags:{},system:{location:{value:'e',signature:true},level:{value:1},rules:[],overlays:{},traits:{value:['concentrate','force','manipulate']},time:{value:'1 to 3'},range:{value:'120 feet'},area:null,duration:{value:'',sustained:false},damage:{d0:{applyMod:false,category:null,formula:'1d4+1',kinds:['damage'],materials:[],type:'force'}}}};
+ actor.items.set(base.id,base);actor.items.set(entry.id,entry);
+ const scene={id:'sc',tokens:new Map()};
+ const game={user:player,world:{id:'ujx5r8oipw7ercdr'},system:{id:'pf2e'},scenes:new Map([[scene.id,scene]]),messages:new Map(),modules:new Map()};
+ const token=place(scene,{id:'src',name:'Caster',actor});
+ const targets=Array.from({length:count},(_,i)=>place(scene,{id:`t${i}`,name:`Goblin ${i+1}`,actor:{uuid:`Actor.g${i}`,type:'npc'}}));
+ for(const target of targets)player.targets.add(target.object);
+ const hooks=new Map(),Hooks={on(name,fn){hooks.set(name,fn);return name},off(name){hooks.delete(name)}};
+ const posted=[],rolls=[],updates=[],errors=[];
+ // Mirrors Foundry: preCreate hooks see the pending document and may edit its source.
+ function post(data,author=game.user){
+  const message={author,...data,updateSource(changes){setPath(this,changes)}};
+  if(hooks.get('preCreateChatMessage')(message)===false)return null;
+  posted.push(message);return message;
  }
- assert.ok(f.calls.filter(c=>c[0]==='publish').every(c=>c[1].messageMode==='public'));
-});
-test('each paid Force Barrage target waits for native damage acceptance before rolling or publishing',async()=>{
- let accept;const pending=new Promise(resolve=>accept=resolve),f=fixture({manualDamageRoll:async({roll})=>{await pending;return roll.evaluate()}}),run=f.run();await new Promise(resolve=>setTimeout(resolve,15));try{assert.deepEqual(f.counts,{native:1,rolling:0,publishing:0});assert.equal(f.calls.some(c=>c[0]==='recordRoll'),false)}finally{accept();await run}assert.deepEqual(f.counts,{native:1,rolling:2,publishing:2});
-});
-test('closing paid Force Barrage damage creates no die or target card and never recasts automatically',async()=>{
- const f=fixture({manualDamageRoll:async()=>null});await assert.rejects(f.run(),/取消/);assert.deepEqual(f.counts,{native:1,rolling:0,publishing:0});assert.equal(f.calls.some(c=>c[0]==='recordRoll'||c[0]==='beginPublication'),false);assert.equal(f.calls.filter(c=>c[0]==='uncertain').length,1);
-});
-test('cancel and malformed allocation create no claim, native Cast, die, or card',async()=>{
- const f=fixture();f.answer=null;await f.run();assert.deepEqual(f.counts,{native:0,rolling:0,publishing:0});assert.equal(f.calls.length,0);
- f.answer={actions:3,visibilityConfirmed:true,allocations:f.targets.map(t=>({targetUuid:t.uuid,count:NaN}))};await assert.rejects(f.run());assert.equal(f.calls.length,0);
-});
-test('unrelated casts preserve original continuation without loading macro',async()=>{
- const f=fixture();const bridge=createForceBarrageBridge({...f.config,assess:()=>({handled:false}),loadWorkbench:()=>{throw Error('must not load')}});assert.equal(await bridge.interceptCast({item:f.item,entry:f.entry,options:{}},f.next),'original');assert.equal(f.counts.native,1);
-});
-test('local simultaneous double Cast is rejected before a second dialog or payment',async()=>{
- const f=fixture();let release;const pending=new Promise(r=>release=r);const bridge=createForceBarrageBridge({...f.config,choose:()=>pending});bridge.register({Hooks:{on(){},off(){}},socket:{register(){}}});
- const one=bridge.interceptCast({item:f.item,entry:f.entry,options:{rank:3}},f.next);await assert.rejects(bridge.interceptCast({item:f.item,entry:f.entry,options:{rank:3}},f.next));release(null);await one;assert.equal(f.counts.native,0);
-});
-test('failed or disrupted native Cast never evaluates damage or retries payment',async()=>{
- for(const status of ['disrupted','throw']){const f=fixture();f.next.withOutcome=async()=>{f.calls.push(['cast']);if(status==='throw')throw Error('lost response');return {...f.outcome,status};};await assert.rejects(f.run());assert.equal(f.counts.rolling,0);assert.equal(f.calls.filter(c=>c[0]==='cast').length,1);assert.equal(f.calls.some(c=>c[0]===(status==='disrupted'?'finishWithoutDamage':'uncertain')),true);}
-});
-test('second target publication failure preserves first card and never retries rolls or payment',async()=>{
- const f=fixture();f.ledger.finishPublication=async p=>{f.calls.push(['finishPublication',p]);if(p.targetUuid===f.targets[1].uuid)throw Error('lost message response');return {nonce:'bridge'};};await assert.rejects(f.run(),/lost message/);assert.deepEqual(f.counts,{native:1,rolling:2,publishing:2});assert.equal(f.calls.filter(c=>c[0]==='uncertain').length,1);assert.equal(f.calls.some(c=>c[0]==='finish'),false);
-});
-test('GM handoff before confirmation rejects prior to claim and original payment',async()=>{
- const f=fixture();const bridge=createForceBarrageBridge({...f.config,choose:async()=>{f.game.users.activeGM={id:'other',active:true};return {actions:3,visibilityConfirmed:true,allocations:f.targets.map((t,i)=>({targetUuid:t.uuid,count:i?2:4}))}}});await assert.rejects(bridge.interceptCast({item:f.item,entry:f.entry,options:{rank:3}},f.next));assert.equal(f.counts.native,0);
-});
-test('GM handoff during native damage-card rendering vetoes publication after the roll without replay',async()=>{
- const f=fixture(),nativeRun=f.adapter.run,reported=[];
- const bridge=createForceBarrageBridge({...f.config,onError:error=>reported.push(error)});
- bridge.register({Hooks:{on:(name,fn)=>f.hooks.set(name,fn),off(){}},socket:{register(){}}});
- f.adapter.run=p=>nativeRun({...p,bridge:{...p.bridge,publishTarget:async data=>{
-  data.roll.toMessage=async message=>{f.game.users.activeGM={id:'replacement',active:true};const allowed=f.hooks.get('preCreateChatMessage')?.(message);assert.equal(allowed,false);return undefined;};
-  return p.bridge.publishTarget(data);
- }}});
- await assert.rejects(bridge.interceptCast({item:f.item,entry:f.entry,options:{rank:3}},f.next),/消息|主GM/);assert.equal(f.counts.native,1);assert.equal(f.counts.rolling,1);assert.equal(f.game.messages.size,0);
- assert.equal(reported.length,1,'One invocation reports its first useful failure once');assert.match(reported[0].message,/主GM/);
-});
-test('Core14 DialogV2 cancel callback retains cancellation when null would fall back to action name',async t=>{
- const prior=globalThis.foundry;t.after(()=>{globalThis.foundry=prior});let calls=0;
- globalThis.foundry={applications:{api:{DialogV2:{wait:async config=>{if(++calls===1)return 3;const button=config.buttons.find(b=>b.action==='cancel');return await button.callback()??button.action;}}}}};
- const f=fixture(),bridge=createForceBarrageBridge({...f.config,choose:undefined});
- await bridge.interceptCast({item:f.item,entry:f.entry,options:{rank:3}},f.next);assert.equal(calls,2);assert.deepEqual(f.counts,{native:0,rolling:0,publishing:0});assert.equal(f.calls.length,0);
+ const damageCard=(origin=base.uuid)=>({flags:{pf2e:{context:{type:'damage-roll',target:null},target:null,origin:{uuid:origin,actor:actor.uuid,type:'spell',castRank:rank}}}});
+ const castCard=()=>({actor,token,blind:false,whisper:[],speaker:{actor:actor.id,scene:scene.id,token:token.id},
+  flags:{pf2e:{origin:{uuid:base.uuid,actor:actor.uuid,type:'spell',castRank:rank,rollOptions:['origin:item:slug:force-barrage',CAST]},casting:{id:entry.id}}}});
+ // ChatMessagePF2e#item rebuilds the cast from the card's rank through loadVariant.
+ const spell=rank===base.rank?base:{...base,rank,original:base};
+ spell.clone=function(changes,options){
+  assert.equal(options?.keepId,true);
+  const formula=changes.system.damage.d0.formula,rank=this.rank;
+  return {async rollDamage(event){
+   const index=rolls.length;rolls.push({event,formula,rank});
+   if(volley)return volley({index,formula});
+   post(damageCard());return {total:index+1};
+  }};
+ };
+ const card={id:'cast',author:player,item:spell,...castCard(),async update(changes){updates.push({rolled:rolls.length,changes:structuredClone(changes)});setPath(this,changes);}};
+ game.messages.set(card.id,card);
+ const options={game,onError:error=>errors.push(error)};
+ if(!nativeDialog)options.choose=choose??(async()=>({actions:3,allocations:targets.map((t,i)=>({targetUuid:t.uuid,count:[4,2,0][i]??0}))}));
+ createForceBarrageBridge(options).register({Hooks});
+ function render(message=card){
+  const nodes=[],doc={createElement:tag=>{const node={tag,dataset:{},listeners:{},addEventListener(name,fn){this.listeners[name]=fn},remove(){nodes.splice(nodes.indexOf(node),1)}};return node}};
+  const content={ownerDocument:doc,append:node=>nodes.push(node),querySelector(selector){assert.equal(selector,'[data-tpa-force-barrage]');return nodes.find(node=>'tpaForceBarrage' in node.dataset)??null}};
+  const damage={disabled:false,after:node=>nodes.push(node)};
+  hooks.get('renderChatMessageHTML')(message,{querySelector:selector=>selector==='.message-content'?content:selector==='[data-action="spell-damage"]'?damage:null});
+  return {control:content.querySelector('[data-tpa-force-barrage]'),damage};
+ }
+ const click=control=>control.listeners.click({preventDefault(){},stopPropagation(){}});
+ return {game,player,stranger,actor,entry,base,spell,scene,token,targets,card,posted,rolls,updates,errors,post,damageCard,castCard,render,click,
+  stamps:()=>posted.filter(message=>message.flags[ID]?.forceBarrageVolley)};
+}
+function withDialog(t,wait,values){
+ const prior={foundry:globalThis.foundry,FormData:globalThis.FormData};
+ t.after(()=>Object.assign(globalThis,prior));
+ globalThis.foundry={applications:{api:{DialogV2:{wait}}}};
+ globalThis.FormData=class{get(key){return values()[key]}};
+}
+
+test('only the caster owner who posted the cast card gets the split button',()=>{
+ const f=fixture();
+ const own=f.render();assert.equal(own.control.tag,'button');assert.equal(own.control.textContent,'分弹');assert.equal(own.damage.disabled,false);
+ f.game.user=f.stranger;assert.equal(f.render().control,null,'a viewer who does not own the caster');
+ f.actor.owners.add(f.stranger);assert.equal(f.render().control,null,'a co-owner who did not post the card cannot write its flag');
+ f.game.user=f.player;f.card.whisper=['gm'];
+ const hidden=f.render();assert.equal(hidden.control,null);assert.equal(hidden.damage.disabled,false,'a private cast keeps the native damage button');
 });
 
-for(const brokenReporter of [false,true])test('confirmation failure reaches the invoking-client reporter and preserves the original error'+(brokenReporter?' even when reporting throws':''),async()=>{
- const f=fixture(),failure=Error('角色所有者权限已改变'),reported=[];
- const bridge=createForceBarrageBridge({...f.config,validateTargets:()=>{throw failure},onError:error=>{reported.push(error);if(brokenReporter)throw Error('notification unavailable')}});
- await assert.rejects(bridge.interceptCast({item:f.item,entry:f.entry,options:{rank:3}},f.next),error=>error===failure);
- assert.deepEqual(reported,[failure]);
- assert.deepEqual(f.counts,{native:0,rolling:0,publishing:0});assert.equal(f.calls.length,0);
+for(const showDamageDialogs of [false,true])test(`each target gets one native rollDamage at the cast rank with a dialog-skipping event (showDamageDialogs ${showDamageDialogs})`,async()=>{
+ const f=fixture({showDamageDialogs});
+ await f.click(f.render().control);
+ assert.deepEqual(f.errors,[]);
+ assert.deepEqual(f.rolls.map(({formula,rank})=>[formula,rank]),[['4d4+4',3],['2d4+2',3]]);
+ for(const {event} of f.rolls)assert.deepEqual(event,{target:null,shiftKey:showDamageDialogs,ctrlKey:false,metaKey:false});
+ assert.equal(f.base.system.damage.d0.formula,'1d4+1');
+ const recipients=f.targets.map(t=>({actor:t.actor.uuid,token:t.uuid}));
+ assert.deepEqual(f.posted.map(m=>m.flags.pf2e.context.target),recipients);
+ assert.deepEqual(f.posted.map(m=>m.flags.pf2e.target),recipients);
+ assert.deepEqual(f.posted.map(m=>m.flags[ID].forceBarrageVolley),[{count:4},{count:2}]);
+ assert.deepEqual(f.updates[0],{rolled:0,changes:{[SPLIT]:{actions:3,targets:[{token:f.targets[0].uuid,count:4},{token:f.targets[1].uuid,count:2}],completed:0,state:'rolling'}}},'the card is marked before the first roll');
+ assert.deepEqual(f.card.flags[ID].forceBarrageSplit,{actions:3,targets:[{token:f.targets[0].uuid,count:4},{token:f.targets[1].uuid,count:2}],completed:2,state:'done'});
+ assert.equal(f.entry.system.slots.slot3.value,1,'the native cast already spent the slot');
 });
 
-test('delivery failure reports its original reason once and keeps the no-replay receipt',async()=>{
- const f=fixture(),failure=Error('准确伤害卡未能确认'),reported=[];
- f.ledger.finishPublication=async()=>{throw failure};
- const bridge=createForceBarrageBridge({...f.config,onError:error=>reported.push(error)});
- bridge.register({Hooks:{on:(name,fn)=>f.hooks.set(name,fn),off(){}},socket:{register(){}}});
- await assert.rejects(bridge.interceptCast({item:f.item,entry:f.entry,options:{rank:3}},f.next),error=>error===failure);
- assert.deepEqual(reported,[failure]);assert.deepEqual(f.counts,{native:1,rolling:1,publishing:1});
- assert.equal(f.calls.filter(call=>call[0]==='uncertain').length,1);
+test('a single-rank card rolls the learned spell itself and skips zero-missile targets',async()=>{
+ const f=fixture({rank:1,count:3,choose:async({targets})=>({actions:2,allocations:targets.map((t,i)=>({targetUuid:t.uuid,count:[1,0,1][i]}))})});
+ assert.equal(f.card.item,f.base);
+ await f.click(f.render().control);
+ assert.deepEqual(f.errors,[]);
+ assert.deepEqual(f.rolls.map(({formula,rank})=>[formula,rank]),[['1d4+1',1],['1d4+1',1]]);
+ assert.deepEqual(f.posted.map(m=>m.flags.pf2e.context.target.token),[f.targets[0].uuid,f.targets[2].uuid]);
 });
 
-test('failed uncertainty recording and a broken reporter cannot hide the original delivery error',async()=>{
- const f=fixture(),failure=Error('准确伤害卡未能确认'),recordFailure=Error('分弹回执未确认'),reported=[];
- f.ledger.finishPublication=async()=>{throw failure};
- f.ledger.uncertain=async p=>{f.calls.push(['uncertain',p]);throw recordFailure};
- const bridge=createForceBarrageBridge({...f.config,onError:error=>{reported.push(error);throw Error('notification unavailable')}});
- bridge.register({Hooks:{on:(name,fn)=>f.hooks.set(name,fn),off(){}},socket:{register(){}}});
- await assert.rejects(bridge.interceptCast({item:f.item,entry:f.entry,options:{rank:3}},f.next),error=>error===failure);
- assert.deepEqual(reported,[failure]);assert.deepEqual(f.counts,{native:1,rolling:1,publishing:1});
- assert.equal(f.calls.filter(call=>call[0]==='uncertain').length,1);
+test('only the awaited roll is targeted; other cards and a roll that posts nothing leave later cards alone',async()=>{
+ let f;
+ f=fixture({volley:({index})=>{
+  if(index>0)return null;
+  f.post(f.damageCard('Actor.a.Item.other'));
+  f.post(f.damageCard(),f.stranger);
+  // Toolbelt's own hook may already have listed every current target.
+  const own=f.damageCard();own.flags['pf2e-toolbelt']={targetHelper:{type:'damage',targets:f.targets.map(t=>t.uuid)}};f.post(own);
+  return {total:5};
+ }});
+ f.game.modules.set('pf2e-toolbelt',{active:true});
+ await f.click(f.render().control);
+ const stamped=f.stamps();
+ assert.equal(stamped.length,1);assert.equal(stamped[0],f.posted[2]);
+ assert.deepEqual(stamped[0].flags['pf2e-toolbelt'].targetHelper,{type:'damage',targets:[f.targets[0].uuid]});
+ for(const other of f.posted.slice(0,2))assert.equal(other.flags.pf2e.context.target,null);
+ assert.equal(f.errors.length,1);assert.match(f.errors[0].message,/没有生成/);
+ assert.deepEqual(f.card.flags[ID].forceBarrageSplit.completed,1);assert.equal(f.card.flags[ID].forceBarrageSplit.state,'stopped');
+ const later=f.post(f.damageCard());
+ assert.equal(later.flags.pf2e.context.target,null,'a later native roll of the same spell is not targeted');assert.equal(later.flags[ID],undefined);
+ assert.match(f.render().control.textContent,/^分弹没有完成（已出 1\/2 张伤害卡）：Goblin 1 4 枚、Goblin 2 2 枚。/);
+});
+
+test('a split card turns its button into a status line and cannot be split again',async()=>{
+ const f=fixture(),first=f.render().control;
+ await f.click(first);
+ const after=f.render();
+ assert.equal(after.control.tag,'p');assert.equal(after.control.textContent,'已分弹（3 动作）：Goblin 1 4 枚、Goblin 2 2 枚。');assert.equal(after.damage.disabled,true);
+ const updates=f.updates.length;
+ await f.click(first);
+ assert.equal(f.rolls.length,2);assert.equal(f.updates.length,updates);assert.deepEqual(f.errors,[]);
+ const label=f.render(f.posted[0]).control;
+ assert.equal(label.textContent,'目标：Goblin 1，4 枚飞弹。应用伤害时只选中这个目标。');
+});
+
+test('a card split by the 0.11 cast flow shows as split and keeps its native damage button disabled',()=>{
+ const f=fixture();f.card.flags[ID]={forceBarrageCast:{bridgeNonce:'old',fingerprint:'a'.repeat(64)}};
+ const old=f.render();assert.equal(old.control.tag,'p');assert.equal(old.control.textContent,'这次施法在施放时已经分弹，以聊天里的伤害卡为准。');assert.equal(old.damage.disabled,true);
+});
+
+test('cancelling the split writes nothing, rolls nothing and leaves the spent slot alone',async()=>{
+ const f=fixture({choose:async()=>null});
+ await f.click(f.render().control);
+ assert.deepEqual(f.rolls,[]);assert.deepEqual(f.updates,[]);assert.deepEqual(f.errors,[]);
+ assert.equal(f.entry.system.slots.slot3.value,1);
+ assert.equal(f.render().control.tag,'button','the card can still be split later');
+});
+
+test('splitting needs targets on the cast scene and the spell that was cast',async()=>{
+ let asked=0;
+ const f=fixture({choose:async()=>{asked++;return null}});
+ f.player.targets.clear();
+ await f.click(f.render().control);
+ assert.equal(asked,0);assert.match(f.errors[0].message,/请选择 1 至 15 个/);
+ const g=fixture();g.card.item={...g.base,rank:5};
+ await g.click(g.render().control);
+ assert.match(g.errors[0].message,/法术已经改变/);assert.deepEqual(g.rolls,[]);assert.deepEqual(g.updates,[]);
+});
+
+test('eligible cast cards suppress the Workbench auto damage roll when they are created',()=>{
+ const f=fixture();
+ assert.equal(f.post(f.castCard()).flags['xdy-pf2e-workbench']?.noAutoDamageRoll,true);
+ const privateCast=f.castCard();privateCast.whisper=['gm'];
+ assert.equal(f.post(privateCast).flags['xdy-pf2e-workbench'],undefined);
+ const shown=f.castCard();shown.flags.pf2e.origin.rollOptions=['origin:item:slug:force-barrage'];
+ assert.equal(f.post(shown).flags['xdy-pf2e-workbench'],undefined,'a description posted from the sheet is not a cast');
+ assert.equal(f.post(f.damageCard()).flags['xdy-pf2e-workbench'],undefined);
+});
+
+test('one target is asked only for the action count',async t=>{
+ const f=fixture({count:1,nativeDialog:true});let dialogs=0;
+ withDialog(t,async config=>{
+  dialogs++;
+  assert.match(config.content,/全部飞弹命中 <strong>Goblin 1<\/strong>/);assert.match(config.content,/2 动作 · 4 枚/);
+  assert.doesNotMatch(config.content,/type="number"|已分配/);
+  return config.buttons.find(b=>b.action==='split').callback(null,{form:{}});
+ },()=>({actions:'2'}));
+ await f.click(f.render().control);
+ assert.equal(dialogs,1);assert.deepEqual(f.errors,[]);assert.deepEqual(f.rolls.map(r=>r.formula),['4d4+4']);
+});
+
+test('several targets are dealt missiles in selection order and re-dealt when the action count changes',async t=>{
+ const f=fixture({count:3,nativeDialog:true});
+ f.game.pf2e={settings:{tokens:{nameVisibility:true}}};
+ f.targets[0].playersCanSeeName=true;f.targets[1].playersCanSeeName=false;f.targets[2].playersCanSeeName=true;
+ let form;
+ withDialog(t,async config=>{
+  assert.match(config.content,/Goblin 1 <input type="number" name="target0" min="0" max="6" value="1"/);
+  assert.match(config.content,/目标 2 <input type="number" name="target1" min="0" max="6" value="1"/);
+  assert.match(config.content,/Goblin 3 <input type="number" name="target2" min="0" max="6" value="0"/);
+  assert.doesNotMatch(config.content,/Goblin 2/);assert.match(config.content,/已分配 2 \/ 2 枚/);
+  const select={value:'1'},inputs=[1,1,0].map(valueAsNumber=>({valueAsNumber})),total={};
+  for(const element of [select,...inputs]){element.listeners={};element.addEventListener=(name,fn)=>element.listeners[name]=fn;element.setCustomValidity=message=>element.validity=message;}
+  form={elements:{namedItem:name=>name==='actions'?select:inputs[Number(name.at(-1))]},querySelector:()=>total};
+  config.render({},{element:{querySelector:()=>form}});
+  select.value='3';select.listeners.change();
+  assert.deepEqual(inputs.map(i=>i.valueAsNumber),[2,2,2]);assert.equal(total.textContent,'已分配 6 / 6 枚');assert.equal(inputs[0].validity,'');
+  inputs[2].valueAsNumber=0;inputs[2].listeners.input();
+  assert.equal(total.textContent,'已分配 4 / 6 枚');assert.ok(inputs[0].validity);
+  select.value='2';select.listeners.change();
+  assert.deepEqual(inputs.map(i=>i.valueAsNumber),[2,1,1]);assert.equal(total.textContent,'已分配 4 / 4 枚');assert.equal(inputs[0].validity,'');
+  return config.buttons.find(b=>b.action==='split').callback(null,{form:{}});
+ },()=>({actions:'2',target0:'2',target1:'1',target2:'1'}));
+ await f.click(f.render().control);
+ assert.deepEqual(f.errors,[]);assert.deepEqual(f.rolls.map(r=>r.formula),['2d4+2','1d4+1','1d4+1']);
+});
+
+for(const close of [false,true])test(`${close?'closing the window':'the cancel button'} cancels the split`,async t=>{
+ const f=fixture({nativeDialog:true});
+ withDialog(t,async config=>{
+  if(close)return null;
+  const button=config.buttons.find(b=>b.action==='cancel');
+  // Core 14 falls back to the action name only when the callback returns nullish.
+  return await button.callback()??button.action;
+ },()=>({}));
+ await f.click(f.render().control);
+ assert.deepEqual(f.rolls,[]);assert.deepEqual(f.updates,[]);assert.deepEqual(f.errors,[]);
+});
+
+// Contract with the installed PF2e bundle, located by shape rather than by
+// minified local names.
+test('native rollDamage reads its first argument as the click event, and the split event skips the damage window',async()=>{
+ const path=process.env.PF2E_NATIVE_BUNDLE??process.env.FVTT_PF2E_BUNDLE;
+ assert.ok(path,'Set PF2E_NATIVE_BUNDLE (or FVTT_PF2E_BUNDLE) to the PF2e system bundle; this contract cannot be checked without it.');
+ const source=await readFile(path,'utf8');
+ const method=/async rollDamage\((\w+)(?:, \w+)*\) \{\s*let \w+ = htmlClosest\(\1\.target, [`'"]\[data-cast-rank\][`'"]\)[\s\S]*?\n\t\}\n/.exec(source);
+ assert.ok(method,'SpellPF2e#rollDamage no longer starts with htmlClosest(<first argument>.target, "[data-cast-rank]"). Force Barrage passes a synthetic event there; recheck the native call before relying on it.');
+ const [body,event]=method;
+ assert.match(body,new RegExp(`eventToRollParams\\(${event}, \\{ type: [\`'"]damage[\`'"] \\}\\)`),'rollDamage no longer reads the damage dialog choice from the same event.');
+ assert.match(body,/DamagePF2e\.roll\(/,'rollDamage no longer posts through DamagePF2e.roll.');
+ const start=source.indexOf('function isRelevantEvent('),end=source.indexOf('function eventToMessageMode(',start);
+ assert.ok(start>=0&&end>start,'isRelevantEvent and eventToRollParams are no longer adjacent named functions; recheck the Shift mapping.');
+ for(const showDamageDialogs of [false,true]){
+  const game={user:{isGM:false,settings:{showDamageDialogs}}};
+  const eventToRollParams=new Function('game',`${source.slice(start,end)};return eventToRollParams;`)(game);
+  assert.deepEqual(eventToRollParams(skipDamageDialogEvent(game),{type:'damage'}),{skipDialog:true},`showDamageDialogs ${showDamageDialogs}`);
+ }
 });

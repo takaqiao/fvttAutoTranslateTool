@@ -5,6 +5,7 @@ import {reactionPermitted} from './reaction-restriction.mjs';
 import {publicTargetName} from './native-context.mjs';
 import {isActualUseMessage} from './usage-events.mjs';
 import {ELECTRICITY_SETTLEMENT_WORLDS} from './world-gates.mjs';
+import {UserFacingError} from './errors.mjs';
 
 export const ELECTRICITY_MODULE_ID='pf2e-third-party-automation';
 export const ELECTRICITY_SOURCES=Object.freeze({
@@ -13,6 +14,7 @@ export const ELECTRICITY_SOURCES=Object.freeze({
  shell:'Compendium.battlezoo-eldamon-pf2e.eldamon-features.Item.FBc2TxqWSRomT9fC',
  surge:'Compendium.battlezoo-eldamon-pf2e.powers.Item.veFrnrxYjlqca13w',
  anvil:'Compendium.battlezoo-eldamon-pf2e.powers.Item.hQOa1yaP9C6wajNn',
+ retributive:'Compendium.battlezoo-eldamon-pf2e.powers.Item.geZCat82IOuShmmk',
  static:'Compendium.battlezoo-eldamon-pf2e.powers.Item.KWQgx7RMeY3RKW6J',
  shot:'Compendium.battlezoo-eldamon-pf2e.powers.Item.QIYppaP0zcGvb5Bd',
  chain:'Compendium.battlezoo-eldamon-pf2e.powers.Item.fzV5Ly3a9nEsfcAJ',
@@ -39,22 +41,36 @@ const visibleTo=(message,user)=>!!message&&!!user&&(user.isGM===true||!message.b
 const tokenUuid=s=>s?.scene&&s?.token?`Scene.${s.scene}.Token.${s.token}`:null;
 const normalized=s=>s?.replace(/(\.conditions)\.(?!Item\.)/,'$1.Item.');
 export const electricityEffects=(actor,source)=>values(actor?.items).filter(i=>normalized(sourceUuid(i))===source);
-/** An actor that can start or settle electricity work: the element feature, a
- * reviewed power or Resistant Shell, or a Charged or Shocked effect left by
- * someone else, which that actor's next electricity damage still has to settle. */
-const TRACKED_SOURCES=new Set([...Object.values(S),ELECTRICITY_BASIC_SOURCES.element]);
-export const hasElectricitySource=actor=>values(actor?.items).some(i=>TRACKED_SOURCES.has(normalized(sourceUuid(i))));
-export function hasActiveElectricity(actor){
+export const shockedAttackNote='措手不及适用于电击基础伤害的武器、电击或高等电击符文，以及静电冲击和电能射击。其他临时附加电伤请在攻击窗口手动调整。';
+export const activeElectricityEffect=item=>item?.isExpired!==true&&item?.system?.expired!==true&&!item?.isSuppressed&&!item?.suppressed;
+const TRACKED_SOURCES=new Set([S.charged,S.shocked,S.chain]);
+const needsCleanup=(item,source)=>source===S.charged||source===S.shocked&&!!item.flags?.[ID]?.electricityShock?.expires;
+const usableSource=(item,source)=>TRACKED_SOURCES.has(source)&&activeElectricityEffect(item);
+function pendingElectricityWork(actor){
  const state=actor.flags?.[ID]?.electricity;
- if(Object.keys(state?.pendingShocks??{}).length>0||Object.values(state?.operations??{}).some(r=>r.status==='started'))return true;
- return values(actor.items).some(item=>{
+ return Object.keys(state?.pendingShocks??{}).length>0||Object.values(state?.operations??{}).some(r=>r.status==='started');
+}
+export const hasElectricitySource=actor=>values(actor?.items).some(item=>usableSource(item,normalized(sourceUuid(item))));
+export const hasActiveElectricity=actor=>pendingElectricityWork(actor)||values(actor.items).some(item=>needsCleanup(item,normalized(sourceUuid(item))));
+export function electricityActorMembership(actor){
+ let cleanup=pendingElectricityWork(actor),sourceAvailable=false;
+ const items=actor.items;
+ for(const item of items?.values?.()??Array.from(items??[])){
   const source=normalized(sourceUuid(item));
-  return source===S.charged||source===S.shocked&&item.flags?.[ID]?.electricityShock?.expires;
- });
+  cleanup||=needsCleanup(item,source);
+  sourceAvailable||=usableSource(item,source);
+  if(cleanup&&sourceAvailable)break;
+ }
+ return {cleanup,sourceAvailable};
 }
 export const electricityState=actor=>copy(actor?.flags?.[ID]?.electricity??{version:1,damage:{},operations:{},pendingShocks:{}});
 const liveToken=t=>t?.documentName==='Token'&&t.actor&&t.parent?.tokens?.get(t.id)===t;
-const ownCharge=i=>i?.flags?.[ID]?.electricityCharge?.ownPower===true;
+export function knownOwnCharges(item){
+ const proof=item?.flags?.[ID]?.electricityCharge,total=item?.system?.badge?.value??0;
+ if(Number.isInteger(proof?.ownCount))return proof.total===total?Math.min(total,proof.ownCount):0;
+ return proof?.ownPower===true?total:0;
+}
+const ownCharge=item=>!!item&&item.system.badge.value===knownOwnCharges(item);
 const shell=actor=>values(actor.items).some(i=>sourceUuid(i)===S.shell);
 const siphon=r=>r?.snapshot?.siphon?.applies===true;
 const frame=combat=>combat?.started?`${combat.id}:${combat.round}:${combat.turn}`:null;
@@ -102,6 +118,26 @@ export function electricityShieldActivity(actor,game){
  const expiry=record.expires;if(expiry){const combat=game.combats?.get?.(expiry.combatId)??(game.combat?.id===expiry.combatId?game.combat:null),index=combat?.turns?.findIndex(t=>t.id===expiry.combatantId)??-1;
   if(!combat?.started||index<0||combat.round>expiry.round||combat.round===expiry.round&&combat.turn>=index)return null;}
  return record;
+}
+export async function electricityPowerCheck(game,message,fromUuid){
+ const pf=message?.flags?.pf2e,c=pf?.context;
+ if(!message?.isCheckRoll||!message.rolls?.[0]?._evaluated||game.messages.get(message.id)!==message)return null;
+ const prefix=ID+':metapower:',markers=(c?.options??[]).filter(o=>typeof o==='string'&&o.startsWith(prefix));
+ if(markers.length!==1)return null;
+ const [id,nonce]=markers[0].slice(prefix.length).split(':'),card=game.messages.get(id);
+ const casterUuid=card?.flags?.[ID]?.metapowerUse?.actorUuid;if(!casterUuid)return null;
+ const caster=await fromUuid(casterUuid);
+ const r=caster?.flags?.[ID]?.metapower?.receipts?.[nonce];
+ if(!r||r.status!=='committed'||r.messageUuid!==card?.uuid||card.flags?.pf2e?.origin?.uuid!==r.itemUuid||pf.origin?.uuid!==r.itemUuid||siphon(r))return null;
+ const save=[S.anvil,S.retributive].includes(r.sourceUuid)&&c.type==='saving-throw',attack=r.sourceUuid===S.static&&c.type==='attack-roll';
+ if(!save&&!attack)return null;
+ const target=await fromUuid(save?tokenUuid(message.speaker):c.target?.token),source=await fromUuid(tokenUuid(card.speaker));
+ if(!liveToken(target)||!liveToken(source)||source.actor.uuid!==caster.uuid||source.parent!==target.parent||r.sourceUuid!==S.anvil&&(r.selection?.targetUuids?.length!==1||r.selection.targetUuids[0]!==target.uuid))return null;
+ const roller=save?target.actor:caster,authorUser=game.users.get(author(message));
+ if(!authorUser||!roller.testUserPermission?.(authorUser,'OWNER')||message.speaker?.actor!==roller.id||tokenUuid(message.speaker)!==(save?target:source).uuid)return null;
+ if(caster.items.get(r.itemUuid?.split('.').at(-1))?.uuid!==r.itemUuid||sourceUuid(caster.items.get(r.itemUuid.split('.').at(-1)))!==r.sourceUuid)return null;
+ const key=encodeURIComponent(`channel:${caster.uuid}:${nonce}:${target.uuid}`).replaceAll('.','%2E');
+ return {r,card,source,target,key,effectKey:`channel:${caster.uuid}:${nonce}`,outcome:c.outcome};
 }
 export function receiptMatches(message,record){
  const pf=message?.flags?.pf2e,options=pf?.context?.options??[];
@@ -155,7 +191,7 @@ export function createElectricityLedger({game,reactionRestriction,fromUuid,recei
  // The provider supplies the live hook-maintained receipt projection. Without
  // it, native receipt settlement fails closed; ordinary actions never scan chat.
  const gm=()=>{if(game.user?.id!==game.users.activeGM?.id)throw Error('电元素结算需要当前主 GM。');};
- const owner=(actor,user)=>{gm();if(!user||game.users.get(user.id)!==user||!actor?.testUserPermission?.(user,'OWNER'))throw Error('需要当前角色的拥有者权限。');};
+ const owner=(actor,user)=>{gm();if(!user||game.users.get(user.id)!==user||!actor?.testUserPermission?.(user,'OWNER'))throw new UserFacingError('需要当前角色的拥有者权限。');};
  const save=async(actor,state,options={})=>{
   gm();const path=`flags.${ID}.electricity`,update={[path]:state};
   // Native updates recursively merge: omission alone cannot consume or expire
@@ -173,39 +209,42 @@ export function createElectricityLedger({game,reactionRestriction,fromUuid,recei
   return {actor,receipt:r,message:m,item};
  }
  async function effectSource(source,flags,context){
-  const template=await fromUuid(source);if(!template||template.type!=='effect')throw Error('无法取得原始电元素效果，请检查爱达梦规则包。');
+  const template=await fromUuid(source);if(!template||template.type!=='effect')throw new UserFacingError('无法取得电击元素效果，请检查艾达蒙规则包。');
   const data=template.toObject();delete data._id;data._stats={...data._stats,compendiumSource:source};
   data.flags={...data.flags,[ID]:{...data.flags?.[ID],...flags}};data.system.context=context;return data;
  }
- async function charge(actor,state,key,{gain=false,clear=false,context=null}={}){
+ async function charge(actor,state,key,{gain=false,clear=false,keepOwn=false,context=null}={}){
   let op=state.operations[key];if(op?.status==='done')return;
-  const effects=electricityEffects(actor,S.charged).filter(i=>i.system.badge?.value>0);if(effects.length>1)throw Error('存在多个蓄电效果，请由 GM 核对。');
+  const effects=electricityEffects(actor,S.charged).filter(i=>i.system.badge?.value>0);if(effects.length>1)throw new UserFacingError('存在多个蓄电效果，待 GM 确认。');
   let item=effects[0];
   // The embedded effect mutation refreshes its UI; these two writes only journal it.
   if(!op){
    const before=item?.system.badge?.value??0,after=clear?0:gain?Math.min(3,before+1):Math.max(0,before-1);
-   op=state.operations[key]={status:'started',itemId:item?.id??null,before,after,gain};await save(actor,state,{render:false});
+   const ownCount=Math.max(0,Math.min(after,knownOwnCharges(item)+(gain?after-before:keepOwn?0:after-before)));
+   op=state.operations[key]={status:'started',itemId:item?.id??null,before,after,gain,ownCount};await save(actor,state,{render:false});
   }
   const proof=item?.flags?.[ID]?.electricityCharge;
   if(proof?.operation!==key){
-   if(op.itemId&&(!item||item.id!==op.itemId||item.system.badge.value!==op.before))throw Error('蓄电变更被中断，请由 GM 核对原操作。');
-   if(!op.itemId&&item)throw Error('记录蓄电增加时，原蓄电效果发生了变化。请由 GM 核对。');
+   if(op.itemId&&(!item||item.id!==op.itemId||item.system.badge.value!==op.before))throw new UserFacingError('蓄电变更被中断，待 GM 确认。');
+   if(!op.itemId&&item)throw new UserFacingError('记录蓄电增加时蓄电效果变了，待 GM 确认。');
    if(op.after>0&&!item){
-    const data=await effectSource(S.charged,{electricityCharge:{operation:key,ownPower:true}},context);data.system.badge.value=op.after;
+    const data=await effectSource(S.charged,{electricityCharge:{operation:key,ownPower:true,ownCount:op.after,total:op.after}},context);data.system.badge.value=op.after;
     gm();await actor.createEmbeddedDocuments('Item',[data]);
    }else if(item&&op.before!==op.after){
-    gm();await item.update({'system.badge.value':op.after,[`flags.${ID}.electricityCharge`]:{operation:key,ownPower:gain?(op.before===0||ownCharge(item)):ownCharge(item)}});
+    gm();await item.update({'system.badge.value':op.after,[`flags.${ID}.electricityCharge`]:{operation:key,ownCount:op.ownCount??(ownCharge(item)?op.after:0),total:op.after,ownPower:(op.ownCount??(ownCharge(item)?op.after:0))===op.after}});
    }
   }
   op.status='done';await save(actor,state,{render:false});
  }
- async function remove(actor,state,key,{onlyIds=null}={}){
+ async function remove(actor,state,key,{onlyIds=null,shellLoss=null}={}){
   if(state.operations[key]?.status==='done')return;
+  const prior=state.operations[key];
+  if(prior?.status==='started'&&Object.hasOwn(prior,'before')){await charge(actor,state,key);return;}
   const charged=electricityEffects(actor,S.charged).find(i=>i.system.badge?.value>0),plan=electricityRemovalPlan({charged:charged?.system.badge?.value??0,ownPowerCharge:ownCharge(charged),shell:shell(actor)});
-  if(charged&&plan.charged<charged.system.badge.value){await charge(actor,state,key);return;}
-  const ids=electricityEffects(actor,S.shocked).filter(i=>!i.flags?.pf2e?.grantedBy?.id&&(!onlyIds||onlyIds.includes(i.id))).map(i=>i.id);
+  if(shellLoss!==0&&charged&&plan.charged<charged.system.badge.value){await charge(actor,state,key,{keepOwn:shellLoss===1});return;}
+  const ids=prior?.deleteIds??electricityEffects(actor,S.shocked).filter(i=>!i.flags?.pf2e?.grantedBy?.id&&(!onlyIds||onlyIds.includes(i.id))).map(i=>i.id);
   state.operations[key]={status:'started',deleteIds:ids};await save(actor,state);
-  if(ids.length){gm();await actor.deleteEmbeddedDocuments('Item',ids);}
+  const remaining=ids.filter(id=>actor.items.get(id));if(remaining.length){gm();await actor.deleteEmbeddedDocuments('Item',remaining);}
   state.operations[key].status='done';await save(actor,state);
  }
  async function applyShock(actor,state,pending){
@@ -213,7 +252,7 @@ export function createElectricityLedger({game,reactionRestriction,fromUuid,recei
   const existing=electricityEffects(actor,S.shocked).find(i=>pending.identity?i.flags?.[ID]?.electricityShock?.identity===pending.identity:i.flags?.[ID]?.electricityShock?.key===pending.key);
   if(pending.identity){
    const operation=state.operations[key],proof=existing?.flags?.[ID]?.electricityShock;
-   if(operation?.status==='started'&&proof?.key!==pending.key&&(!existing||existing.id!==operation.beforeId||(proof?.key??null)!==operation.beforeKey))throw Error('原带电效果的结算结果不确定或已被后续活动替代，请由 GM 核对；不会重新施加。');
+   if(operation?.status==='started'&&proof?.key!==pending.key&&(!existing||existing.id!==operation.beforeId||(proof?.key??null)!==operation.beforeKey))throw new UserFacingError('之前的带电效果结算结果不确定或已被后续活动替代，待 GM 确认；不会重新施加。');
    if(!operation){state.operations[key]={status:'started',beforeId:existing?.id??null,beforeKey:proof?.key??null};await save(actor,state,{render:false});}
   }
   const duration=pending.nativeDuration??{value:-1,unit:'unlimited',expiry:null,sustained:false};
@@ -227,17 +266,32 @@ export function createElectricityLedger({game,reactionRestriction,fromUuid,recei
    }
    // The original unlimited effect must not expire on the recipient's initiative.
    data.system.duration=copy(duration);
-   if(pending.identity)data.system.start=copy(pending.nativeStart??{value:game.time?.worldTime??0,initiative:null});
+   if(typeof data.system.description?.value==='string')data.system.description.value+=`<p>${shockedAttackNote}</p>`;
+   if(pending.nativeStart||pending.identity)data.system.start=copy(pending.nativeStart??{value:game.time?.worldTime??0,initiative:null});
    gm();await actor.createEmbeddedDocuments('Item',[data]);
   }else if(pending.identity&&existing.flags[ID].electricityShock.key!==pending.key){
    gm();await existing.update({[`flags.${ID}.electricityShock`]:copy(pending),'system.context':pending.context,'system.duration':copy(duration),'system.start':copy(pending.nativeStart??{value:game.time?.worldTime??0,initiative:null})});
   }
-  state.operations[key]={status:'done'};delete state.pendingShocks[pending.key];await save(actor,state);
+  state.operations[key]={status:'done',checkUuid:pending.checkUuid,rounds:pending.rounds};delete state.pendingShocks[pending.key];await save(actor,state);
+ }
+ async function settleDamage(actor,state,r){
+  if(r.status!=='confirmed'||r.lifecycleDone)return;
+  if(r.electricityAmount>0){
+   const charged=electricityEffects(actor,S.charged).find(i=>i.system.badge?.value>0);
+   if(!state.operations[`damage:${r.nonce}`]&&r.shellDecision&&
+    (charged?.id!==r.shellReview.itemId||charged.system.badge.value!==r.shellReview.total||knownOwnCharges(charged)!==r.shellReview.ownCount||!shell(actor)))throw new UserFacingError('甲壳确认后蓄电来源或层数已变化，请由 GM 按原回执手工结算。');
+   if(!state.operations[`damage:${r.nonce}`]&&shell(actor)&&charged&&!ownCharge(charged)&&!r.shellDecision){
+    r.shellReview={itemId:charged.id,total:charged.system.badge.value,ownCount:knownOwnCharges(charged)};await save(actor,state);return;
+   }
+   await remove(actor,state,`damage:${r.nonce}`,{shellLoss:r.shellDecision?.loss??null});
+  }
+  for(const pending of Object.values(state.pendingShocks))if(pending.effectKey===r.effectKey&&pending.context?.target?.token===r.tokenUuid)await applyShock(actor,state,pending);
+  r.lifecycleDone=true;await save(actor,state);
  }
  async function validateSource(record){
   const message=await fromUuid(record.sourceMessageUuid),roll=message?.rolls?.[record.rollIndex];
   if(game.messages.get(message?.id)!==message||message.flags?.pf2e?.context?.type!=='damage-roll'||roll?.options?.[ID]?.electricitySource?.nonce!==record.sourceNonce||
-   classifyElectricityDamage(roll)!==record.kind||message.flags?.[ID]?.electricitySource?.effectKey!==record.effectKey||record.sourceFingerprint&&!sameSourceFingerprint(message,record.sourceFingerprint)||Object.hasOwn(record,'sourceTargets')&&JSON.stringify(sourceTargets(message))!==JSON.stringify(record.sourceTargets))throw Error('原电击伤害来源已改变或已失效。');
+   classifyElectricityDamage(roll)!==record.kind||message.flags?.[ID]?.electricitySource?.effectKey!==record.effectKey||record.sourceFingerprint&&!sameSourceFingerprint(message,record.sourceFingerprint)||Object.hasOwn(record,'sourceTargets')&&JSON.stringify(sourceTargets(message))!==JSON.stringify(record.sourceTargets))throw new UserFacingError('原电击伤害来源已改变或已失效。');
   return message;
  }
  async function verified(record){
@@ -272,7 +326,7 @@ export function createElectricityLedger({game,reactionRestriction,fromUuid,recei
   const applications=all.filter(r=>r.effectKey===record.effectKey&&r.tokenUuid===target.uuid);
   const hit=applications.length?!(await Promise.all(applications.map(async r=>r.status==='confirmed'&&r.electricityAmount===0&&await verified(r)))).every(Boolean):manifest.includes(target.uuid);
   return chainEligibility({triggerDamage:record.electricityAmount,enemy:!!actor.alliance&&!!target.actor.alliance&&actor.alliance!==target.actor.alliance,
-   shocked:electricityEffects(target.actor,S.shocked).length>0,hitBySameEffect:hit,reactionAvailable:reactionPermitted(actor,reactionRestriction)&&reactionAvailable(actor,{combat:casterCombat,modules:game.modules,messages:game.messages,users:game.users},{reactionRestriction}),discharge:selection.discharge,siphoning:kind==='siphoning'});
+   shocked:electricityEffects(target.actor,S.shocked).some(activeElectricityEffect),hitBySameEffect:hit,reactionAvailable:reactionPermitted(actor,reactionRestriction)&&reactionAvailable(actor,{combat:casterCombat,modules:game.modules,messages:game.messages,users:game.users},{reactionRestriction}),discharge:selection.discharge,siphoning:kind==='siphoning'});
  }
  async function basicOriginal(payload,user,{actualUse=false}={}){
   if(!electricityBasicSettlementEnabled(game))throw Error('当前世界、系统或 Eldamon 模组不支持此结算入口。');
@@ -296,22 +350,32 @@ export function createElectricityLedger({game,reactionRestriction,fromUuid,recei
   async basicUse(payload,user){
    const context=await basicOriginal(payload,user,{actualUse:true}),{actor,message,kind,key}=context;
    const admitted=await mutate(actor,async state=>{
-    state.basicActions??={};const old=state.basicActions[key];if(old)return copy(old);
+    state.basicActions??={};const old=state.basicActions[key];
+    const choose=record=>{
+     if(record.status!=='choice')return;
+     if(payload.mode==='general'){record.status='done';record.mode='general';}
+     else if(payload.mode==='shock'){
+      if(!record.targetUuid||payload.targetUuid!==record.targetUuid)throw new UserFacingError('请使用本次操控时锁定的唯一相邻目标。');
+      record.status='started';record.mode='shock';
+     }
+    };
+    if(old){const before=old.status;choose(old);if(before!==old.status)await save(actor,state,{render:false});return copy(old);}
     const sourceToken=tokenUuid(message.speaker),combat=electricityEncounter(game,actor.uuid,sourceToken);
     const shieldEffect=kind==='shield'?electricityEffects(actor,ELECTRICITY_BASIC_SOURCES.shieldEffect).findLast(effect=>!effect.isExpired&&effect.system?.context?.origin?.actor===actor.uuid&&effect.system?.context?.origin?.item===context.item.uuid):null;
-    if(kind==='shield'&&!shieldEffect)throw Error('原生元素护盾效果尚未启用；请使用角色拥有的元素护盾动作。');
+    if(kind==='shield'&&!shieldEffect)throw new UserFacingError('元素护盾效果尚未启用；请使用角色自己的元素护盾动作。');
     const targets=message.flags?.[ID]?.usageInput?.targetUuids??[];
-    if(kind==='manipulation'&&targets.length>1)throw Error('元素操控施加带电时，请只锁定一个目标。');
-    const target=targets.length===1?await fromUuid(targets[0]):null;if(kind==='manipulation'&&targets.length===1&&!liveToken(target))throw Error('本次元素操控捕获的目标已失效。');
-    const record={key,kind,status:kind==='shield'?'armed':target?'started':'done',messageUuid:message.uuid,itemUuid:context.item.uuid,userId:user.id,sourceTokenUuid:sourceToken,createdAt:message.timestamp,
-     targetUuid:kind==='manipulation'?target?.uuid??null:null,targetActorUuid:kind==='manipulation'?target?.actor.uuid??null:null,effectId:shieldEffect?.id??null,worldTime:game.time?.worldTime??0,
+    const target=targets.length===1?await fromUuid(targets[0]):null;
+    const record={key,kind,status:kind==='shield'?'armed':'choice',messageUuid:message.uuid,itemUuid:context.item.uuid,userId:user.id,sourceTokenUuid:sourceToken,createdAt:message.timestamp,
+     targetUuid:kind==='manipulation'?target?.uuid??null:null,targetActorUuid:kind==='manipulation'?target?.actor?.uuid??null:null,effectId:shieldEffect?.id??null,worldTime:game.time?.worldTime??0,
      shockExpires:kind==='manipulation'?sourceTurnExpiry(combat,actor.uuid,{rounds:2,phase:'start',tokenUuid:sourceToken}):null,expires:kind==='shield'?sourceTurnExpiry(combat,actor.uuid,{phase:'start',tokenUuid:sourceToken}):null};
     if(kind==='shield'){const previous=state.basicActions[state.activeShield];if(previous?.status==='armed')previous.status='replaced';state.activeShield=key;}
-    state.basicActions[key]=record;await save(actor,state,{render:kind==='shield'});return copy(record);
+    choose(record);state.basicActions[key]=record;await save(actor,state,{render:kind==='shield'});return copy(record);
    });
    if(kind==='shield')return {status:'done',result:'元素护盾已启用；实际触发时可从攻击卡或角色动作结算。'};
+   if(admitted.status==='choice')return {status:'done',result:'在本卡选择使相邻目标带电或其他电流操控。'};
+   if(admitted.mode==='general')return {status:'done',result:'已选择其他电流操控，请由 GM 裁定效果。'};
    if(admitted.status==='done')return {status:'done',result:admitted.targetUuid?'本次元素操控已结算。':'已使用元素操控；没有锁定带电目标，其余操控效果由 GM 裁定。'};
-   const target=await fromUuid(admitted.targetUuid);if(!liveToken(target)||target.actor.uuid!==admitted.targetActorUuid)throw Error('已记录的元素操控目标已失效，请由 GM 核对本次活动。');
+   const target=await fromUuid(admitted.targetUuid);if(!liveToken(target)||target.actor.uuid!==admitted.targetActorUuid)throw new UserFacingError('已记录的元素操控目标已失效，本次活动待 GM 确认。');
    await settleBasic(context,target,'',admitted);await mutate(actor,async state=>{state.basicActions[key].status='done';await save(actor,state,{render:false})});
    return {status:'done',result:'已对本次锁定目标施加两轮带电。'};
   },
@@ -320,35 +384,35 @@ export function createElectricityLedger({game,reactionRestriction,fromUuid,recei
   async confirmedAction(payload,user){
    let target,context,triggerKey,attackBinding;
    try{
-    context=await basicOriginal(payload,user);target=await fromUuid(payload.targetUuid);
-    if(payload.confirmed!==true||!/^[A-Za-z0-9_-]{8,100}$/.test(payload.nonce??''))throw Error('请声明本次实际元素触发。');
+    context=await basicOriginal(payload,user);target=payload.targetUuid?await fromUuid(payload.targetUuid):null;
+    if(payload.confirmed!==true||!/^[A-Za-z0-9_-]{8,100}$/.test(payload.nonce??''))throw new UserFacingError('请声明本次实际元素触发。');
     if(context.kind==='shield'){
-     const shield=electricityShieldActivity(context.actor,game);if(shield?.key!==context.key)throw Error('原元素护盾已到期或已被新的护盾替代。');
+     const shield=electricityShieldActivity(context.actor,game);if(shield?.key!==context.key)throw new UserFacingError('原元素护盾已到期或已被新的护盾替代。');
      if(payload.triggerMessageUuid){const attack=await fromUuid(payload.triggerMessageUuid),weapon=attack?.item??await fromUuid(attack?.flags?.pf2e?.origin?.uuid);
       if(game.messages.get(attack?.id)!==attack||!Number.isFinite(shield.createdAt)||!Number.isFinite(attack.timestamp)||attack.timestamp<shield.createdAt||
-       !electricityShieldAttack(attack,{actor:context.actor,sourceTokenUuid:shield.sourceTokenUuid,item:weapon}))throw Error('需要此护盾启用后、以本角色为目标的实际近战未命中卡。');
+       !electricityShieldAttack(attack,{actor:context.actor,sourceTokenUuid:shield.sourceTokenUuid,item:weapon}))throw new UserFacingError('需要此护盾启用后、以本角色为目标的实际近战未命中卡。');
       target=await fromUuid(tokenUuid(attack.speaker));triggerKey=`attack-${attack.id}`;
-      const attackUser=game.users.get(author(attack));if(!liveToken(target)||!attackUser||!target.actor.testUserPermission(attackUser,'OWNER')||weapon?.actor?.uuid!==target.actor.uuid||attack.flags.pf2e.origin?.uuid!==weapon?.uuid)throw Error('原近战攻击的操作者、武器或场景来源已改变。');
-      if(!visibleTo(attack,user))throw Error('此原近战检定对当前操作者不可见，请由 GM 结算。');
+      const attackUser=game.users.get(author(attack));if(!liveToken(target)||!attackUser||!target.actor.testUserPermission(attackUser,'OWNER')||weapon?.actor?.uuid!==target.actor.uuid||attack.flags.pf2e.origin?.uuid!==weapon?.uuid)throw new UserFacingError('原近战攻击的操作者、武器或场景来源已改变。');
+      if(!visibleTo(attack,user))throw new UserFacingError('此原近战检定对当前操作者不可见，请由 GM 结算。');
       const prefix=`${ID}:electricity-shield:${context.key}:`,options=attack.flags.pf2e.context.options??[],tags=options.filter(option=>typeof option==='string'&&option.startsWith(prefix));
-      if(tags.length>1)throw Error('原护盾攻击的重掷来源不明确，请由 GM 核对。');
+      if(tags.length>1)throw new UserFacingError('护盾攻击的重骰来源不明确，待 GM 确认。');
       const originalId=tags[0]?.slice(prefix.length)??attack.id,prior=shield.triggers?.[`attack-${originalId}`],reroll=attack.flags.pf2e.context.isReroll===true;
       if(tags.length&&originalId!==attack.id&&(!reroll||!options.includes('check:reroll')||!prior||game.messages.get(prior.latestMessageId)&&prior.latestMessageId!==attack.id||prior.attackActorUuid!==target.actor.uuid||prior.attackItemUuid!==weapon.uuid||prior.targetUuid!==target.uuid))throw Error('需要原攻击删除后保存的同一原生重掷卡。');
       triggerKey=`attack-${originalId}`;attackBinding={attackActorUuid:target.actor.uuid,attackItemUuid:weapon.uuid,latestMessageId:attack.id};
       if(!tags.length){if(typeof attack.update!=='function')throw Error('原生攻击卡不能保存护盾来源，请由 GM 核对。');gm();await attack.update({'flags.pf2e.context.options':[...options,prefix+originalId]});}
      }else triggerKey=`declared-${payload.nonce}`;
-     if(!liveToken(target)||target.actor.uuid===context.actor.uuid||!context.actor.alliance||context.actor.alliance===target.actor.alliance)throw Error('请选择实际因元素护盾而未命中的敌人。');
+     if(!liveToken(target)||target.actor.uuid===context.actor.uuid||!context.actor.alliance||context.actor.alliance===target.actor.alliance)throw new UserFacingError('请选择实际因元素护盾而未命中的敌人。');
     }
    }catch(error){
     // Only validation is inside this boundary. A mutation/transport failure
     // below must keep its original nonce because an effect may already exist.
     error.electricityNotApplied=true;throw error;
    }
-   if(context.kind==='manipulation')return this.basicUse(payload,game.users.get(author(context.message)));
+   if(context.kind==='manipulation')return this.basicUse({...payload,mode:payload.mode==='general'?'general':'shock'},game.users.get(author(context.message)));
    const admitted=await mutate(context.actor,async state=>{const record=state.basicActions[context.key];record.triggers??={};const old=record.triggers[triggerKey];if(old){if(attackBinding&&old.latestMessageId!==attackBinding.latestMessageId){Object.assign(old,attackBinding);await save(context.actor,state,{render:false})}return copy(old);}
     const entry={targetUuid:target.uuid,targetActorUuid:target.actor.uuid,...attackBinding,status:'started',worldTime:game.time?.worldTime??0,shockExpires:sourceTurnExpiry(electricityEncounter(game,context.actor.uuid,record.sourceTokenUuid),context.actor.uuid,{tokenUuid:record.sourceTokenUuid})};record.triggers[triggerKey]=entry;await save(context.actor,state,{render:false});return copy(entry)});
    if(admitted.status==='done')return {kind:'shield',targetUuid:admitted.targetUuid,replayed:true};
-   target=await fromUuid(admitted.targetUuid);if(!liveToken(target)||target.actor.uuid!==admitted.targetActorUuid)throw Error('原护盾触发目标已失效，请由 GM 核对。');
+   target=await fromUuid(admitted.targetUuid);if(!liveToken(target)||target.actor.uuid!==admitted.targetActorUuid)throw new UserFacingError('护盾触发目标已失效，待 GM 确认。');
    const result=await settleBasic(context,target,`-${triggerKey}`,admitted);
    await mutate(context.actor,async state=>{state.basicActions[context.key].triggers[triggerKey].status='done';await save(context.actor,state,{render:false})});return result;
   },
@@ -360,7 +424,8 @@ export function createElectricityLedger({game,reactionRestriction,fromUuid,recei
    const actor=await fromUuid(payload.actorUuid),token=await fromUuid(payload.tokenUuid);owner(actor,user);
    if(!liveToken(token)||token.actor.uuid!==actor.uuid||!/^[A-Za-z0-9_-]{8,100}$/.test(payload.nonce??'')||!['pure','mixed'].includes(payload.kind))throw Error('本次原生电击伤害应用记录无效。');
    const source=await validateSource(payload);
-   return mutate(actor,async state=>{if(state.damage[payload.nonce])throw Error('本次电击伤害应用已记录，不能重复提交。');
+   if(!visibleTo(source,user)||source.flags.pf2e.origin?.uuid&&source.flags.pf2e.origin.uuid!==payload.sourceItemUuid)throw Error('电伤来源不可读，或与本次原生应用条目不符。');
+   return mutate(actor,async state=>{if(state.damage[payload.nonce])throw new UserFacingError('本次电击伤害应用已记录，不能重复提交。');
     await discardSpent(state);
     const r={...copy(payload),sourceFingerprint:sourceFingerprint(source),sourceTargets:copy(sourceTargets(source)),userId:user.id,status:'pending',frame:frame(electricityEncounter(game,actor.uuid,token.uuid))};state.damage[r.nonce]=r;await save(actor,state);return copy(r);});
   },
@@ -374,9 +439,7 @@ export function createElectricityLedger({game,reactionRestriction,fromUuid,recei
     if(game.messages.get(m?.id)!==m||!receiptMatches(m,r)||matches.length!==1||matches[0]!==m)throw Error('需要唯一且可核验的原生电击伤害应用回执。');
     r.receiptUuid=m.uuid;r.fingerprint=fingerprint(m);r.electricityAmount=r.attribution?.amount??receiptElectricityAmount(m,r);r.status=r.electricityAmount===null?'needs-attribution':'confirmed';
     await save(actor,state);
-    if(r.electricityAmount>0)await remove(actor,state,`damage:${r.nonce}`);
-    for(const pending of Object.values(state.pendingShocks))if(pending.effectKey===r.effectKey)await applyShock(actor,state,pending);
-    r.lifecycleDone=true;await save(actor,state);
+    await settleDamage(actor,state,r);
     return copy(r);
    });
   },
@@ -384,35 +447,79 @@ export function createElectricityLedger({game,reactionRestriction,fromUuid,recei
    gm();if(user!==game.users.activeGM)throw Error('混合伤害的电击分量只能由当前主 GM 确认。');
    const actor=await fromUuid(payload.actorUuid);
    return mutate(actor,async state=>{const r=state.damage[payload.nonce];
-    if(!r||r.kind!=='mixed'||r.status!=='needs-attribution'||!await verified(r)||payload.receiptUuid!==r.receiptUuid||payload.confirmed!==true||!Number.isFinite(payload.amount)||payload.amount<0)throw Error('请为这张原混合伤害回执确认实际电击分量。');
+    if(!r||r.kind!=='mixed'||r.status!=='needs-attribution'||!await verified(r)||payload.receiptUuid!==r.receiptUuid||payload.confirmed!==true||!Number.isInteger(payload.amount)||payload.amount<0)throw new UserFacingError('请为这张原混合伤害回执确认实际电击分量。');
     const native=(await fromUuid(r.receiptUuid)).flags?.[ID]?.electricityApplied;
-    if(native?.nonce!==r.nonce||!Number.isFinite(native.amount)||payload.amount>native.amount)throw Error('电击分量不能超过本次原生实际伤害总量。');
+    if(native?.nonce!==r.nonce||!Number.isFinite(native.amount)||payload.amount>native.amount)throw new UserFacingError('电击分量不能超过本次实际伤害总量。');
     r.electricityAmount=payload.amount;r.status='confirmed';r.lifecycleDone=false;r.attribution={userId:user.id,amount:payload.amount};await save(actor,state);
-    if(r.electricityAmount>0)await remove(actor,state,`damage:${r.nonce}`);r.lifecycleDone=true;await save(actor,state);return copy(r);
+    await settleDamage(actor,state,r);return copy(r);
+   });
+  },
+  // Returns a note only when someone still has to act; a settled shock already shows on the card.
+  async applyRetributive(payload,user){
+   gm();const message=await fromUuid(payload.checkUuid),check=await electricityPowerCheck(game,message,fromUuid);
+   if(!check||check.r.sourceUuid!==S.retributive||!visibleTo(message,user)||!visibleTo(check.card,user)||check.outcome!==payload.outcome||!['success','failure','criticalFailure'].includes(check.outcome))throw Error('需要原目标的最终报复电击豁免卡。');
+   const {target,source,key,effectKey,r,outcome}=check;owner(target.actor,user);
+   return mutate(target.actor,async state=>{
+    if(game.messages.get(message.id)!==message||message.flags.pf2e.context.outcome!==outcome)throw new UserFacingError('豁免结果已改变，请使用保留的豁免卡。');
+    const op=state.operations[`shock:${key}`];if(op?.status==='done')return '这次带电已结算过；如果豁免重骰了，请手动调整带电效果。';
+    if(payload.manual===true){
+     if(user!==game.users.activeGM)throw new UserFacingError('请由主 GM 确认已手动处理带电。');
+     delete state.pendingShocks[key];state.operations[`shock:${key}`]={status:'done',checkUuid:message.uuid,manual:true};
+     await save(target.actor,state);return null;
+    }
+    const timing=state.operations[`save:${key}`],success=outcome==='success';
+    if(!timing||timing.checkUuid!==message.uuid)return '读不到这次豁免的时间点，请 GM 按豁免卡手动结算。';
+    const expires=success?timing.expires:null,combat=electricityEncounter(game,source.actor.uuid,source.uuid);
+    if(success&&!expires)return '不在遭遇中，带电何时结束待 GM 确认，请手动施加或移除带电。';
+    if(success&&(combat?.id!==expires.combatId||combat.round>expires.round||combat.round===expires.round&&combat.turn>combat.turns.findIndex(t=>t.id===expires.combatantId))||
+     !success&&Number.isFinite(game.time?.worldTime)&&game.time.worldTime>=timing.worldTime+60)return '该次带电的原持续时间已经结束。';
+    const pending={key,effectKey,sourceActorUuid:source.actor.uuid,checkUuid:message.uuid,expires,
+     ...(!success?{nativeDuration:{value:1,unit:'minutes',expiry:'turn-end',sustained:false},nativeStart:{value:timing.worldTime,initiative:null}}:{}),
+     context:{origin:{actor:source.actor.uuid,token:source.uuid,item:r.itemUuid,spellcasting:null,rollOptions:[]},target:{actor:target.actor.uuid,token:target.uuid},roll:null}};
+    if(!success&&!Object.values(state.damage).some(d=>d.effectKey===effectKey&&d.tokenUuid===target.uuid&&d.lifecycleDone&&d.status==='confirmed')){
+     state.pendingShocks[key]=pending;await save(target.actor,state);return '已登记一分钟带电，等伤害应用后结算；伤害没有应用时请 GM 手动结算。';
+    }
+    await applyShock(target.actor,state,pending);return null;
+   });
+  },
+  async confirmShell(payload,user){
+   gm();if(user!==game.users.activeGM)throw new UserFacingError('甲壳蓄电来源待主 GM 确认。');
+   const actor=await fromUuid(payload.actorUuid);
+   return mutate(actor,async state=>{
+    const r=state.damage[payload.nonce],review=r?.shellReview,item=actor.items.get(review?.itemId);
+    if(!r||r.lifecycleDone||!review||r.shellDecision||r.receiptUuid!==payload.receiptUuid||!await verified(r)||![0,1].includes(payload.loss))throw Error('需要这次电击实伤的待确认甲壳记录。');
+    if(item?.system?.badge?.value!==review.total||knownOwnCharges(item)!==review.ownCount||!shell(actor))throw Error('蓄电来源或层数已变化，请按原回执手工核对。');
+    r.shellDecision={userId:user.id,loss:payload.loss};await save(actor,state);await settleDamage(actor,state,r);return copy(r);
    });
   },
   async check(message){
-   gm();const c=message?.flags?.pf2e?.context;if(game.messages.get(message?.id)!==message||!message.isCheckRoll||!message.rolls?.[0]?._evaluated)return;
-   const markers=(c?.options??[]).filter(o=>o.startsWith(`${ID}:metapower:`));if(markers.length!==1)return;
-   const [cardId,nonce]=markers[0].slice(`${ID}:metapower:`.length).split(':'),card=game.messages.get(cardId),sourceActor=await fromUuid(card?.flags?.[ID]?.metapowerUse?.actorUuid);
-   const r=sourceActor?.flags?.[ID]?.metapower?.receipts?.[nonce];
-   if(!r||r.status!=='committed'||r.messageUuid!==card?.uuid||message.flags?.pf2e?.origin?.uuid!==r.itemUuid||siphon(r))return;
-   const anvil=r.sourceUuid===S.anvil&&c.type==='saving-throw',staticShock=r.sourceUuid===S.static&&c.type==='attack-roll';if(!anvil&&!staticShock)return;
-   const target=await fromUuid(anvil?tokenUuid(message.speaker):c.target?.token),source=await fromUuid(tokenUuid(card.speaker));
-   if(!liveToken(target)||!liveToken(source)||target.parent!==source.parent||staticShock&&!r.selection?.targetUuids?.includes(target.uuid))return;
+   gm();const check=await electricityPowerCheck(game,message,fromUuid);if(!check)return;
+   const {r,key,effectKey,target,source,outcome}=check,sourceActor=source.actor,c=message.flags.pf2e.context;
+   if(r.sourceUuid===S.retributive){
+    return mutate(target.actor,async state=>{
+     const previous=state.operations[`save:${key}`];if(previous?.checkUuid===message.uuid)return;
+     if(previous&&!c.isReroll)return;
+     if(c.isReroll&&!c.options?.includes('check:reroll'))return;
+     if(state.pendingShocks[key])delete state.pendingShocks[key];
+     state.operations[`save:${key}`]={status:'done',checkUuid:message.uuid,
+      expires:previous?.expires??sourceTurnExpiry(electricityEncounter(game,sourceActor.uuid,source.uuid),sourceActor.uuid,{tokenUuid:source.uuid}),
+      worldTime:previous?.worldTime??game.time?.worldTime??0};
+     await save(target.actor,state);
+    });
+   }
+   const anvil=r.sourceUuid===S.anvil,staticShock=r.sourceUuid===S.static;
    if(anvil&&(!sourceActor.alliance||!target.actor.alliance||sourceActor.alliance===target.actor.alliance))return;
-   const outcome=c.outcome,qualifies=anvil?['failure','criticalFailure'].includes(outcome):['criticalSuccess','success','failure'].includes(outcome);
-   const effectKey=`channel:${sourceActor.uuid}:${nonce}`;
-   // Foundry expands dots in nested update keys. Keep UUIDs as values and use
-   // a reversible flat key for pending entries and their shock operations.
-   const key=encodeURIComponent(`${effectKey}:${target.uuid}`).replaceAll('.','%2E');
+   const qualifies=anvil?['failure','criticalFailure'].includes(outcome):['criticalSuccess','success','failure'].includes(outcome);
    return mutate(target.actor,async state=>{
+    if(staticShock&&c.isReroll&&c.options.includes('check:reroll')&&state.operations[`shock:${key}`]?.status==='done'){
+     delete state.pendingShocks[key];await save(target.actor,state);return;
+    }
     if(!qualifies){delete state.pendingShocks[key];await save(target.actor,state);return;}
     const combat=electricityEncounter(game,sourceActor.uuid,source.uuid),expires=sourceTurnExpiry(combat,sourceActor.uuid,{rounds:staticShock&&outcome==='criticalSuccess'?2:1,tokenUuid:source.uuid});
     if(!expires)return; // No invented initiative clock outside an encounter.
-    const pending={key,effectKey,sourceActorUuid:sourceActor.uuid,checkUuid:message.uuid,expires,context:{origin:{actor:sourceActor.uuid,token:source.uuid,item:r.itemUuid,spellcasting:null,rollOptions:[]},target:{actor:target.actor.uuid,token:target.uuid},roll:{total:message.rolls[0].total,degreeOfSuccess:message.rolls[0].degreeOfSuccess}}};
+    const pending={key,effectKey,sourceActorUuid:sourceActor.uuid,checkUuid:message.uuid,rounds:staticShock&&outcome==='criticalSuccess'?2:1,expires,context:{origin:{actor:sourceActor.uuid,token:source.uuid,item:r.itemUuid,spellcasting:null,rollOptions:[]},target:{actor:target.actor.uuid,token:target.uuid},roll:{total:message.rolls[0].total,degreeOfSuccess:message.rolls[0].degreeOfSuccess}}};
     state.pendingShocks[key]=pending;await save(target.actor,state);
-    if(Object.values(state.damage).some(d=>d.effectKey===effectKey&&d.receiptUuid))await applyShock(target.actor,state,pending);
+    if(Object.values(state.damage).some(d=>d.effectKey===effectKey&&d.tokenUuid===target.uuid&&d.status==='confirmed'&&d.lifecycleDone))await applyShock(target.actor,state,pending);
    });
   },
   async validateSelection({actor,item,selection,kind,user}){
@@ -449,7 +556,7 @@ export function createElectricityLedger({game,reactionRestriction,fromUuid,recei
   async refresh({actor,nonce}){gm();if(values(game.combats).some(c=>c.started&&values(c.combatants).some(x=>x.actor?.uuid===actor.uuid)))return;
    return mutate(actor,state=>charge(actor,state,`refresh:${nonce}`,{clear:true}));
   },
-  async interact(payload,user){const actor=await fromUuid(payload.actorUuid);owner(actor,user);if(payload.confirmed!==true||!payload.nonce)throw Error('请声明已经完成本次交互动作。');return mutate(actor,state=>remove(actor,state,`interact:${payload.nonce}`));},
+  async interact(payload,user){const actor=await fromUuid(payload.actorUuid);owner(actor,user);if(payload.confirmed!==true||!payload.nonce)throw new UserFacingError('请声明已经完成本次交互动作。');return mutate(actor,state=>remove(actor,state,`interact:${payload.nonce}`));},
   async prune(actor){gm();return mutate(actor,async state=>{if(await discardSpent(state))await save(actor,state,{render:false});});},
  };
 }

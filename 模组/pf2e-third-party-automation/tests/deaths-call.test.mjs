@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createNativeCastEvents} from '../scripts/amp-cast-events.mjs';
+import {parseUsageMessage} from '../scripts/usage-events.mjs';
 
 const providerModule=await import('../scripts/deaths-call.mjs').catch(error=>{
  if(error.code==='ERR_MODULE_NOT_FOUND')return {};
@@ -45,7 +46,7 @@ function nativeTempHP(){
  const effectTracker=game=>new (Function('game','Collection',`return (${source.slice(trackerStart+'EffectTracker = '.length,trackerEnd+2)})`)(game,Map))();
  return {TempHP,preUpdate,undo,itemOnCreate,effectTracker};
 }
-function fixture({answers=['Scene.scene.Token.trigger','confirm'],mode='living',level=6,modifier=4,temp=0,tempSource=null,deferTempHP=false,removeEffects=false}={}){
+function fixture({answers=['Scene.scene.Token.trigger'],mode='living',level=6,modifier=4,temp=0,tempSource=null,deferTempHP=false,removeEffects=false}={}){
  assert.equal(typeof providerModule.createDeathsCall,'function','Death\'s Call must expose its native Cast provider');
  const native=nativeTempHP(),hooks=new Map(),errors=[];
  const Hooks={on(name,fn){const id=Symbol(name);hooks.set(id,{name,fn});return id;},off(_name,id){hooks.delete(id);},async emit(name,...args){await Promise.all([...hooks.values()].filter(h=>h.name===name).map(h=>h.fn(...args)));}};
@@ -104,11 +105,22 @@ test('undead destruction doubles the complete level and casting-attribute sum',a
 test('negative creature levels and casting modifiers are read as numbers without healing ordinary HP',async()=>{
  const f=fixture({level:-1,modifier:0});await f.cast();await f.execute();assert.equal(f.actor.system.attributes.hp.temp,0);assert.equal(f.actor.system.attributes.hp.value,20);
 });
-test('cancelling either pre-cast choice leaves focus and native Cast untouched',async()=>{
- for(const answers of [[null],['Scene.scene.Token.trigger','cancel']]){const f=fixture({answers});await f.cast();assert.equal(f.casts.length,0);assert.equal(f.actor.system.resources.focus.value,2);assert.equal(f.provider.captureCast(f.item),undefined);}
+test('selecting a trigger confirms distance, timing and reaction in one choice before native Cast',async()=>{
+ const f=fixture();await f.cast();assert.equal(f.choices.length,1);assert.match(f.choices[0].prompt,/20 尺.*死亡.*摧毁.*反应/);
+ assert.equal(f.casts.length,1);assert.equal(f.message.flags[ID].deathsCallInput.triggerTokenUuid,f.token.uuid);
+});
+test('cancelling or closing the trigger choice leaves focus and native Cast untouched',async()=>{
+ for(const answers of [[null],['cancel']]){const f=fixture({answers});await f.cast();assert.equal(f.casts.length,0);assert.equal(f.actor.system.resources.focus.value,2);assert.equal(f.provider.captureCast(f.item),undefined);}
 });
 test('display-only use and casts without consumption never acquire temporary HP or a payment',async()=>{
  for(const options of [{consume:false},{message:false}]){const f=fixture();delete f.message.flags[ID].nativeCast;await f.provider.interceptCast({item:f.item,options},async()=>f.casts.push('display'));await f.execute();assert.equal(f.choices.length,0);assert.equal(f.payments.length,0);assert.equal(f.created.length,0);}
+});
+test('only a bound native cast enters usage settlement, independent of display-card actualUse',async()=>{
+ const f=fixture();f.message.speaker={actor:f.actor.id};const parse=()=>parseUsageMessage(f.message,f.item,f.provider);
+ await f.cast();assert.equal(parse().action,'deaths-call');
+ f.message.flags[ID].usageInput={actualUse:true};const proof=f.message.flags[ID].nativeCast;
+ delete f.message.flags[ID].nativeCast;assert.equal(parse(),null);
+ f.message.flags[ID].nativeCast=proof;delete f.message.flags[ID].deathsCallInput;assert.equal(parse(),null);
 });
 test('same-name foreign spells and other worlds retain native behavior without hooks',async()=>{
  for(const change of [f=>f.item.sourceId='Compendium.other.Item.spell',f=>f.game.world.id='av']){const f=fixture();change(f);await f.cast();assert.equal(f.choices.length,0);assert.equal(f.provider.resolveAction(f.item),null);}
@@ -121,6 +133,27 @@ test('native creature category excludes ordinary constructs but accepts native l
 test('invisible tokens are not offered and hidden names or levels do not leak through the chooser',async()=>{
  const f=fixture();await f.cast();assert.doesNotMatch(JSON.stringify(f.choices),/Hidden|等级|level|\b6\b/);
  const hidden=fixture();hidden.token.object.isVisible=false;await assert.rejects(hidden.cast(),/生物|目标/);assert.equal(hidden.casts.length,0);
+});
+test('the paid card retains its trigger and original duration after depletion and filters the name for each viewer',async()=>{
+ const f=fixture();f.game.scenes.get=()=>f.game.scenes.current;f.game.time.calendar={format:time=>'world '+time};
+ await f.cast();await f.execute();f.provider.register({Hooks:f.Hooks});
+ await f.actor.update({'system.attributes.hp.temp':0});assert.equal(f.actor.items.has(f.created[0].id),false);
+ const receipt=f.message.flags[ID].deathsCall;assert.equal(receipt.amount,10);assert.equal(receipt.startTime,100);assert.match(receipt.result,/1分钟/);
+ assert.equal(JSON.stringify(f.message.flags[ID]).includes('Hidden token'),false);
+ const render=async user=>{
+  f.game.user=user;
+  let output=null;
+  const content={ownerDocument:{createElement:()=>({})},append:el=>{output=el.textContent;},querySelector:()=>null};
+  await f.Hooks.emit('renderChatMessageHTML',f.message,{querySelector:()=>content});
+  return output;
+ };
+ assert.match(await render(f.gm),/Hidden token.*world 100/);assert.match(await render(f.user),/未公开/);
+ f.token.playersCanSeeName=true;assert.match(await render(f.user),/Hidden token/);
+ f.token.object.isVisible=false;assert.match(await render(f.user),/未公开/);
+ const scenes=f.game.scenes.get;f.game.scenes.get=()=>undefined;
+ const gone=await render(f.gm);assert.match(gone,/^触发来源：已不在场景中的生物/);assert.doesNotMatch(gone,/Scene\./);
+ f.game.scenes.get=scenes;
+ f.message.isContentVisible=false;assert.equal(await render(f.user),null);
 });
 test('changed spell source, trigger identity and casting entry stop settlement before payment',async()=>{
  for(const change of [f=>f.item.sourceId='Compendium.other.Item.spell',f=>f.documents.delete(f.token.uuid),f=>f.item.spellcasting={...f.entry,id:'other',uuid:'Actor.cleric.Item.other'}]){

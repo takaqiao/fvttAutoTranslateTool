@@ -12,9 +12,9 @@ function legacy(){
 }
 test('single actor maintenance serializes only that eligible party member',async()=>{const f=legacy();for(const a of f.members)await f.run(a);assert.deepEqual(f.counts(),{reads:5,repairs:0})});
 test('excluded or absent actors do not serialize the party',async()=>{const f=legacy();f.members[0].flags[ID]={autoRepairDisabled:true};await f.run(f.members[0]);await f.run({uuid:'Actor.absent'});assert.deepEqual(f.counts(),{reads:0,repairs:0})});
-test('whole party repair plans are built once and repairs remain deduplicated',async()=>{
+test('whole party scans leave the old dragonbreath equipment in place for GM review',async()=>{
  const f=legacy();for(const a of f.members)a.data.items=[{_id:'weapon',type:'weapon',_stats:{compendiumSource:'Compendium.pf2e-team-plus-magic.items.Item.xG5u93m95hjqPR4b'},system:{description:{value:'((@item.system.runes.striking + 2) * 2)'},rules:[]}}];
- await f.run();assert.deepEqual(f.counts(),{reads:5,repairs:5});assert.equal(repairCandidates(f.game).length,5);
+ await f.run();assert.deepEqual(f.counts(),{reads:5,repairs:0});assert.equal(repairCandidates(f.game).length,0);
 });
 function party(t){
  const old=globalThis.canvas;const hooks=bus(),gm={id:'gm'},actors=new Map(),docs=new Map(),errors=[];let rules=0,deletes=0,lookups=0;
@@ -27,8 +27,10 @@ function party(t){
  const provider=createPartyAutomation({game,castEvents:{addMatcher(){}},fromUuid:async uuid=>{lookups++;return docs.get(uuid)},onError:e=>errors.push(e)}),cleanup=provider.register({Hooks:hooks});t.after(cleanup);
  return {hooks,game,source,target,s,d,other,effect,add,provider,docs,errors,counts:()=>({rules,deletes,lookups})};
 }
-test('party maintenance has no Token movement subscription',t=>{
- const f=party(t);f.add();assert.equal(f.hooks.has('updateToken'),false);assert.deepEqual(f.counts(),{rules:0,deletes:0,lookups:0});
+test('party movement and appearance changes leave guardian maintenance idle',async t=>{
+ const f=party(t);await flush();f.add();const before=f.counts();
+ await f.hooks.emit('updateToken',f.s,{x:10,y:20,rotation:90,texture:{src:'new.webp'}});
+ assert.deepEqual(f.counts(),before);
 });
 for(const state of ['broken','destroyed'])test(`a ${state} source shield still ends guardian protection`,async t=>{const f=party(t);f.add();f.source.attributes.shield[state]=true;await f.hooks.emit('updateItem',{type:'shield'},{'system.hp.value':0});assert.equal(f.counts().deletes,1);assert.deepEqual(f.errors,[])});
 test('newly created guardian effects use live source state',async t=>{const f=party(t);f.add();f.target.itemTypes={effect:[f.effect]};f.source.attributes.shield.raised=false;await f.hooks.emit('createItem',f.effect);assert.equal(f.counts().deletes,1)});
@@ -48,4 +50,20 @@ test('GM handoff cannot reuse a previous GM Raise Shield receipt',async t=>{
  await f.hooks.emit('createChatMessage',{actor:f.source,item:{slug:'raise-a-shield'}});
  f.game.users.activeGM={id:'other'};await f.hooks.emit('userConnected',f.game.users.activeGM,true);f.game.users.activeGM=gm;await f.hooks.emit('userConnected',gm,true);
  await assert.rejects(f.provider.executeUsage({actor:f.source,item:guardian,user:gm,action:'party:guardian',message}),/上一个动作是举盾/);assert.equal(created,0);
+});
+test('deleting an item a guardian does not depend on leaves party maintenance idle',async t=>{
+ const f=party(t);await flush();f.add();f.source.attributes.shield.raised=false;const before=f.counts();
+ for(const item of [{type:'feat',actor:f.target},{type:'effect',actor:f.source},{type:'weapon',actor:f.source}])await f.hooks.emit('deleteItem',item);
+ assert.deepEqual(f.counts(),before);assert.deepEqual(f.errors,[]);
+});
+for(const item of [{type:'shield'},{type:'effect',sourceId:PARTY_SOURCES.raiseShieldEffect},{type:'feat',sourceId:PARTY_SOURCES.guardian}])test(`deleting ${item.sourceId??item.type} rechecks guardians`,async t=>{
+ const f=party(t);await flush();f.add();f.source.attributes.shield.raised=false;
+ await f.hooks.emit('deleteItem',{...item,actor:f.source});assert.equal(f.counts().deletes,1);assert.deepEqual(f.errors,[]);
+});
+test('a party chat message reads the PF2e item once, after the authority, flag and actor checks',async t=>{
+ const f=party(t);let reads=0;
+ const message=(extra={})=>({actor:f.source,flags:{pf2e:{context:{type:'skill-check'}}},get item(){reads++;return {type:'action'}},...extra});
+ await f.hooks.emit('createChatMessage',message({flags:{[ID]:{usageGenerated:true}}}));await f.hooks.emit('createChatMessage',message({actor:null}));
+ f.game.user={id:'player'};await f.hooks.emit('createChatMessage',message());f.game.user=f.game.users.activeGM;assert.equal(reads,0);
+ await f.hooks.emit('createChatMessage',message());assert.equal(reads,1);assert.deepEqual(f.errors,[]);
 });

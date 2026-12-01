@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createConfigurationMaintenance} from '../scripts/config-maintenance.mjs';
+import {registerWorldFeatureSettings} from '../scripts/world-gates.mjs';
 let api={};try{api=await import('../scripts/fortress-rule-compat.mjs')}catch(error){if(error.code!=='ERR_MODULE_NOT_FOUND')throw error}
 
 const NS='pf2e-third-party-automation';
@@ -80,7 +81,7 @@ test('configuration maintenance backs up the exact changes, preserves disabled/c
  await maintain();await maintain();
  const result=data.get('patreon-v3.rulesV3');
  assert.equal(result[HANDS].isActive,false);assert.deepEqual(result.custom,before.custom);assert.ok(result[ALBATROSS].complexRules[1].predicate.includes('custom:confirmed'));
- assert.deepEqual(writes,[NS+'.configurationBackups','patreon-v3.rulesV3']);
+ assert.deepEqual(writes,[NS+'.configurationBackups','patreon-v3.rulesV3',NS+'.configurationBackups']);
  const changes=data.get(NS+'.configurationBackups')[0].changes;
  assert.equal(changes.length,4);
  for(const change of changes){
@@ -96,6 +97,13 @@ test('unknown worlds, systems and inactive Patreon leave settings unchanged',()=
 });
 test('known native rule shapes remain repairable across Patreon module versions',()=>{
  const game=world();game.modules.get('patreon-v3').version='future';assert.equal(repair(original(),game).changes.length,4);
+});
+test('Patreon spell repairs remain independent of character rule links when both are enabled',()=>{
+ const game=world();game.world.id='custom-fortress';const settings=new Map();
+ game.settings={register:(_id,key,data)=>settings.set(key,data.default),get:(_id,key)=>settings.get(key)};
+ registerWorldFeatureSettings(game);assert.equal(settings.get('enableCharacterLinks'),true);
+ assert.equal(repair(original(),game).changes.length,4);
+ settings.set('enableSpellRuleCompatibility',false);assert.equal(repair(original(),game).changes.length,0);
 });
 
 test('edited rule identity, outcome, target, effect and duration are not overwritten',()=>{

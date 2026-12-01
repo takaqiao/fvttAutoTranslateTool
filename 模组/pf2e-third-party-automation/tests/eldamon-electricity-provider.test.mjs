@@ -7,7 +7,7 @@ import {ELECTRICITY_SOURCES as S,ELECTRICITY_BASIC_SOURCES as BASIC,electricityE
 const ID='pf2e-third-party-automation';
 test('electricity application indexes source cards once and releases deleted chat references',async()=>{
  const f=fixture(),hooks=new Map(),provider=createEldamonElectricityProvider({game:f.game,fromUuid:async uuid=>f.docs.get(uuid)});
- provider.register({Hooks:{on:(name,fn)=>hooks.set(name,fn)}});const first=f.source();
+ provider.register({Hooks:{on:(name,fn)=>hooks.set(name,fn)}});f.item(f.target,'old-shock',S.shocked);const first=f.source();
  assert.ok((await provider.beforeDamage(f.target,{damage:first.rolls[0],token:f.tokens[1],item:f.power})).receipt);
  f.game.messages.values=()=>{throw Error('chat history copied again')};
  const second=f.source();hooks.get('createChatMessage')(second,{},f.gm.id);
@@ -75,7 +75,7 @@ for(const status of ['restricted','manual'])test(`provider forwards ${status} re
 test('Destructive Block final native proof overrides earlier IWR amount; uncertain or mismatched proof cannot trigger lifecycle',async()=>{
  for(const scenario of ['absorbed','partial','uncertain','wrong-nonce','missing-proof']){
   const f=fixture();f.target.hitPoints={max:20,value:20};f.item(f.target,'charge',S.charged,{system:{badge:{value:2}}});f.item(f.other,'shock',S.shocked);
-  const hooks={},provider=createEldamonElectricityProvider({game:f.game,fromUuid:async id=>f.docs.get(id)});provider.register({Hooks:{on:(name,fn)=>{hooks[name]=fn;}}});
+  const hooks={},provider=createEldamonElectricityProvider({game:f.game,nativeBridgeAvailable:()=>true,fromUuid:async id=>f.docs.get(id)});provider.register({Hooks:{on:(name,fn)=>{hooks[name]=fn;}}});
   const source=f.source(),prepared=await provider.beforeDamage(f.target,{damage:source.rolls[0],token:f.tokens[1],item:f.power});
   provider.observeNativeIWR(f.target,prepared.params,{},prepared.params.rollOptions,{actorDamage:10,shieldDamage:0},false);
   const nonce='destructive123',calculation=destructiveBlockAmounts({incoming:10,shieldHardness:scenario==='partial'?4:5,shieldHP:100});
@@ -95,7 +95,7 @@ test('Destructive Block final native proof overrides earlier IWR amount; uncerta
 });
 
 test('native damage publication stamps durable source identity shared by altered target rolls',async()=>{
- const gm={id:'gm',targets:new Set([{document:{uuid:'Scene.s.Token.a'}}])},game={user:gm,users:{activeGM:gm},messages:new Map(),actors:new Map([['holder',{uuid:'Actor.holder',items:[{sourceId:S.surge}]}]])};
+ const gm={id:'gm',targets:new Set([{document:{uuid:'Scene.s.Token.a'}}])},game={user:gm,users:{activeGM:gm},messages:new Map(),actors:new Map([['holder',{uuid:'Actor.holder',items:[{sourceId:S.chain}]}]])};
  const provider=createEldamonElectricityProvider({game,fromUuid:async()=>null});
  assert.equal(typeof provider.interceptDamageMessage,'function');
  const roll={instances:[{type:'electricity',total:13}],options:{}},data={flags:{pf2e:{context:{type:'damage-roll',options:[]}}}};
@@ -122,7 +122,7 @@ test('electricity trait on an attack is not damage-type evidence for Shocked off
  assert.equal((await provider.interceptCheck(native,{},{...actual,dc:{value:18}})).dc.value,18);
 });
 test('actual application scope carries IWR net amount into one matching native receipt and restores after reload',async()=>{
- const f=fixture();f.target.hitPoints={max:20,value:4};const hooks=new Map(),Hooks={on:(name,fn)=>{const entries=hooks.get(name)??[];entries.push(fn);hooks.set(name,entries);}},provider=createEldamonElectricityProvider({game:f.game,fromUuid:async id=>f.docs.get(id)});
+ const f=fixture();f.item(f.target,'shock',S.shocked);f.target.hitPoints={max:20,value:4};const hooks=new Map(),Hooks={on:(name,fn)=>{const entries=hooks.get(name)??[];entries.push(fn);hooks.set(name,entries);}},provider=createEldamonElectricityProvider({game:f.game,nativeBridgeAvailable:()=>true,fromUuid:async id=>f.docs.get(id)});
  provider.register({Hooks});const source=f.source(),damage=source.rolls[0];
  const prepared=await provider.beforeDamage(f.target,{damage,token:f.tokens[1],item:f.power,rollOptions:new Set()});assert.ok(prepared.receipt);
  provider.observeNativeIWR(f.target,prepared.params,{},prepared.params.rollOptions,{actorDamage:13,shieldDamage:0},false);
@@ -134,12 +134,12 @@ test('actual application scope carries IWR net amount into one matching native r
  for(const hook of hooks.get('createChatMessage'))hook(message,{},f.gm.id);
  await provider.afterDamage(prepared.receipt,{applied:true,uncertain:false});
  const record=f.target.flags[ID].electricity.damage[prepared.receipt.nonce];assert.equal(record.electricityAmount,13);assert.equal(record.status,'confirmed');
- await createEldamonElectricityProvider({game:f.game,fromUuid:async id=>f.docs.get(id)}).maintain(f.target);assert.equal(f.target.flags[ID].electricity.damage[prepared.receipt.nonce].electricityAmount,13);
+ await createEldamonElectricityProvider({game:f.game,nativeBridgeAvailable:()=>true,fromUuid:async id=>f.docs.get(id)}).maintain(f.target);assert.equal(f.target.flags[ID].electricity.damage[prepared.receipt.nonce].electricityAmount,13);
 });
 test('suppressed native IWR reports zero; persistent and untyped applications never enter the electricity provider',async()=>{
- const f=fixture(),provider=createEldamonElectricityProvider({game:f.game,fromUuid:async id=>f.docs.get(id)});
+ const f=fixture(),provider=createEldamonElectricityProvider({game:f.game,nativeBridgeAvailable:()=>true,fromUuid:async id=>f.docs.get(id)});
  for(const damage of [{instances:[{type:'electricity',persistent:true,total:10}]},{instances:[{type:'untyped',total:10}]}])assert.equal(await provider.beforeDamage(f.target,{damage,token:f.tokens[1],item:f.power}),null);
- const source=f.source();f.target.hitPoints={max:20};const hooks={},Hooks={on:(key,fn)=>{hooks[key]=fn;}};provider.register({Hooks});
+ f.item(f.target,'shock',S.shocked);const source=f.source();f.target.hitPoints={max:20};const hooks={},Hooks={on:(key,fn)=>{hooks[key]=fn;}};provider.register({Hooks});
  const prepared=await provider.beforeDamage(f.target,{damage:source.rolls[0],token:f.tokens[1],item:f.power});
  provider.observeNativeIWR(f.target,prepared.params,{},prepared.params.rollOptions,{actorDamage:13,shieldDamage:0},true);
  let proof;hooks.preCreateChatMessage({updateSource:p=>{proof=p;}},{speaker:{actor:f.target.id,scene:'s',token:f.target.id},flags:{pf2e:{context:{type:'damage-taken',options:[...prepared.params.rollOptions]}}}},{},f.gm.id);
@@ -171,17 +171,25 @@ test('electricity damage is stamped and recorded only while some actor has an el
  const {f,fire,publish,apply}=withoutSources(),records=()=>Object.keys(electricityState(f.target).damage).length;
  const before=await publish();assert.equal(before.seen[0],before.data);assert.equal(before.seen[1],before.options);assert.deepEqual(before.roll.options,{});
  assert.equal(await apply(),null);assert.deepEqual(f.target.flags,{});
- const chain=f.item(f.outsider,'chain',S.chain,{type:'feat'});fire('createItem',chain);
+ const chain=f.item(f.caster,'chain',S.chain,{type:'feat'});fire('createItem',chain);
  const stamped=await publish();assert.ok(stamped.roll.options[ID].electricitySource.nonce);assert.equal(stamped.seen[0].flags[ID].electricitySource.nonce,stamped.roll.options[ID].electricitySource.nonce);
  assert.ok((await apply()).receipt);assert.equal(records(),1);
- f.outsider.items.delete(chain.id);fire('deleteItem',chain);
+ f.caster.items.delete(chain.id);fire('deleteItem',chain);
  const after=await publish();assert.equal(after.seen[0],after.data);assert.deepEqual(after.roll.options,{});
  assert.equal(await apply(),null);assert.equal(records(),1);
 });
+test('expired Shocked and an unprepared or spent Reactive Chain leave native damage alone',async()=>{
+ const {f,fire,apply}=withoutSources();
+ fire('createItem',f.item(f.target,'expired',S.shocked,{isExpired:true}));
+ const chain=f.item(f.caster,'chain',S.chain,{type:'feat',system:{frequency:{value:1}}});fire('createItem',chain);
+ f.caster.getRollOptions=()=>['active-power-reactive:other-power'];assert.equal(await apply(),null);
+ f.caster.getRollOptions=()=>['active-power-reactive-two:electricity:reactive-chain'];chain.system.frequency.value=0;assert.equal(await apply(),null);
+ chain.system.frequency.value=1;assert.ok((await apply()).receipt);
+});
 for(const [name,source]of [['a Shocked effect',S.shocked],['a Charged effect under its legacy compendium id',S.charged.replace('.Item.','.')],['the electricity element feature',BASIC.element]])
- test(`${name} on any actor keeps electricity damage recorded without a power owner`,async()=>{
+ test(`${name} on a bystander leaves ordinary target damage unrecorded`,async()=>{
   const {f,fire,apply}=withoutSources();fire('createItem',f.item(f.other,'left',source));
-  assert.ok((await apply()).receipt);
+  assert.equal(await apply(),null);
  });
 
 // One finished record on a world actor and one on an unlinked token's own delta, beside a token without any.
@@ -200,8 +208,8 @@ test('GM world entry drops spent damage records, building only the unlinked toke
  const player=await worldEntry({asGM:false});assert.equal(player.kept,1);assert.deepEqual(player.patches,[]);
  const gm=await worldEntry();assert.equal(gm.kept,0);assert.deepEqual(gm.errors,[]);
  assert.equal(gm.patches.length,1);assert.equal(gm.patches[0][`flags.${ID}.electricity.damage.-=spent`],null);assert.deepEqual(gm.patches[0][`flags.${ID}.electricity`].damage,{});
- // The two actor indexes already read every token actor while seeding; the entry pass adds one read where records exist.
- assert.equal(gm.reads.minion,player.reads.minion+1);assert.equal(gm.reads.bystander,player.reads.bystander);
+ // Without basic settlement no client builds token actors at entry; the GM's pass reads only one that carries records.
+ assert.deepEqual(player.reads,{});assert.deepEqual(gm.reads,{minion:1});
  const running=await worldEntry({running:true});assert.equal(running.kept,1);assert.deepEqual(running.patches,[]);
 });
 test('a failed world-entry write is reported without stopping the remaining actors or the registration',async()=>{
@@ -216,4 +224,24 @@ test('an ended encounter drops the finished records it leaves behind, once no ot
  const elsewhere={id:'elsewhere',started:true,round:1,turn:0,turns:[],combatants:[]};f.game.combats.set(elsewhere.id,elsewhere);
  f.game.combats.delete(f.combat.id);fire('deleteCombat',f.combat);await settle();assert.equal(kept(),1,'another encounter is still running');
  elsewhere.started=false;elsewhere.round=0;fire('updateCombat',elsewhere,{round:0});await settle();assert.equal(kept(),0);assert.deepEqual(errors,[]);
+});
+
+test('IWR verification is checked only for the bound active application and unknown evidence leaves native damage alone',async()=>{
+ for(const available of [undefined,false,true]){
+  const f=fixture(),calls=[],hooks={};let verifications=0;
+  f.item(f.target,'charge',S.charged,{system:{badge:{value:2}}});f.target.hitPoints={max:20};
+  const provider=createEldamonElectricityProvider({game:f.game,fromUuid:async uuid=>f.docs.get(uuid),
+   ...(available===undefined?{}:{nativeBridgeAvailable:()=>{verifications++;return available}})});
+  provider.register({Hooks:{on:(name,fn)=>{hooks[name]=fn}}});
+  const damage=f.source().rolls[0],params={damage,token:f.tokens[1],item:f.power,rollOptions:new Set()};
+  provider.observeNativeIWR(f.target,params,{},new Set(),{actorDamage:9},false);assert.equal(verifications,0);
+  const scope=await provider.beforeDamage(f.target,params);
+  provider.observeNativeIWR(f.target,scope.params,{},new Set(),{actorDamage:9},false);assert.equal(verifications,0);
+  provider.observeNativeIWR(f.target,scope.params,{},scope.params.rollOptions,{actorDamage:9},false);
+  const data={id:'receipt',uuid:'ChatMessage.receipt',author:f.gm,speaker:{actor:f.target.id,scene:'s',token:f.target.id},flags:{pf2e:{context:{type:'damage-taken',options:[...scope.params.rollOptions]},origin:{uuid:f.power.uuid}}}};
+  const m={...data,updateSource:p=>{calls.push(p);m.flags[ID]={electricityApplied:p[`flags.${ID}.electricityApplied`]}}};
+  hooks.preCreateChatMessage(m,data,{},f.gm.id);f.game.messages.set(m.id,m);f.docs.set(m.uuid,m);hooks.createChatMessage(m,{},f.gm.id);
+  await provider.afterDamage(scope.receipt,{applied:true});assert.equal(calls.length,available===true?1:0);assert.equal(verifications,available===undefined?0:1);
+  const r=electricityState(f.target).damage[scope.receipt.nonce];assert.equal(r.electricityAmount,available===true?9:null);assert.equal(f.target.items.get('charge').system.badge.value,available===true?1:2);
+ }
 });

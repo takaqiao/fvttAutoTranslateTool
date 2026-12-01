@@ -1,14 +1,10 @@
-import { MODULE_ID, SOURCES, normalizeUuid } from "./rules.mjs";
+import { MODULE_ID, SOURCES, ATTUNEMENT_DAMAGE, readAttunement, normalizeUuid } from "./rules.mjs";
 import { getSourceId } from "./native-context.mjs";
+import {UserFacingError} from './errors.mjs';
 
-const DAMAGE_BY_TRAIT = Object.freeze({
-  air: "slashing", cold: "cold", earth: "bludgeoning", electricity: "electricity",
-  fire: "fire", metal: "slashing", poison: "poison", sonic: "sonic",
-  vitality: "vitality", void: "void", water: "bludgeoning", wood: "piercing",
-});
 const NONCE = /^[A-Za-z0-9_-]{16,64}$/;
 const activeFeature = (actor, key) => Array.from(actor?.items?.values?.() ?? actor?.items ?? [])
-  .find(item => item.type === "feat" && item.actor === actor && !item.suppressed && !item.isSuppressed
+  .find(item => (item.type === "feat" || key === "cycle" && item.type === "action") && item.actor === actor && !item.suppressed && !item.isSuppressed
     && !item.system?.suppressed && normalizeUuid(getSourceId(item)) === normalizeUuid(SOURCES[key]));
 
 function sourceTraits(item, options = []) {
@@ -28,16 +24,16 @@ export function getCycleTrigger(actor, { damage, item, rollOptions = [], skipIWR
     || !Number.isFinite(damage.total) || damage.total <= 0) return null;
   const level = actor.level ?? actor.system?.details?.level?.value;
   if (!Number.isInteger(level) || level < 1 || level > 25) return null;
-  const attunement = actor.flags?.pf2e?.cultivator?.energy;
-  if (!Object.hasOwn(DAMAGE_BY_TRAIT, attunement)) return null;
+  const attunement = readAttunement(actor)?.trait;
+  if (!attunement) return null;
   const traits = sourceTraits(item, rollOptions);
   const choices = [attunement, ...(attunement === "void" ? ["vitality"] : attunement === "vitality" ? ["void"] : [])]
     .filter(choice => traits.has(choice));
   if (cycleTrait !== null && !choices.includes(cycleTrait)) return null;
   if (choices.length > 1 && cycleTrait === null) return { trait: null, damageType: null, level,
-    choices: choices.map(trait => ({ trait, damageType: DAMAGE_BY_TRAIT[trait] })) };
+    choices: choices.map(trait => ({ trait, damageType: ATTUNEMENT_DAMAGE[trait] })) };
   const trait = cycleTrait ?? choices[0];
-  return trait ? { trait, damageType: DAMAGE_BY_TRAIT[trait], level } : null;
+  return trait ? { trait, damageType: ATTUNEMENT_DAMAGE[trait], level } : null;
 }
 
 /** Ephemeral clone input only. Never embed this effect in an actor. */
@@ -144,7 +140,7 @@ export function createCycleAutomation({ onClaim, onComplete = async () => {}, on
           options.add(effect.system.rules[0].definition[0]);
           resistance = createResistance(actor, effect, options);
           originalResistances = actor.attributes?.resistances;
-          if (!Array.isArray(originalResistances)) throw new Error("当前角色缺少原生抗力列表；此次伤害尚未应用。");
+          if (!Array.isArray(originalResistances)) throw new UserFacingError("当前角色读不到抗力列表；此次伤害尚未应用。");
           originalResistances.push(resistance);
           actual = { ...params, rollOptions: options };
         }
@@ -167,13 +163,22 @@ export function createCycleAutomation({ onClaim, onComplete = async () => {}, on
   };
 }
 
+const isOptionalArray = value => value == null || Array.isArray(value);
+const iterableTargets = value => typeof value?.[Symbol.iterator] === "function" ? value : [];
+
 function messageTargetsActor(actor, message, token, rollIndex) {
   const contextTarget = message.flags?.pf2e?.context?.target;
+  const native = contextTarget?.actor === actor.uuid || !!(token?.uuid && contextTarget?.token === token.uuid);
   const helper = message.flags?.["pf2e-toolbelt"]?.targetHelper;
-  const targets = helper?.splashIndex === rollIndex
-    ? [...helper?.targets ?? [], ...helper?.splashTargets ?? []] : helper?.targets ?? [];
-  return contextTarget?.actor === actor.uuid || !!(token?.uuid &&
-    (contextTarget?.token === token.uuid || targets.includes(token.uuid)));
+  let targets = helper?.targets;
+  if (helper?.splashIndex === rollIndex) {
+    const splash = helper.splashTargets;
+    if (isOptionalArray(targets) && isOptionalArray(splash)) {
+      return native || !!(token?.uuid && (targets?.includes(token.uuid) || splash?.includes(token.uuid)));
+    }
+    targets = [...iterableTargets(targets), ...iterableTargets(splash)];
+  }
+  return native || !!(token?.uuid && typeof targets?.includes === "function" && targets.includes(token.uuid));
 }
 
 /** Read-only selection, shared with ordinary skill use and the damage-card shortcut. */
@@ -187,7 +192,10 @@ export function getCycleContext(actor, message, { token = null, rollIndex = 0, t
   const helperApplied = token?.id && message.flags?.["pf2e-toolbelt"]?.targetHelper?.applied?.[token.id]?.[rollIndex];
   const recorded = message.flags?.[MODULE_ID]?.cycleApplications?.findLast(entry =>
     entry.actorUuid === actor.uuid && entry.rollIndex === rollIndex);
-  const applied = recorded ? recorded.applied !== false : helperApplied;
+  const review = actor.flags?.[MODULE_ID]?.cyclePending;
+  const reviewed = review?.status === "reviewed" && review.messageId === message.id
+    && review.rollIndex === rollIndex && review.incoming === "applied";
+  const applied = recorded ? recorded.applied !== false : reviewed || helperApplied;
   return { ...base, ...trigger, status: applied ? "already-applied" : trigger.choices ? "choice-required" : "ready" };
 }
 
@@ -209,11 +217,16 @@ export function addCycleReactionButtons(message, html, { targets = [], onUse, on
   const root = html?.[0] ?? html;
   if (!message?.isDamageRoll || !root?.querySelector || typeof onUse !== "function") return;
   const document = root.ownerDocument;
+  const helper = message.flags?.["pf2e-toolbelt"]?.targetHelper;
+  // Old cards can have one-shot iterables. Leave those for the eligibility check below.
+  const canFilterTargets = isOptionalArray(helper?.targets) && isOptionalArray(helper?.splashTargets);
+  const rollCount = message.rolls?.length ?? 0;
   for (const { actor, token } of targets) {
     if (!actor?.isOwner) continue;
-    for (let rollIndex = 0; rollIndex < (message.rolls?.length ?? 0); rollIndex++) {
+    for (let rollIndex = 0; rollIndex < rollCount; rollIndex++) {
+      if (canFilterTargets && !messageTargetsActor(actor, message, token, rollIndex)) continue;
       const context = getCycleContext(actor, message, { token, rollIndex });
-      if (!["ready", "choice-required", "already-applied"].includes(context.status)) continue;
+      if (!["ready", "choice-required"].includes(context.status)) continue;
       for (const choice of context.choices ?? [context]) {
         const key = `${actor.uuid}:${rollIndex}:${choice.trait}`;
         if ([...root.querySelectorAll("[data-cycle-reaction]")].some(button => button.dataset.cycleReaction === key)) continue;

@@ -12,7 +12,7 @@ function bindSynthetic(actor,token,game){
  actor.isToken=true;actor.parent=token;actor.token=token;actor.uuid=`${token.uuid}.Actor.${actor.id}`;
  token.actorLink=false;token.actorId=base.id;token.delta={syntheticActor:actor};Object.defineProperty(token,'baseActor',{get:()=>game.actors.get(token.actorId)??null});
 }
-function thrallFixture({change,paid=false,deleteError=false}={}){
+function thrallFixture({change,paid=false,deleteError=false,choose}={}){
  const gm={id:'gm',isGM:true},nextGM={id:'next-gm',isGM:true},user={id:'owner'},users=Object.assign(new Map([gm,nextGM,user].map(u=>[u.id,u])),{activeGM:gm});
  const game={user:gm,users,actors:new Map(),messages:new Map(),scenes:new Map(),time:{worldTime:10}},docs=new Map(),counts={deletes:0,grants:0,itemUpdates:0},scene={id:'scene',tokens:new Map()};game.scenes.set(scene.id,scene);
  let owned=true,distance=5;
@@ -24,7 +24,7 @@ function thrallFixture({change,paid=false,deleteError=false}={}){
  for(const doc of [source,target]){docs.set(doc.uuid,doc);scene.tokens.set(doc.id,doc);}
  const receipt=paid?{id:'paid-use',itemUuid:item.uuid,userId:user.id,before:1,after:0}:null;
  const message={id:'use',author:user,speaker:{actor:actor.id,scene:scene.id,token:source.id},flags:{pf2e:{origin:{actor:actor.uuid,uuid:item.uuid}},[ID]:{usageInput:{actualUse:true,targetUuids:[target.uuid],frequencyReceiptId:receipt?.id??null},usage:{frequencyReceipt:receipt}}}};game.messages.set(message.id,message);
- const provider=createThrallAutomation({game,fromUuid:async uuid=>{await change?.(`resolve:${uuid}`,f);return docs.get(uuid)},castEvents:{addActorMatcher(){},addConsumePolicy(){}}});
+ const provider=createThrallAutomation({game,choose,fromUuid:async uuid=>{await change?.(`resolve:${uuid}`,f);return docs.get(uuid)},castEvents:{addActorMatcher(){},addConsumePolicy(){}}});
  const f={game,gm,nextGM,user,actor,item,source,target,thrall,scene,docs,message,counts,receipt,provider,revokeOwner(){owned=false},move(value){distance=value},run:()=>provider.executeUsage({actor,item,message,user,action:'thrall:consume',frequencyReceipt:receipt})};return f;
 }
 
@@ -61,6 +61,14 @@ const thrallChanges={
 for(const phase of ['claimed','frequency','deleting'])for(const [name,mutate]of Object.entries(thrallChanges))test(`Consume Thrall stops ${name} changed at ${phase}`,async()=>{
  const f=thrallFixture({change(at,f){if(at===phase)mutate(f)}});
  await assert.rejects(f.run());assert.equal(f.counts.deletes,0);assert.equal(f.counts.grants,0);
+});
+test('closing the thrall choice cancels without destroying, granting or keeping the daily use spent',async()=>{
+ const asked=[],f=thrallFixture({paid:true,choose:async request=>{asked.push([request.title,request.prompt]);return null;}});
+ const second={...f.target,id:'thrall-2',uuid:'Scene.scene.Token.thrall-2'};f.docs.set(second.uuid,second);f.scene.tokens.set(second.id,second);
+ f.message.flags[ID].usageInput.targetUuids=[];
+ assert.deepEqual(await f.run(),{status:'cancelled',result:'已取消吞噬奴仆。'});
+ assert.deepEqual(asked,[['吞噬奴仆','选择摧毁的奴仆']]);
+ assert.equal(f.counts.deletes,0);assert.equal(f.counts.grants,0);assert.equal(f.item.system.frequency.value,1);assert.equal(f.actor.flags[ID]?.thrallUse,undefined);
 });
 test('original paid Consume Thrall card cannot refund after a completed use is replayed',async()=>{
  const f=thrallFixture({paid:true});await f.run();await assert.rejects(f.run());assert.equal(f.counts.deletes,1);assert.equal(f.counts.grants,1);assert.equal(f.item.system.frequency.value,0);

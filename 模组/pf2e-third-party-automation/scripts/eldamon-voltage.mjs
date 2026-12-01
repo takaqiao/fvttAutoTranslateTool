@@ -1,5 +1,6 @@
 import {SerialActions} from './runtime.mjs';
 import {sourceUuid} from './metapower/rules.mjs';
+import {UserFacingError} from './errors.mjs';
 
 export const VOLTAGE_MODULE_ID='pf2e-third-party-automation';
 export const HIGH_VOLTAGE_SOURCE='Compendium.battlezoo-eldamon-pf2e.powers.Item.9bElF2uVf5FCJtb9';
@@ -55,7 +56,7 @@ function expired(game,activation){
  * so metapower settlement and native action observers cannot reenter this queue. */
 export function createVoltageLedger({game,fromUuid,onRefresh=async()=>{},getSaveCandidates=()=>[],queue=new SerialActions()}){
  const gm=()=>{if(game.user?.id!==game.users.activeGM?.id)throw Error('只有当前主持人可以协调高电压。');};
- const owner=(actor,user)=>{if(!user||game.users.get(user.id)!==user||!actor?.testUserPermission(user,'OWNER'))throw Error('需要角色拥有者权限。');};
+ const owner=(actor,user)=>{if(!user||game.users.get(user.id)!==user||!actor?.testUserPermission(user,'OWNER'))throw new UserFacingError('需要角色拥有者权限。');};
  const save=async(actor,state)=>{gm();await actor.update({[`flags.${ID}.voltage`]:state},{render:false});};
  const mutate=(payload,user,fn)=>queue.run(payload.actorUuid,async()=>{gm();const actor=await fromUuid(payload.actorUuid);owner(actor,user);return fn(actor,voltageState(actor));});
  async function original(actor,payload,user,source=HIGH_VOLTAGE_SOURCE){
@@ -64,7 +65,7 @@ export function createVoltageLedger({game,fromUuid,onRefresh=async()=>{},getSave
   if(!receipt||receipt.status!=='committed'||receipt.actorUuid!==actor.uuid||receipt.messageUuid!==message?.uuid||message?.uuid!==payload.messageUuid||game.messages.get(message?.id)!==message||
    receipt.userId!==user.id||receipt.sourceUuid!==source||message.flags?.[ID]?.metapowerUse?.nonce!==receipt.nonce||message.flags[ID].metapowerUse.actorUuid!==actor.uuid||
    message.flags[ID].metapowerUse.itemUuid!==receipt.itemUuid||message.flags?.pf2e?.origin?.uuid!==receipt.itemUuid||message.speaker?.actor!==actor.id||(message.author?.id??message.user?.id??message.user)!==user.id)throw Error('原高电压卡绑定无效。');
-  const item=await fromUuid(receipt.itemUuid);if(!ownedItem(actor,item)||sourceUuid(item)!==source)throw Error('本角色的原始能力来源已不存在。');
+  const item=await fromUuid(receipt.itemUuid);if(!ownedItem(actor,item)||sourceUuid(item)!==source)throw new UserFacingError('本角色的原始能力来源已不存在。');
   return {receipt,message,item};
  }
  async function refresh(actor,state,nonce){
@@ -73,9 +74,9 @@ export function createVoltageLedger({game,fromUuid,onRefresh=async()=>{},getSave
   if(r.status!=='done'){
    const updates=[];
    for(const update of r.updates){
-    const item=await fromUuid(update.itemUuid);if(!ownedItem(actor,item))throw Error('刷新威能的来源条目已改变，请核对原活动。');
+    const item=await fromUuid(update.itemUuid);if(!ownedItem(actor,item))throw new UserFacingError('刷新威能的来源条目已改变，本次活动待 GM 确认。');
     if(item.flags?.[ID]?.voltageRefresh?.nonce===nonce)continue;
-    if((item.frequency??item.system.frequency)?.value!==update.before)throw Error('刷新期间威能使用次数已改变，请核对原活动。');
+    if((item.frequency??item.system.frequency)?.value!==update.before)throw new UserFacingError('刷新期间威能使用次数已改变，本次活动待 GM 确认。');
     updates.push({_id:item.id,'system.frequency.value':update.after,[`flags.${ID}.voltageRefresh`]:{nonce,after:update.after}});
    }
    // One native batch keeps per-item recovery proofs and avoids a round trip
@@ -169,7 +170,7 @@ export function createVoltageLedger({game,fromUuid,onRefresh=async()=>{},getSave
  return {
   refreshOutsideEncounter:(payload,user)=>mutate(payload,user,async(actor,state)=>{
    if(user!==game.users.activeGM)throw Error('自动刷新威能需要当前主持人。');
-   if(!values(actor.items).some(item=>sourceUuid(item)===ELEMENTAL_POWERS_SOURCE))throw Error('自动刷新需要角色拥有元素威能。');
+   if(!values(actor.items).some(item=>sourceUuid(item)===ELEMENTAL_POWERS_SOURCE))throw new UserFacingError('自动刷新需要角色拥有元素威能。');
    const encounters=new Set([...values(game.combats),game.combat].filter(Boolean));
    if([...encounters].some(combat=>combat.started&&values(combat.combatants??combat.turns).some(c=>c.actor?.uuid===actor.uuid)))throw Error('遭遇外的自动刷新不能在进行中的遭遇内执行。');
    if(typeof payload.nonce!=='string'||!payload.nonce||payload.nonce.length>160)throw Error('自动刷新需要有效的事件标识。');
@@ -178,7 +179,7 @@ export function createVoltageLedger({game,fromUuid,onRefresh=async()=>{},getSave
   channel:(payload,user)=>mutate(payload,user,async(actor,state)=>{
    const {receipt,message,item}=await original(actor,payload,user),old=state.activations[receipt.nonce];
    if(old){if(old.messageUuid!==message.uuid)throw Error('原始启动活动的绑定不匹配。');if(!old.refreshSuppressed)await refresh(actor,state,receipt.nonce);return copy(old);}
-   if(!prepared(actor,item.system.slug))throw Error('当前未准备高电压。');
+   if(!prepared(actor,item.system.slug))throw new UserFacingError('当前未准备高电压。');
    const origin=await fromUuid(tokenUuid(message.speaker));if(!currentVoltageToken(origin)||origin.actor!==actor)throw Error('高电压需要原始来源棋子。');
    const level=receipt.snapshot?.level??actor.level;if(!Number.isInteger(level)||level<1)throw Error('高电压等级无效。');
    if(state.activeNonce&&state.activations[state.activeNonce]?.status==='armed')state.activations[state.activeNonce].status='replaced';
@@ -201,14 +202,14 @@ export function createVoltageLedger({game,fromUuid,onRefresh=async()=>{},getSave
    await original(actor,payload,game.users.get(a.userId));
    let target;
    if(['attack','metal-hit'].includes(payload.kind)){
-    if(payload.kind==='metal-hit'&&payload.confirmed!==true)throw Error('请声明这次原生近战命中使用了金属武器。');
+    if(payload.kind==='metal-hit'&&payload.confirmed!==true)throw new UserFacingError('请声明这次近战命中使用了金属武器。');
     target=await attackTarget(actor,state,a,payload,user);if(!target)return null;
    }
    else if(payload.kind==='touch'){
-    if(payload.confirmed!==true)throw Error('请声明其他生物实际触碰了来源角色。');
+    if(payload.confirmed!==true)throw new UserFacingError('请声明其他生物实际触碰了来源角色。');
     target=await fromUuid(payload.targetUuid);
     const origin=await fromUuid(a.originUuid);
-    if(!currentVoltageToken(target)||target.parent!==origin?.parent||target.actor.uuid===actor.uuid)throw Error('需要来源场景内另一个当前生物。');
+    if(!currentVoltageToken(target)||target.parent!==origin?.parent||target.actor.uuid===actor.uuid)throw new UserFacingError('需要来源场景内另一个当前生物。');
    }else throw Error('不支持此高电压触发类型。');
    if(await closeIfStale(actor,state,a))return null;
    a.status='claimed';a.trigger={kind:payload.kind,attackUuid:payload.attackUuid??null,targetUuid:target.uuid,targetActorUuid:target.actor.uuid,userId:user.id};state.activeNonce=null;
@@ -225,8 +226,21 @@ export function createVoltageLedger({game,fromUuid,onRefresh=async()=>{},getSave
    if(!saveMatches(m,a,target,user))throw Error('原生反射豁免结果绑定无效。');
    Object.assign(a.native.save,{messageUuid:m.uuid,outcome:c.outcome,evidence:evidence(m)});a.native.phase='awaiting-damage';
   }),
+  keepZero:(payload,user)=>nativeMutation(payload,user,async(_actor,a,{target})=>{
+   owner(target.actor,user);phase(a,'awaiting-damage');const kept=await boundSave(a,{target,allowReroll:true});
+   if(kept.uuid!==payload.saveUuid||a.native.save.outcome!=='criticalSuccess')throw new UserFacingError('只有原目标保留的大成功豁免可以零伤害结束。');
+   a.status='done';a.native.phase='done';a.result={saveUuid:kept.uuid,outcome:'criticalSuccess',amount:0,keptBy:user.id};
+  }),
+  finishManualDamage:(payload,user)=>nativeMutation(payload,user,async(_actor,a,{target})=>{
+   if(user!==game.users.activeGM||payload.confirmed!==true)throw new UserFacingError('请由主 GM 确认已经按原豁免手工结算本次反击。');
+   phase(a,'awaiting-damage');const save=await boundSave(a,{target,allowReroll:true});
+   if(a.native.save.outcome==='criticalSuccess')throw new UserFacingError('大成功请直接保留零伤害。');
+   a.status='done';a.native.phase='done';a.result={manual:true,saveUuid:save.uuid,outcome:a.native.save.outcome,settledBy:user.id};
+  }),
   beginRoll:(payload,user)=>nativeMutation(payload,user,async(actor,a,{target})=>{
-   owner(actor,user);phase(a,'awaiting-damage');await boundSave(a,{target,allowReroll:true});a.native.phase='rolling-damage';a.native.damage={id:operation(payload),userId:user.id};
+   owner(actor,user);phase(a,'awaiting-damage');await boundSave(a,{target,allowReroll:true});
+   if(a.native.save.outcome==='criticalSuccess')throw new UserFacingError('请由目标拥有者保留大成功并按无伤害结束，或先重骰豁免。');
+   a.native.phase='rolling-damage';a.native.damage={id:operation(payload),userId:user.id};
   }),
   finishRoll:(payload,user)=>nativeMutation(payload,user,async(actor,a)=>{
    owner(actor,user);phase(a,'rolling-damage');sameOperation(a.native.damage,payload,user);await boundSave(a);

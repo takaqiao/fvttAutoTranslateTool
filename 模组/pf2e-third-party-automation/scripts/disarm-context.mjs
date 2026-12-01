@@ -1,6 +1,7 @@
 import {MODULE_ID} from './rules.mjs';
 import {showNativeChoice} from './native-context.mjs';
 import {disarmWeaponOption,getWeakenedGrasp} from './disarming-block.mjs';
+import {UserFacingError} from './errors.mjs';
 
 const values=c=>Array.from(c?.values?.()??c??[]);
 const tokenDocument=t=>t?.document??(t?.documentName==='Token'?t:null);
@@ -17,8 +18,7 @@ function contextualDC(dc){
 }
 
 /** Bind ordinary Disarm before StatisticCheck resolves target EphemeralEffects.
- * Only the dedicated Disarm variant prototype is changed; Check and other skill
- * actions remain untouched. Choices run on the actual initiating client.
+ * Only variants made by the Disarm action carry the chosen weapon.
  */
 export function createDisarmContext({game,processor,choose=showNativeChoice}={}){
  let installed=null;
@@ -38,26 +38,39 @@ export function createDisarmContext({game,processor,choose=showNativeChoice}={})
  const assertTokens=(actor,target)=>{
   const origin=tokenDocument(actor.getActiveTokens?.(false,true)?.[0]);
   const actualTarget=tokenDocument(target.actor?.getActiveTokens?.(true,true)?.find(t=>creature(t.actor)));
-  if(!origin||origin.actor?.uuid!==actor.uuid||!actualTarget||actualTarget.uuid!==target.uuid||origin.parent?.id!==target.parent?.id)throw Error('原生缴械的来源或目标Token不唯一匹配；请使用对应的当前场景Token。');
+  if(!origin||origin.actor?.uuid!==actor.uuid||!actualTarget||actualTarget.uuid!==target.uuid||origin.parent?.id!==target.parent?.id)throw new UserFacingError('卸武的来源或目标Token不唯一；请使用当前场景里对应的Token。');
   return origin;
  };
  async function use(native,self,params={}){
   const target=selectedTarget(params);
   if(alreadyBound(params)||!target||!needsContext(target.actor))return native.call(self,params);
+  if(!game.users.activeGM?.id){
+   globalThis.ui?.notifications?.info('当前没有主 GM 在线，该武器的握持修正请在卸武检定里手动调整。');
+   return native.call(self,params);
+  }
   const selectedActors=actors(params);if(!selectedActors.length)return native.call(self,params);
   const userId=game.user.id,leader=game.users.activeGM?.id,results=[];
   for(const actor of selectedActors){
    assertOwner(actor,userId,leader);assertTokens(actor,target);
    const disclose=target.actor.testUserPermission?.(game.user,'OWNER');
-   const choices=weapons(target.actor).map((w,index)=>({value:w.uuid,label:disclose?(w.name??w.id):`持握武器 ${index+1}`}));
-   const selected=await choose({actor,user:game.user,title:'缴械：选择本次要缴下的武器',choices});
+   const choices=weapons(target.actor).map((w,index)=>{
+    const appearance=w.system.identification?.unidentified?.name;
+    return {value:w.uuid,label:disclose?(w.name??w.id):[`持握武器 ${index+1}`,appearance].filter(Boolean).join(' · ')};
+   });
+   if(!disclose&&choices.length>1)choices.push({value:'gm',label:'请 GM 按外观协助选择'});
+   let selected=params.disarmWeaponUuid??(choices.length===1?choices[0].value:await choose({actor,user:game.user,title:'卸武',prompt:'选择本次要卸下的武器',choices}));
+   if(selected==='gm'&&!disclose){
+    const origin=assertTokens(actor,target);
+    selected=await processor.assistDisarmWeapon({actorUuid:actor.uuid,tokenUuid:origin.uuid,attackerActorUuid:target.actor.uuid,attackerTokenUuid:target.uuid});
+   }
    assertOwner(actor,userId,leader);if(selected==null)continue;
    const weapon=weapons(target.actor).find(w=>w.uuid===selected);
-   if(!weapon||!choices.some(c=>c.value===selected))throw Error('本次选择的武器已不存在或不再持握。');
+   if(!weapon||!choices.some(c=>c.value===selected))throw new UserFacingError('本次选择的武器已不存在或不再持握。');
    const origin=assertTokens(actor,target);
    const claim=await processor.prepareOrdinaryDisarm({actorUuid:actor.uuid,tokenUuid:origin.uuid,attackerActorUuid:target.actor.uuid,attackerTokenUuid:target.uuid,weaponUuid:weapon.uuid});
    assertOwner(actor,userId,leader);assertTokens(actor,target);
-   if(!weapons(target.actor).some(w=>w.uuid===weapon.uuid))throw Error('认领期间目标武器已不再持握。');
+   if(!weapons(target.actor).some(w=>w.uuid===weapon.uuid))throw new UserFacingError('认领期间目标武器已不再持握。');
+   if(claim?.cancelled)continue;
    if(!claim?.nonce||!claim.rollOptions?.includes(disarmWeaponOption(weapon))||!claim.rollOptions.includes(`${MODULE_ID}:disarming-block:${claim.nonce}`)||!claim.rollOptions.includes('skip-handling-message'))throw Error('普通缴械的原生结果认领标记无效。');
    const options={...params,actors:[actor],target:target.object??target.actor,rollOptions:[...new Set([...(params.rollOptions??[]),...claim.rollOptions])]};
    if(params.difficultyClass!==undefined)options.difficultyClass=contextualDC(params.difficultyClass);
@@ -75,10 +88,13 @@ export function createDisarmContext({game,processor,choose=showNativeChoice}={})
  function register(){
   if(installed)return unregister;
   const action=game.pf2e.actions.get('disarm'),variant=action?.toActionVariant?.();
-  if(!variant||typeof variant.use!=='function')throw Error('缺少原生Disarm动作变体。');
-  const prototype=Object.getPrototypeOf(variant),descriptor=Object.getOwnPropertyDescriptor(prototype,'use'),native=variant.use;
-  const wrapped=function(params={}){return use(native,this,params)};
-  Object.defineProperty(prototype,'use',{configurable:true,writable:true,value:wrapped});
+  if(!variant||typeof variant.use!=='function')return;
+  const descriptor=Object.getOwnPropertyDescriptor(action,'toActionVariant'),original=action.toActionVariant;
+  const wrapped=function(...args){
+   const variant=original.apply(this,args),native=variant.use;
+   variant.use=function(params={}){return use(native,this,params)};return variant;
+  };
+  Object.defineProperty(action,'toActionVariant',{configurable:true,writable:true,value:wrapped});
   const legacy=game.pf2e.actions.disarm;
   const legacyWrapper=function(params={}){
    const target=selectedTarget(params);
@@ -88,11 +104,11 @@ export function createDisarmContext({game,processor,choose=showNativeChoice}={})
    return action.toActionVariant({cost}).use({...params,statistic:params.statistic??params.skill});
   };
   if(typeof legacy==='function')game.pf2e.actions.disarm=legacyWrapper;
-  installed={prototype,descriptor,wrapped,legacy,legacyWrapper};return unregister;
+  installed={action,descriptor,wrapped,legacy,legacyWrapper};return unregister;
  }
  function unregister(){
-  if(!installed)return;const {prototype,descriptor,wrapped,legacy,legacyWrapper}=installed;
-  if(prototype.use===wrapped){if(descriptor)Object.defineProperty(prototype,'use',descriptor);else delete prototype.use}
+  if(!installed)return;const {action,descriptor,wrapped,legacy,legacyWrapper}=installed;
+  if(action.toActionVariant===wrapped){if(descriptor)Object.defineProperty(action,'toActionVariant',descriptor);else delete action.toActionVariant}
   if(game.pf2e.actions.disarm===legacyWrapper)game.pf2e.actions.disarm=legacy;installed=null;
  }
  return {register,unregister};

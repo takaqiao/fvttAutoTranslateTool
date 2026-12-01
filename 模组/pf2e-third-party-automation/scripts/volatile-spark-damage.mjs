@@ -14,6 +14,25 @@ export function volatileSparkDamageParts(parts){
  return {types:[...spells].filter(type=>!weapons.has(type)),mixedTypes:[...spells].filter(type=>weapons.has(type)),weaponRedirects:{immunity:redirects('immunity'),resistance:redirects('resistance')}};
 }
 
+const sameRedirect=(one,two)=>one.from===two.from&&one.to===two.to;
+function withRedirects(bypass,immunity,resistance){
+ const append=(current=[],extra)=>[...current,...extra.filter((entry,index)=>!current.some(r=>sameRedirect(r,entry))&&!extra.slice(0,index).some(r=>sameRedirect(r,entry)))];
+ return {
+  immunity:{ignore:[],downgrade:[],...bypass?.immunity,redirect:append(bypass?.immunity?.redirect,immunity)},
+  resistance:{ignore:[],...bypass?.resistance,redirect:append(bypass?.resistance?.redirect,resistance)},
+ };
+}
+
+/** PF2e stores firearm redirection on the roll. It has no field for choosing a
+ * spell's resistance independently of immunity after a same-type merge. */
+export function prepareVolatileSparkDamage(roll,parts){
+ const proof=volatileSparkDamageParts(parts),{immunity,resistance}=proof.weaponRedirects;
+ if(immunity.length||resistance.length)roll.options.bypass=withRedirects(roll.options.bypass,immunity,resistance);
+ const total=(type,kind)=>parts.filter(part=>part.item.type===kind).flatMap(part=>part.roll.instances??[]).filter(instance=>instance.type===type).reduce((sum,instance)=>sum+instance.total,0);
+ proof.mixedParts=proof.mixedTypes.map(type=>({type,weapon:total(type,'weapon'),spell:total(type,'spell')}));
+ return proof;
+}
+
 /** Call only around the final synchronous native applyDamage invocation. PF2e
  * 8.6.1 computes IWR before its first await. The view is removed before its
  * promise is returned, so another damage application cannot inherit it. */
@@ -26,7 +45,9 @@ export function createVolatileSparkDamage({game,getRollContext}={}){
   if(!proof||context.rollIndex!==0||target?.uuid!==proof.targetUuid||target?.actor?.uuid!==actor.uuid||activity?.activityMessageId!==proof.activityMessageId||activity.targetUuid!==proof.targetUuid||!activity.parts?.some(part=>part.itemUuid===proof.spellUuid)||!activity.attacks?.some(attack=>attack.weaponUuid===proof.weaponUuid)||!Array.isArray(proof.types))return next(params);
   const types=new Set(proof.types.filter(type=>!proof.mixedTypes?.includes(type))),attributes=actor.attributes,original=attributes.resistances;
   const redirects=category=>(proof.weaponRedirects?.[category]??[]).filter(entry=>['piercing','bludgeoning'].includes(entry.from)&&['piercing','bludgeoning'].includes(entry.to)&&entry.from!==entry.to&&!types.has(entry.from)&&!proof.mixedTypes?.includes(entry.from));
-  const immunityRedirects=redirects('immunity'),resistanceRedirects=redirects('resistance');
+  const bypass=params.damage.options.bypass;
+  const missing=category=>redirects(category).filter(entry=>!bypass?.[category]?.redirect?.some(r=>sameRedirect(r,entry)));
+  const immunityRedirects=missing('immunity'),resistanceRedirects=missing('resistance');
   if(!types.size&&!immunityRedirects.length&&!resistanceRedirects.length)return next(params);
   const marker=`${MODULE_ID}:volatile-spark-iwr:${++serial}`,options=new Set(params.rollOptions??[]);options.add(marker);
   const view=original.map(resistance=>new Proxy(resistance,{
@@ -46,17 +67,15 @@ export function createVolatileSparkDamage({game,getRollContext}={}){
   const descriptor=Object.getOwnPropertyDescriptor(attributes,'resistances');
   const rollOptions=params.damage.options,bypassDescriptor=Object.getOwnPropertyDescriptor(rollOptions,'bypass');
   if(immunityRedirects.length||resistanceRedirects.length){
-   const bypass=rollOptions.bypass;
-   Object.defineProperty(rollOptions,'bypass',{configurable:true,enumerable:true,writable:true,value:{
-    immunity:{ignore:[],downgrade:[],...bypass?.immunity,redirect:[...bypass?.immunity?.redirect??[],...immunityRedirects]},
-    resistance:{ignore:[],...bypass?.resistance,redirect:[...bypass?.resistance?.redirect??[],...resistanceRedirects]},
-   }});
+   Object.defineProperty(rollOptions,'bypass',{configurable:true,enumerable:true,writable:true,value:withRedirects(bypass,immunityRedirects,resistanceRedirects)});
   }
-  Object.defineProperty(attributes,'resistances',{...descriptor,value:view});
+  if(types.size)Object.defineProperty(attributes,'resistances',{...descriptor,value:view});
   try{return next({...params,rollOptions:options});}
   finally{
-   Object.defineProperty(attributes,'resistances',descriptor);
-   if(bypassDescriptor)Object.defineProperty(rollOptions,'bypass',bypassDescriptor);else delete rollOptions.bypass;
+   if(types.size)Object.defineProperty(attributes,'resistances',descriptor);
+   if(immunityRedirects.length||resistanceRedirects.length){
+    if(bypassDescriptor)Object.defineProperty(rollOptions,'bypass',bypassDescriptor);else delete rollOptions.bypass;
+   }
   }
  }
  return {applyDamage};

@@ -1,14 +1,16 @@
 import {getSourceId} from './native-context.mjs';
 import {BOB2_AUTOMATION_WORLDS} from './world-gates.mjs';
+import {checkReactionAvailable,rollWithNativeCheckChoice} from './native-check-choice.mjs';
 
 const SOURCE='Compendium.pf2e.feats-srd.Item.KYl1rWFOHe0e6VqJ',OPTION='premonition-of-avoidance';
+export {SOURCE as PREMONITION_SOURCE};
 const values=collection=>Array.from(collection?.values?.()??collection??[]);
 const toggle=item=>item.system.rules?.find(rule=>rule.key==='RollOption'&&rule.option===OPTION&&rule.domain==='saving-throw'&&rule.toggleable===true);
 
-export function createPremonitionOfAvoidance({game,choose,onError=()=>{}}={}){
+export function createPremonitionOfAvoidance({game,Hooks=globalThis.Hooks,reactionRestriction,onError=()=>{}}={}){
  const pending=new Set();
  const managed=actor=>BOB2_AUTOMATION_WORLDS.has(game?.world?.id)&&game.system?.id==='pf2e'&&actor?.type==='character'&&actor.testUserPermission?.(game.user,'OWNER')===true;
- const matches=item=>item?.type==='feat'&&getSourceId(item)===SOURCE;
+ const matches=item=>item?.type==='feat'&&!item.suppressed&&getSourceId(item)===SOURCE;
  async function interceptCheck(native,check,context={},event=null,callback){
   const candidate=context.actor??(context.origin?.self?context.origin.actor:context.target?.self?context.target.actor:null),worldActor=game.actors?.get(candidate?.id);
   const actor=worldActor?.uuid===candidate?.uuid?worldActor:candidate,options=new Set(context.options??[]);
@@ -16,25 +18,26 @@ export function createPremonitionOfAvoidance({game,choose,onError=()=>{}}={}){
   const item=values(actor.items).find(matches);if(!item)return native(check,context,event,callback);
   // A second prepared check can still carry the saved option while the first
   // confirmation is open, or after its original actor has been disarmed.
-  if(pending.has(actor.uuid)||toggle(item)?.value!==true){
+  const armed=()=>managed(actor)&&actor.items.get(item.id)===item&&matches(item)&&toggle(item)?.value===true;
+  const available=()=>armed()&&checkReactionAvailable(actor,game,reactionRestriction);
+  if(pending.has(actor.uuid)||!available()){
    options.delete(OPTION);context.options=options;
    return native(check,context,event,callback);
   }
-  const current=()=>managed(actor)&&actor.items.get(item.id)===item&&matches(item);
+  let selected=false,rolled=false;
   pending.add(actor.uuid);
+  context.options=options;
   try{
-   const answer=await choose({actor,user:game.user,title:'预感回避：本次危害豁免',choices:[
-    {value:'use',label:'使用预感回避反应（本次危害豁免 +2 环境加值）'},
-    {value:'decline',label:'正常掷骰，不使用本次反应'},
-   ]});
-   if(answer!=='use'||!current()||toggle(item)?.value!==true)options.delete(OPTION);
-   // Native Check.roll retests the prepared modifiers with these options and
-   // applies normal circumstance stacking before displaying its roll dialog.
-   context.options=options;
-   return await native(check,context,event,callback);
+   const result=await rollWithNativeCheckChoice({game,Hooks,check,context,event,native,option:OPTION,available,
+    label:'预感回避：使用反应，本次危害豁免获得 +2 环境加值（未使用或取消时继续待命）',
+    onChange:value=>{selected=value;},
+    callback:callback&&((...args)=>{rolled=true;return callback(...args);}),
+   });
+   rolled||=result!=null;
+   return result;
   }finally{
    try{
-    if(current()&&toggle(item)?.value===true)await actor.toggleRollOption('saving-throw',OPTION,item.id,false);
+    if(rolled&&selected&&armed())await actor.toggleRollOption('saving-throw',OPTION,item.id,false);
    }catch(error){onError(error)}
    finally{pending.delete(actor.uuid)}
   }

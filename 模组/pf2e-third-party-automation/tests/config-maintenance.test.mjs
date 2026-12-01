@@ -17,7 +17,7 @@ test('settings-only maintenance performs its settings write without reading Patr
  assert.deepEqual(f.data.get('pf2e-reaction.builtinReactionsEnabled'),['shield-block']);
  assert.equal(f.reads.includes('patreon-v3.rulesV3'),false);
  assert.equal(f.data.get(`${MODULE_ID}.configurationBackups`).length,1);
- assert.deepEqual(f.writes,[`${MODULE_ID}.configurationBackups`,'pf2e-reaction.builtinReactionsEnabled']);
+ assert.deepEqual(f.writes,[`${MODULE_ID}.configurationBackups`,'pf2e-reaction.builtinReactionsEnabled',MODULE_ID+'.configurationBackups']);
 });
 
 test('configured Patreon repairs still clone, back up and write the repaired rules',async()=>{
@@ -27,7 +27,7 @@ test('configured Patreon repairs still clone, back up and write the repaired rul
  assert.deepEqual(f.rules,{group:{predicate:['old']}},'repair must not mutate the live setting before writing');
  assert.deepEqual(f.data.get('patreon-v3.rulesV3'),{group:{predicate:['fixed']}});
  assert.deepEqual(f.data.get(`${MODULE_ID}.configurationBackups`)[0].changes,[{path:'group.predicate',before:['old'],after:['fixed']}]);
- assert.deepEqual(f.writes,[`${MODULE_ID}.configurationBackups`,'patreon-v3.rulesV3']);
+ assert.deepEqual(f.writes,[`${MODULE_ID}.configurationBackups`,'patreon-v3.rulesV3',MODULE_ID+'.configurationBackups']);
 });
 
 const repairKnownRules=rules=>{
@@ -45,7 +45,7 @@ test('Patreon change notification runs once after the successful write resolves 
  }});
  const run=reconcile();await writing;assert.deepEqual(notices,[]);release();await run;await reconcile();
  assert.deepEqual(notices,[[{path:'group.predicate',before:['old'],after:['fixed'],reason:'verified native rule correction'}]]);
- assert.deepEqual(f.writes,[`${MODULE_ID}.configurationBackups`,'patreon-v3.rulesV3']);
+ assert.deepEqual(f.writes,[`${MODULE_ID}.configurationBackups`,'patreon-v3.rulesV3',MODULE_ID+'.configurationBackups']);
  notices[0][0].after.push('notification-only');
  assert.deepEqual(f.data.get(`${MODULE_ID}.configurationBackups`)[0].changes[0].after,['fixed'],'notification consumers must not alter the saved backup');
 });

@@ -62,11 +62,24 @@ function harness({active=true,initialActors=true,canvas,scenes,requiresActualUse
  const callbacks=new Map(),Hooks={on:(n,cb)=>{callbacks.set(n,cb);return n},off:n=>callbacks.delete(n)};
  const gm={id:'gm',name:'GM'},player={id:'player'},i=item(),a=i.actor,m=message();a.items=[i];m.update=async changes=>{for(const[k,v]of Object.entries(changes)){if(k===`flags.${MODULE_ID}.usage`)m.flags[MODULE_ID]={...m.flags[MODULE_ID],usage:v}}};
  const game={user:active?gm:player,users:{activeGM:gm,get:id=>id==='player'?player:gm},actors:initialActors?[a]:[],scenes:typeof scenes==='function'?scenes(a):scenes};
- const calls=[],errors=[];const unregister=fn('registerUsageEvents')({game,Hooks,requiresActualUse,resolveAction,now,canvas:typeof canvas==='function'?canvas(a):canvas,fromUuid:async uuid=>uuid===i.uuid?i:null,executeUsage:async e=>{calls.push(e);return executeUsage?executeUsage(e):'ok'},onError:e=>errors.push(e)});
- return {callbacks,game,i,m,calls,errors,unregister};
+ const calls=[],errors=[],sourceReads=[];const unregister=fn('registerUsageEvents')({game,Hooks,requiresActualUse,resolveAction,now,canvas:typeof canvas==='function'?canvas(a):canvas,fromUuid:async uuid=>{sourceReads.push(uuid);return uuid===i.uuid?i:null},executeUsage:async e=>{calls.push(e);return executeUsage?executeUsage(e):'ok'},onError:e=>errors.push(e)});
+ return {callbacks,game,i,m,calls,errors,sourceReads,unregister};
 }
+test('ordinary chat cards skip source lookups and an original self-effect card still uses its native item',async()=>{
+ const h=harness({resolveAction:()=>'test-action'}),send=()=>h.callbacks.get('createChatMessage')(h.m,{},'player');
+ let reads=0;
+ Object.defineProperty(h.m,'item',{get(){reads++;return h.i}});
+ h.m.rolls=[{}];await send();h.m.rolls=[];
+ h.m.flags[MODULE_ID]={usageGenerated:true};await send();delete h.m.flags[MODULE_ID];
+ h.m.flags.pf2e.context={type:'skill-check'};await send();
+ h.m.flags.pf2e={};await send();
+ assert.deepEqual(h.sourceReads,[]);assert.equal(reads,0);assert.equal(h.calls.length,0);
+ h.m.flags.pf2e.context={type:'self-effect',item:h.i.id};await send();
+ assert.equal(reads,1);assert.equal(h.calls.length,1);assert.deepEqual(h.errors,[]);h.unregister();
+});
 test('active GM handles once and writes a persistent completed marker',async()=>{
- const h=harness();await Promise.all([h.callbacks.get('createChatMessage')(h.m,{},'player'),h.callbacks.get('createChatMessage')(h.m,{},'player')]);
+ const h=harness();h.m.flags[MODULE_ID]={usageInput:{actualUse:true}};
+ await Promise.all([h.callbacks.get('createChatMessage')(h.m,{},'player'),h.callbacks.get('createChatMessage')(h.m,{},'player')]);
  assert.equal(h.calls.length,1);assert.equal(h.m.flags[MODULE_ID].usage.status,'done');assert.equal(h.calls[0].user.id,'player');
  await h.callbacks.get('createChatMessage')(h.m,{},'player');assert.equal(h.calls.length,1);h.unregister();
 });
@@ -114,10 +127,77 @@ test('ignores unauthorized speaker and generated survival rolls',async()=>{
 });
 test('usage footer renders safe Chinese pending done and failure results',()=>{
  const render=fn('usageStatusHTML');
- assert.match(render({status:'pending'}),/正在自动结算/);
- assert.match(render({status:'done',result:'恢复1点聚能'}),/恢复1点聚能/);
- assert.match(render({status:'error',error:'<script>x<\/script>'}),/&lt;script&gt;/);
+ assert.match(render({status:'pending'}),/<strong>处理中…<\/strong>/);
+ assert.match(render({status:'done',result:'恢复1点聚能'}),/<strong>已完成<\/strong>：恢复1点聚能/);
+ const internal=render({status:'error',error:'<script>x<\/script>'});
+ assert.match(internal,/<strong>没能自动完成<\/strong>：已停下，没有重复消耗或掷骰。请照本卡已有结果手动完成。/);assert.doesNotMatch(internal,/script/);
+ assert.match(render({status:'error',error:'<b>请用 T 选定目标</b>',userFacing:true}),/没能自动完成<\/strong>：&lt;b&gt;请用 T 选定目标/);
  assert.equal(render(undefined),'');
+ for(const status of ['pending','waiting','cancelled','done','error'])assert.doesNotMatch(render({status,result:'x'}),/style=/);
+});
+test('a result and its next step render as two lines; a lone result keeps one line',()=>{
+ const render=fn('usageStatusHTML');
+ assert.equal(render({status:'waiting',result:'摔击命中。',next:'在伤害卡上应用伤害。'}),
+  '<div class="tpa-card-status third-party-usage-result" role="status"><p><strong>结果</strong>：摔击命中。</p><p><strong>下一步</strong>：在伤害卡上应用伤害。</p></div>');
+ assert.equal(render({status:'waiting',result:'等 GM 确认。'}),'<div class="tpa-card-status third-party-usage-result" role="status"><p><strong>下一步</strong>：等 GM 确认。</p></div>');
+ assert.match(render({status:'waiting',next:'选择摔绊方式。'}),/^<div[^>]*><p><strong>下一步<\/strong>：选择摔绊方式。<\/p><\/div>$/);
+ // A provider that finishes the usage spreads the waiting flag, so its old next step is still stored.
+ assert.equal(render({status:'done',result:'已结算。',next:'在伤害卡上应用伤害。'}),'<div class="tpa-card-status third-party-usage-result" role="status"><p><strong>已完成</strong>：已结算。</p></div>');
+});
+test('UserFacingError is recognized across module copies; reportError warns only the current client',t=>{
+ const UserFacingError=usage.UserFacingError,isUserFacing=fn('isUserFacing'),reportError=fn('reportError');
+ const error=new UserFacingError('请用 T 选定目标。');
+ assert.equal(error.name,'UserFacingError');assert.ok(error instanceof Error);
+ assert.equal(isUserFacing(error),true);assert.equal(isUserFacing(Object.assign(Error('x'),{name:'UserFacingError'})),true);
+ assert.equal(isUserFacing(Error('请用 T 选定目标。')),false);assert.equal(isUserFacing(undefined),false);
+ const logged=t.mock.method(console,'error',()=>{}),notices=[];
+ reportError(error,{notify:text=>notices.push(text)});
+ assert.deepEqual(notices,['请用 T 选定目标。']);assert.equal(logged.mock.callCount(),0);
+ const internal=Error('原生 IWR 结果不匹配。');reportError(internal,{notify:text=>notices.push(text)});
+ assert.equal(notices.at(-1),'没能自动完成，已停下。请照卡上已有结果手动完成。');
+ assert.deepEqual(logged.mock.calls[0].arguments,[MODULE_ID,internal]);
+});
+for(const kind of ['user','internal'])test(`a ${kind} failure keeps its text in the flag and writes the card line for that kind`,async t=>{
+ const thrown=kind==='user'?new usage.UserFacingError('请先举盾。'):Error('内部校验失败。');
+ const h=harness({executeUsage:async()=>{throw thrown}});h.m.flags[MODULE_ID]={usageInput:{actualUse:true}};
+ const logged=t.mock.method(console,'error',()=>{});
+ await h.callbacks.get('createChatMessage')(h.m,{},'player');
+ const flag=h.m.flags[MODULE_ID].usage,html=fn('usageStatusHTML')(flag);
+ assert.equal(flag.status,'error');assert.equal(flag.error,thrown.message);assert.equal(flag.userFacing,kind==='user');
+ assert.deepEqual(h.errors,[thrown]);assert.equal(logged.mock.callCount(),0,'the harness onError replaces the default log');
+ if(kind==='user')assert.match(html,/请先举盾。/);else{assert.doesNotMatch(html,/内部校验失败/);assert.match(html,/已停下/);}
+ h.unregister();
+});
+test('reportError keeps an already-handled event to a debug line',t=>{
+ const reportError=fn('reportError'),error=new usage.AlreadyHandledError('另一窗口正在处理这张卡。'),notices=[];
+ const debug=t.mock.method(console,'debug',()=>{}),logged=t.mock.method(console,'error',()=>{});
+ assert.equal(error.name,'AlreadyHandledError');assert.equal(fn('isAlreadyHandled')(error),true);assert.equal(fn('isUserFacing')(error),false);
+ reportError(error,{notify:text=>notices.push(text)});
+ assert.deepEqual(notices,[]);assert.equal(logged.mock.callCount(),0);assert.deepEqual(debug.mock.calls[0].arguments,[MODULE_ID,'另一窗口正在处理这张卡。']);
+});
+test('an already-handled usage closes its own pending card as not repeated and reports nothing',async t=>{
+ const h=harness({executeUsage:async()=>{throw new usage.AlreadyHandledError('这条消息已经结算。')}});h.m.flags[MODULE_ID]={usageInput:{actualUse:true}};
+ const writes=[],update=h.m.update;h.m.update=async changes=>{writes.push(structuredClone(changes));return update(changes)};
+ const debug=t.mock.method(console,'debug',()=>{}),logged=t.mock.method(console,'error',()=>{});
+ await h.callbacks.get('createChatMessage')(h.m,{},'player');
+ assert.equal(writes.length,2,'the pending marker, then the closing status');assert.equal(h.m.flags[MODULE_ID].usage.status,'cancelled');assert.equal(h.m.flags[MODULE_ID].usage.result,'已经处理过，没有重复执行。');
+ assert.deepEqual(h.errors,[]);assert.equal(logged.mock.callCount(),0);assert.equal(debug.mock.callCount(),1);
+ h.unregister();
+});
+test('a choice closed deep in a usage ends the card as cancelled and reports nothing',async t=>{
+ const closed=Object.assign(Error('已取消能力选择。'),{name:'ChoiceCancelled'});
+ const h=harness({executeUsage:async()=>{throw closed}});h.m.flags[MODULE_ID]={usageInput:{actualUse:true}};
+ const logged=t.mock.method(console,'error',()=>{});
+ await h.callbacks.get('createChatMessage')(h.m,{},'player');
+ const flag=h.m.flags[MODULE_ID].usage;assert.equal(flag.status,'cancelled');assert.equal(flag.result,'已取消能力选择。');assert.equal(flag.error,undefined);
+ assert.deepEqual(h.errors,[]);assert.equal(logged.mock.callCount(),0);
+ h.unregister();
+});
+test('a provider may return its next step separately',async()=>{
+ const h=harness({executeUsage:async()=>({status:'waiting',result:'摔击命中。',next:'在伤害卡上应用伤害。'})});h.m.flags[MODULE_ID]={usageInput:{actualUse:true}};
+ await h.callbacks.get('createChatMessage')(h.m,{},'player');
+ const flag=h.m.flags[MODULE_ID].usage;assert.equal(flag.status,'waiting');assert.equal(flag.result,'摔击命中。');assert.equal(flag.next,'在伤害卡上应用伤害。');
+ h.unregister();
 });
 
 test('opted-in display cards are quietly ignored before usage claim, receipt claim or executor',async()=>{
@@ -134,8 +214,8 @@ for(const proof of ['local','native'])test(`opted-in ${proof} actual Use dispatc
  await Promise.all([h.callbacks.get('createChatMessage')(h.m,{},'player'),h.callbacks.get('createChatMessage')(h.m,{},'player')]);
  assert.equal(h.calls.length,1);assert.equal(h.m.flags[MODULE_ID].usage.status,'done');assert.equal(h.errors.length,0);h.unregister();
 });
-test('a policy that does not select the activity preserves legacy display-card dispatch',async()=>{
- const h=harness({requiresActualUse:(_item,action)=>action==='spell-combination:combination'});
+test('an unrelated feature can keep its own display-card dispatch policy',async()=>{
+ const h=harness({resolveAction:()=>'another-feature',requiresActualUse:(_item,action)=>action==='spell-combination:combination'});
  await h.callbacks.get('createChatMessage')(h.m,{},'player');assert.equal(h.calls.length,1);assert.equal(h.m.flags[MODULE_ID].usage.status,'done');h.unregister();
 });
 
@@ -158,9 +238,15 @@ test('pending chat update latency cannot expire an already observed payment',asy
 
 for(const status of ['waiting','cancelled'])test(`provider ${status} is not reported as completed`,async()=>{
  const h=harness({executeUsage:async()=>({status,result:'等待原生检定'})});
+ h.m.flags[MODULE_ID]={usageInput:{actualUse:true}};
  await h.callbacks.get('createChatMessage')(h.m,{},'player');
  assert.equal(h.m.flags[MODULE_ID].usage.status,status);assert.equal(h.m.flags[MODULE_ID].usage.result,'等待原生检定');
- assert.doesNotMatch(fn('usageStatusHTML')(h.m.flags[MODULE_ID].usage),/已自动结算/);h.unregister();
+ assert.doesNotMatch(fn('usageStatusHTML')(h.m.flags[MODULE_ID].usage),/已完成/);h.unregister();
+});
+for(const key of ['breath','circadian','cycle'])test(`showing the published ${key} card has no usage or resource consequences`,async()=>{
+ const h=harness();h.i.sourceId=SOURCES[key];
+ await h.callbacks.get('createChatMessage')(h.m,{},'player');
+ assert.equal(h.calls.length,0);assert.equal(h.m.flags[MODULE_ID],undefined);h.unregister();
 });
 
 test('native Use listeners release replaced roots and closed applications',()=>{
@@ -182,9 +268,9 @@ test('native sheet Use scope survives a slow handler and ends when that real cal
  try{
   const wrap=wrappers.get('CONFIG.Actor.sheetClasses.character["pf2e.Native"].cls.prototype.activateClickListener');assert.equal(typeof wrap,'function');
   const create=()=>({speaker:{actor:i.actor.id},flags:{pf2e:{context:{type:'self-effect',item:i.id}}},updateSource(data){this.input=data[`flags.${MODULE_ID}.usageInput`];}});
-  const handlers=wrap.call(app,()=>({'use-action':async()=>{time+=60000;const card=create();callbacks.get('preCreateChatMessage')(card);assert.equal(card.input.actualUse,true);return null;}}));
-  await handlers['use-action']({}, {closest:()=>({dataset:{itemId:i.id}})});
-  const after=create();callbacks.get('preCreateChatMessage')(after);assert.equal(after.input.actualUse,false,'a finished or cancelled native call leaves no later actual-use scope');
+  const handlers=wrap.call(app,()=>({'use-action':async()=>{time+=60000;const card=create();callbacks.get('preCreateChatMessage')(card);assert.equal(card.input.actualUse,true);assert.equal(card.input.shiftKey,true);return null;}}));
+  await handlers['use-action']({shiftKey:true}, {closest:()=>({dataset:{itemId:i.id}})});
+  const after=create();callbacks.get('preCreateChatMessage')(after);assert.equal(after.input.actualUse,false,'a finished or cancelled native call leaves no later actual-use scope');assert.equal(after.input.shiftKey,undefined);
  }finally{un();globalThis.CONFIG=previous;}
 });
 

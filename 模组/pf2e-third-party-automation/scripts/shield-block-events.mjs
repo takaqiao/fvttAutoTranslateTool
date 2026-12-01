@@ -3,6 +3,7 @@ import {SerialActions} from './runtime.mjs';
 import {isActiveGM} from './native-context.mjs';
 import {classifyNativeShieldBlock,shieldEncounter} from './reaction-budget.mjs';
 import {SHIELD_BLOCK_WORLDS} from './world-gates.mjs';
+import {AlreadyHandledError,UserFacingError,failedReply,replyError} from './errors.mjs';
 
 const SOURCE='Compendium.pf2e.feats-srd.Item.dSSwRyuhKTq1VubX';
 const prefix=`${MODULE_ID}:shield-event:`,budgetPrefix=`${MODULE_ID}:native-shield:`;
@@ -13,6 +14,32 @@ const authorId=message=>message?.author?.id??message?.user?.id??message?.user;
 const feature=actor=>values(actor?.items).some(item=>hasSource(item,SOURCE));
 const ready=actor=>{const s=actor?.attributes?.shield;return !!(actor?.hitPoints&&s?.itemId&&s.raised&&!s.broken&&!s.destroyed)};
 const random=()=>globalThis.foundry?.utils?.randomID?.(24)??globalThis.crypto.randomUUID();
+function upstreamPrompt(game){
+ if(!game.modules?.get('pf2e-reaction')?.active)return false;
+ const registered=game.settings?.settings?.has('pf2e-reaction.builtinReactionsEnabled');
+ if(registered===false||!game.settings?.get)return true;
+ try{
+  const enabled=game.settings.get('pf2e-reaction','builtinReactionsEnabled');
+  return !Array.isArray(enabled)||enabled.includes('disarming-block');
+ }catch{return true}
+}
+const noticeReasons={
+ 'multiple-strike-sources':'合并伤害来自多把武器，需 GM 确认来源。',
+ 'npc-weapon-link-unavailable':'NPC 打击没有关联可识别的手持武器。',
+ 'not-held-melee-usage':'来袭打击未使用可卸下的手持近战武器。',
+ 'not-native-strike-damage':'这次伤害读不到近战打击来源。',
+ 'weapon-not-held-or-disarmable':'原武器已放开或不能被卸下。'
+};
+function renderNotice(message,html,user){
+ const note=message.flags?.[MODULE_ID]?.disarmNotice,root=html?.[0]??html;
+ if(!note||message.isContentVisible===false||!root?.querySelector||root.querySelector('[data-tpa-disarm]'))return;
+ if(!user?.isGM&&!message.actor?.testUserPermission?.(user,'OWNER'))return;
+ const statuses={upstream:'由 Reaction Checker 处理提示。',manual:'需 GM 手动处理。',ineligible:'已跳过。',offered:'TPA 正在等待选择。',claimed:'TPA 已确认自由动作，等待检定。',done:'TPA 已结算自由动作。',declined:'操作者已放弃。',cancelled:'检定已取消。',uncertain:'检定卡待 GM 确认。'};
+ if(!statuses[note.status])return;
+ const line=root.ownerDocument.createElement('p');
+ line.dataset.tpaDisarm='';line.textContent=`卸武格挡 · ${statuses[note.status]}${note.reason??''}`;
+ (root.querySelector('.message-content')??root).append(line);
+}
 async function fingerprint(message){
  const pf=message.flags.pf2e,applied=structuredClone(pf.appliedDamage??null);
  // Undo is not another trigger and does not undo an already used free action.
@@ -43,11 +70,11 @@ export function createShieldBlockEvents({game,fromUuid=globalThis.fromUuid,resol
   const {actor,token}=await documents(payload,user);
   return queue.run(actor.uuid,async()=>{
    owner(actor,user);
-   if(!eligible(actor)||!ready(actor)||actor.attributes.shield.itemId!==payload.shieldId||!/^[A-Za-z0-9-]{8,80}$/.test(payload.nonce??''))throw Error('本次格挡事件的专长、盾牌或编号已失效。');
-   if(records(actor).some(r=>r.nonce===payload.nonce))throw Error('本次格挡事件已登记。');
+   if(!eligible(actor)||upstreamPrompt(game)||!ready(actor)||actor.attributes.shield.itemId!==payload.shieldId||!/^[A-Za-z0-9-]{8,80}$/.test(payload.nonce??''))throw Error('本次格挡事件的专长、盾牌或编号已失效。');
+   if(records(actor).some(r=>r.nonce===payload.nonce))throw new AlreadyHandledError('本次格挡事件已登记。');
    const source=await validateSource({game,fromUuid,snapshot:payload.sourceSnapshot});owner(actor,user);
    if(!source?.verified||fields.some(field=>source[field]!==payload[field]))throw Error('格挡来源快照未通过主GM验证。');
-   if(!ready(actor)||actor.attributes.shield.itemId!==payload.shieldId||token.actor?.uuid!==actor.uuid)throw Error('保存事件前盾牌状态已改变。');
+   if(!ready(actor)||actor.attributes.shield.itemId!==payload.shieldId||token.actor?.uuid!==actor.uuid)throw new UserFacingError('保存事件前盾牌状态已改变。');
    const record={...Object.fromEntries(fields.map(field=>[field,source[field]])),sourceSnapshot:structuredClone(source.sourceSnapshot??payload.sourceSnapshot),nonce:payload.nonce,shieldId:payload.shieldId,userId:user.id,epoch:shieldEncounter(actor,token,game)?.epoch??null,status:'pending',createdAt:Date.now()};
    liveClaims.set(record.nonce,user.id);
    try{await persist(actor,record);owner(actor,user);return record}
@@ -67,7 +94,9 @@ export function createShieldBlockEvents({game,fromUuid=globalThis.fromUuid,resol
   const next={...record,status:blocked===true?'confirmed':blocked===false?'not-blocked':'uncertain',blockMessageId:message.id,blockFingerprint:await fingerprint(message)};
   // Awaited source/digest work must not validate a card that changed in between.
   owner(actor,user);if(!matchingMessage(message,record)||game.messages.get(message.id)!==message||await fingerprint(message)!==next.blockFingerprint)throw Error('格挡结果卡在验证期间已改变。');
-  await persist(actor,next);return blocked===true?next:null;
+  await persist(actor,next);
+  if(blocked!==true&&message.update)await message.update({[`flags.${MODULE_ID}.disarmNotice`]:{status:blocked===false?'ineligible':'manual',reason:blocked===false?'本次没有生效的格挡。':'无法确认本次格挡是否生效。'}}).catch(onError);
+  return blocked===true?next:null;
  }
  async function finish(payload,user){
   const {actor,token}=await documents(payload,user);
@@ -99,21 +128,33 @@ export function createShieldBlockEvents({game,fromUuid=globalThis.fromUuid,resol
  }
  async function rpc(method,payload){
   if(isActiveGM(game))return (method==='begin'?begin:finish)(payload,game.user);
-  if(!socket||!game.users.activeGM)throw Error('格挡后的自动卸武需要在线主GM。');
+  if(!socket||!game.users.activeGM)throw new UserFacingError('格挡后的自动卸武需要在线主GM。');
   const result=await socket.executeAsUser(`shield-block-events:${method}`,game.users.activeGM.id,payload);
-  if(!result?.ok)throw Error(result?.error??'格挡事件验证失败。');return result.value;
+  if(!result?.ok)throw replyError(result,'格挡事件验证失败。');return result.value;
  }
  async function beforeDamage(actor,params){
   const damage=typeof params.damage==='number'?params.damage:params.damage?.total,token=params.token?.document??params.token;
   if(!eligible(actor)||!params.shieldBlockRequest||params.final||!Number.isFinite(damage)||damage<=0||!ready(actor)||token?.actor?.uuid!==actor.uuid)return null;
-  if(!actor.testUserPermission?.(game.user,'OWNER'))throw Error('无权使用这个角色的格挡。');
-  const source=await resolveSource({game,fromUuid,actor,token,params});if(!source?.verified)return null;
+  const skipped=(status,reason)=>{
+   const nonce=random();
+   scopes.set(nonce,{notice:{status,reason},token});
+   return {params:{...params,[scopeKey]:nonce},receipt:{nonce}};
+  };
+  if(upstreamPrompt(game))return skipped('upstream',null);
+  if(!game.users.activeGM?.id||!isActiveGM(game)&&!socket||!actor.testUserPermission?.(game.user,'OWNER'))return skipped('manual','当前无法向主 GM 确认格挡。');
+  const source=await resolveSource({game,fromUuid,actor,token,params});
+  if(!source?.verified)return skipped('manual',noticeReasons[source?.unsupportedReason]??'未能将本次伤害与原武器唯一对应。');
   const payload={...Object.fromEntries(fields.map(field=>[field,source[field]])),sourceSnapshot:source.sourceSnapshot,nonce:random(),shieldId:actor.attributes.shield.itemId};
-  const record=await rpc('begin',payload),scope={record,actor,token,entered:false,messageId:null};scopes.set(record.nonce,scope);
+  let record;
+  try{record=await rpc('begin',payload)}catch(error){
+   onError(error);return skipped('manual','主 GM 未能确认本次格挡的来源。');
+  }
+  const scope={record,actor,token,entered:false,messageId:null};scopes.set(record.nonce,scope);
   return {params:{...params,[scopeKey]:record.nonce},receipt:{nonce:record.nonce}};
  }
  function wrapNativeDamage(actor,params,apply){
   const scope=scopes.get(params[scopeKey]);if(!scope)return apply(params);
+  if(scope.notice)return apply({...params,rollOptions:new Set([...params.rollOptions??[],prefix+params[scopeKey]])});
   const live=scope.token.actor;
   if(actor.uuid!==scope.record.actorUuid||live?.uuid!==actor.uuid||!ready(live)||live.attributes.shield.itemId!==scope.record.shieldId||actor.attributes?.shield?.itemId!==scope.record.shieldId)return apply(params);
   scope.entered=true;return apply({...params,rollOptions:new Set([...params.rollOptions??[],prefix+scope.record.nonce])});
@@ -125,6 +166,7 @@ export function createShieldBlockEvents({game,fromUuid=globalThis.fromUuid,resol
  }
  async function afterDamage(receipt,{applied,uncertain}){
   const scope=scopes.get(receipt?.nonce);if(!scope)return;
+  if(scope.notice){scopes.delete(receipt.nonce);return}
   try{await rpc('finish',{nonce:scope.record.nonce,actorUuid:scope.record.actorUuid,tokenUuid:scope.record.tokenUuid,entered:scope.entered,messageId:scope.messageId,applied:!!applied,uncertain:!!uncertain})}
   finally{scopes.delete(scope.record.nonce)}
  }
@@ -166,11 +208,20 @@ export function createShieldBlockEvents({game,fromUuid=globalThis.fromUuid,resol
  }
  function register({Hooks,socket:api}={}){
   socket=api;
-  for(const method of ['begin','finish'])socket?.register(`shield-block-events:${method}`,async function(payload){try{return {ok:true,value:await (method==='begin'?begin:finish)(payload,game.users.get(this.socketdata.userId))}}catch(error){return {ok:false,error:error.message}}});
+  for(const method of ['begin','finish'])socket?.register(`shield-block-events:${method}`,async function(payload){try{return {ok:true,value:await (method==='begin'?begin:finish)(payload,game.users.get(this.socketdata.userId))}}catch(error){return failedReply(error)}});
+  const renderId=Hooks.on('renderChatMessageHTML',(message,html)=>renderNotice(message,html,game.user));
+  const noteId=Hooks.on('preCreateChatMessage',(message,_options,_operation,userId)=>{
+   if(userId!==game.user.id||message.flags?.pf2e?.context?.type!=='damage-taken')return;
+   for(const option of messageOptions(message)){
+    if(typeof option!=='string'||!option.startsWith(prefix))continue;
+    const scope=scopes.get(option.slice(prefix.length));
+    if(scope?.notice&&scope.token.uuid===`Scene.${message.speaker?.scene}.Token.${message.speaker?.token}`)message.updateSource({[`flags.${MODULE_ID}.disarmNotice`]:scope.notice});
+   }
+  });
   const id=Hooks.on('createChatMessage',capture),userId=Hooks.on('updateUser',user=>{
    if(!isActiveGM(game))liveClaims.clear();
    else if(user?.active===false)for(const [nonce,ownerId]of liveClaims)if(ownerId===user.id)liveClaims.delete(nonce);
-  });return()=>{Hooks.off('createChatMessage',id);Hooks.off('updateUser',userId)};
+  });return()=>{Hooks.off('createChatMessage',id);Hooks.off('updateUser',userId);Hooks.off('preCreateChatMessage',noteId);Hooks.off('renderChatMessageHTML',renderId)};
  }
  return {beforeDamage,afterDamage,wrapNativeDamage,validateConfirmed,maintain,register};
 }

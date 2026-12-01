@@ -1,11 +1,16 @@
 import {MODULE_ID} from './rules.mjs';
-import {SerialActions} from './runtime.mjs';
+import {SerialActions,nativeRemovesExpired,safeDeleteEffects} from './runtime.mjs';
+import {createActorStateIndex} from './actor-state-index.mjs';
 import {getNativeCastEvents} from './amp-cast-events.mjs';
 import {registerAvDamageSnapshot} from './av-damage-snapshot.mjs';
 import {registerAvRefocusEvents} from './av-refocus-events.mjs';
-import {buildAvWaveRepair,WAVE_SPELL_SLUGS,WAVE_SPELL_SOURCES,isAvWaveSpell,getAvWaveFeature,hasAvWaveEnergy} from './av-wave-repair.mjs';
-import {publicTargetName} from './native-context.mjs';
-import {createDirtyMaintenance,isUnrelatedMaintenanceUpdate,COSMETIC_UPDATE_FIELDS} from './maintenance-events.mjs';
+import {createAvRestore} from './av-restore.mjs';
+import {createAvShieldSettlement} from './av-shield-settlement.mjs';
+import {renderAvCard} from './av-card.mjs';
+import {buildAvWaveRepair,WAVE_SOURCE,WAVE_SPELL_SLUGS,WAVE_SPELL_SOURCES,isAvWaveSpell,getAvWaveFeature,hasAvWaveEnergy} from './av-wave-repair.mjs';
+import {ChoiceCancelled,cancelledUsage,publicTargetName} from './native-context.mjs';
+import {createDirtyMaintenance,createInventoryRepairs,isUnrelatedMaintenanceUpdate,COSMETIC_UPDATE_FIELDS} from './maintenance-events.mjs';
+import {UserFacingError} from './errors.mjs';
 
 export const AV_SOURCES=Object.freeze({
  shield:'Compendium.pf2e-team-plus-magic.items.Item.u8BuGKcF9VYk9TZi',
@@ -31,6 +36,8 @@ const slug=i=>i?.slug??i?.system?.slug;
 const isGM=game=>!!game.user?.id&&game.user.id===game.users.activeGM?.id;
 const effectSlug=i=>(slug(i)??'').replace(/^(?:spell-)?effect-/,'');
 const hasEffect=(actor,name)=>values(actor.items).some(i=>i.type==='effect'&&(slug(i)===name||effectSlug(i)===name)&&!i.isExpired);
+const effectsOf=actor=>actor.itemTypes?.effect??values(actor.items);
+const psyche=actor=>effectsOf(actor).find(i=>i.type==='effect'&&effectSlug(i)==='unleash-psyche'&&!i.isExpired);
 const degreeOf=m=>Number.isInteger(m?.flags?.pf2e?.context?.degreeOfSuccess)?m.flags.pf2e.context.degreeOfSuccess:OUTCOMES.indexOf(m?.flags?.pf2e?.context?.outcome);
 const author=m=>m?.author?.id??m?.user?.id??m?.user;
 const hasBalm=actor=>values(actor?.items).some(i=>source(i)===AV_SOURCES.balm);
@@ -45,7 +52,7 @@ export function buildAvCastSnapshot(item,game=globalThis.game){
  const options=item?.actor?.getRollOptions?.(['all'])??[];
  const alternates=options.filter(o=>o.startsWith('alternate-amp:')).map(o=>o.slice('alternate-amp:'.length));
  const current=game?.combat,combatId=current?.started&&current.turns?.some(c=>c.actor?.uuid===item.actor?.uuid)?current.id:null;
- return {itemUuid:item.uuid,sourceId:source(item),combatId,psiCantrip:!!psi(item),amped:item.system.traits?.otherTags?.includes('amped')??false,
+ return {itemUuid:item.uuid,sourceId:source(item),combatId,wave:isAvWaveSpell(item),actions:item.system.time?.value??null,psiCantrip:!!psi(item),amped:item.system.traits?.otherTags?.includes('amped')??false,
   alternateAmp:alternates.length===1?alternates[0]:options.includes('alternate-amp')||alternates.length?'unknown':null};
 }
 function castState(item,message){
@@ -85,7 +92,7 @@ export function buildAvPatreonRepairs(original){
   const exclusion={not:'origin:item:sourceId:'+AV_SOURCES[entry[0]]};
   if(rule.predicate.some(p=>JSON.stringify(p)===JSON.stringify(exclusion)))continue;
   const before=clone(rule.predicate);rule.predicate.push(exclusion);
-  changes.push({path:`${id}.handlerRules.${index}.predicate`,before,after:clone(rule.predicate),reason:entry[0]==='shield'?'动态护盾使用其原生动作数效果':'熵能轮由AV适配统一计数和到期'});
+  changes.push({path:`${id}.handlerRules.${index}.predicate`,before,after:clone(rule.predicate),reason:entry[0]==='shield'?'动态护盾使用 PF2e 的动作数效果':'熵能轮由AV适配统一计数和到期'});
  }
  return {rules,changes};
 }
@@ -103,7 +110,7 @@ function timedEffect(name,kind,now,{seconds=60,rules=[],...metadata}={}){
 }
 function nextTurn(game,actor){
  const combat=game.combat,index=combat?.turns?.findIndex(c=>c.actor?.uuid===actor.uuid);
- if(!combat?.started||index==null||index<0)throw Error('此效果需要已开始的遭遇及施法者先攻，才能准确在其下回合开始结束。');
+ if(!combat?.started||index==null||index<0)throw new UserFacingError('此效果需要已开始的遭遇及施法者先攻，才能准确在其下回合开始结束。');
  return {combatId:combat.id,combatantId:combat.turns[index].id,round:combat.round+(index>combat.turn?0:1)};
 }
 function timingExpired(game,timing){
@@ -113,12 +120,13 @@ function timingExpired(game,timing){
  return index<0||c.round>timing.round||(c.round===timing.round&&c.turn>=index);
 }
 const turnKey=game=>game.combat?.started?`${game.combat.id}:${game.combat.round}:${game.combat.turn}`:null;
+const conditionValue=condition=>Number(condition?.value??condition?.system?.value?.value??(condition?1:0));
 
-export function createAvAutomation({game,fromUuid=globalThis.fromUuid,choose,runNative,onError=console.error,castEvents=getNativeCastEvents({game,fromUuid}),refocusSubscribers=[],refocusPrivacy,explorationRefocus}={}){
- const queue=new SerialActions(),targetQueue=new SerialActions();let socket;
+export function createAvAutomation({game,fromUuid=globalThis.fromUuid,choose,runNative,getRollContext,onError=console.error,castEvents=getNativeCastEvents({game,fromUuid}),refocusSubscribers=[],refocusPrivacy}={}){
+ const queue=new SerialActions(),targetQueue=new SerialActions();
  const now=()=>game.time.worldTime;
  const gm=()=>{if(!isGM(game))throw Error('AV能力必须由当前主GM统一结算。');};
- const requireOwner=(actor,user)=>{gm();if(!actor||!user||!actor.testUserPermission(user,'OWNER'))throw Error('没有此能力所属角色的所有者权限。');};
+ const requireOwner=(actor,user)=>{gm();if(!actor||!user||!actor.testUserPermission(user,'OWNER'))throw new UserFacingError('没有此能力所属角色的所有者权限。');};
  const saveState=(actor,key,value)=>actor.update({[`flags.${MODULE_ID}.av.${key}`]:value});
  const findKind=(actor,kind)=>values(actor.items).find(i=>own(i)?.kind===kind&&!i.isExpired&&(!own(i).expiresAt||own(i).expiresAt>now()));
  const loadEffect=async uuid=>{const document=await fromUuid(uuid);if(!document?.toObject)throw Error('未找到此能力的原生效果。');const data=document.toObject();delete data._id;return data;};
@@ -130,22 +138,37 @@ export function createAvAutomation({game,fromUuid=globalThis.fromUuid,choose,run
  }
  async function targetFor(actor,message){
   const pf=message.flags?.pf2e??{},ids=message.flags?.[MODULE_ID]?.usageInput?.targetUuids??[pf.context?.target?.token].filter(Boolean);
-  if(ids.length!==1)throw Error('请在使用能力时指定一个目标。');
+  if(ids.length!==1)throw new UserFacingError('请在使用能力时指定一个目标。');
   const token=await fromUuid(ids[0]),target=token?.actor;
-  if(!target||target.uuid===actor.uuid||!actor.isAllyOf?.(target))throw Error('此能力需要一个其他盟友目标。');
+  if(!target||target.uuid===actor.uuid||!actor.isAllyOf?.(target))throw new UserFacingError('此能力需要一个其他盟友目标。');
   return token;
  }
- async function choice(actor,user,title,choices){
-  const answer=choices.length===1?choices[0].value:await choose?.({actor,user,title,choices});
-  if(!choices.some(c=>c.value===answer))throw Error('已取消能力选择。');return answer;
+ async function choice(actor,user,title,prompt,choices){
+  const answer=choices.length===1?choices[0].value:await choose?.({actor,user,title,prompt,choices});
+  if(answer==null)throw new ChoiceCancelled('已取消能力选择。');
+  if(!choices.some(c=>c.value===answer))throw new UserFacingError('已取消能力选择。');return answer;
  }
+ const restore=createAvRestore({game,fromUuid,targetQueue,choice,targetFor,now,gm,findKind,timedEffect,replace,psyche,restoreSource:AV_SOURCES.restore});
+ const shieldSettlement=createAvShieldSettlement({game,fromUuid,getRollContext,queue,loadEffect,immunitySource:AV_SOURCES.shieldImmunity,timingExpired});
  async function once(actor,message,operation){
   const key=message.id;if(!key)throw Error('缺少原始能力消息。');
   const prior=actor.flags?.[MODULE_ID]?.av?.receipts??[];
   if(prior.some(r=>r.id===key))return '此能力消息已结算或已认领，不会重复应用。';
   // Claim persists before any HP/condition write; uncertain failures are never automatically replayed.
-  await saveState(actor,'receipts',[...prior.slice(-99),{id:key,state:'claimed',at:now()}]);
-  const result=await operation();
+  const history=prior.slice(-99);
+  for(const r of prior.slice(0,-99)){
+   const restore=r.restore&&game.messages?.get(r.id)?.flags?.[MODULE_ID]?.avRestore;
+   if(restore&&['pending','started'].includes(restore.benefit))history.push(r);
+  }
+  await saveState(actor,'receipts',[...history,{id:key,state:'claimed',at:now(),...(source(message.item)===AV_SOURCES.restore?{restore:true}:{})}]);
+  let result;
+  try{result=await operation();}
+  catch(error){
+   // Every choice comes before the first write, so a cancelled one leaves nothing for the claim to guard.
+   if(!(error instanceof ChoiceCancelled))throw error;
+   await saveState(actor,'receipts',(actor.flags?.[MODULE_ID]?.av?.receipts??[]).filter(r=>r.id!==key));
+   return cancelledUsage(error);
+  }
   const current=actor.flags?.[MODULE_ID]?.av?.receipts??[];
   await saveState(actor,'receipts',current.map(r=>r.id===key?{...r,state:'done'}:r));return result;
  }
@@ -164,8 +187,8 @@ export function createAvAutomation({game,fromUuid=globalThis.fromUuid,choose,run
   const uuids=message.flags?.[MODULE_ID]?.usageInput?.targetUuids??[];
   const targets=await Promise.all(uuids.map(uuid=>fromUuid(uuid)));
   if(source(item)!==AV_SOURCES.wheel){
-   if(!targets.length)throw Error('心灵疗愈需要本次心能戏法的实际目标。');
-   if(targets.some(t=>!t?.actor||t.actor.uuid!==actor.uuid&&!actor.isAllyOf?.(t.actor)))throw Error('心灵疗愈只能用于影响自身或盟友、且不影响敌人的心能戏法。');
+   if(!targets.length)throw new UserFacingError('心灵疗愈需要本次心能戏法的实际目标。');
+   if(targets.some(t=>!t?.actor||t.actor.uuid!==actor.uuid&&!actor.isAllyOf?.(t.actor)))throw new UserFacingError('心灵疗愈只能用于影响自身或盟友、且不影响敌人的心能戏法。');
   }
   const active=values(actor.getActiveTokens?.(true,true)).map(t=>t.document??t);
   const origin=active.find(t=>t.id===message.speaker?.token&&t.parent?.id===message.speaker?.scene)??(active.length===1?active[0]:null);
@@ -174,10 +197,10 @@ export function createAvAutomation({game,fromUuid=globalThis.fromUuid,choose,run
    const target=token.actor;if(!target||token.hidden&&!user.isGM||target.uuid===actor.uuid||!actor.isAllyOf?.(target))continue;
    available.set(target.uuid,target);availableTokens.set(target.uuid,token);
   }
-  const selected=await choice(actor,user,'心灵疗愈：选择自己或盟友',[...available.values()].map(a=>({value:a.uuid,label:a.uuid===actor.uuid?actor.name:publicTargetName(availableTokens.get(a.uuid),{game,user})})));
+  const selected=await choice(actor,user,'心灵疗愈','选择自己或盟友',[...available.values()].map(a=>({value:a.uuid,label:a.uuid===actor.uuid?actor.name:publicTargetName(availableTokens.get(a.uuid),{game,user})})));
   const target=available.get(selected);
-  if(target.uuid!==actor.uuid&&!values(origin?.parent?.tokens).some(t=>t.actor?.uuid===target.uuid&&(!t.hidden||user.isGM)&&actor.isAllyOf?.(t.actor)))throw Error('所选盟友已不在可用目标列表，未支付聊天施法资源。');
-  if(targets.some(t=>!t?.actor||t.actor.uuid!==actor.uuid&&!actor.isAllyOf?.(t.actor)))throw Error('心灵疗愈原法术目标已不符合盟友条件。');
+  if(target.uuid!==actor.uuid&&!values(origin?.parent?.tokens).some(t=>t.actor?.uuid===target.uuid&&(!t.hidden||user.isGM)&&actor.isAllyOf?.(t.actor)))throw new UserFacingError('所选盟友已不在可用目标列表，没有消耗施法资源。');
+  if(targets.some(t=>!t?.actor||t.actor.uuid!==actor.uuid&&!actor.isAllyOf?.(t.actor)))throw new UserFacingError('心灵疗愈原法术目标已不符合盟友条件。');
   const data=await loadEffect(AV_SOURCES.balmEffect);
   return ()=>targetQueue.run(target.uuid,async()=>{
    data.system.level={value:message.flags?.pf2e?.origin?.castRank??item.rank??1};
@@ -198,87 +221,93 @@ export function createAvAutomation({game,fromUuid=globalThis.fromUuid,choose,run
     waveEncounterId=captured?.started&&captured.turns?.some(c=>c.actor?.uuid===actor.uuid)?captured.id:null;
     const first=waveEncounterId&&actor.flags?.[MODULE_ID]?.av?.waveEncounterId!==waveEncounterId;
     const options=actor.getRollOptions?.(['all'])??[],last=first?null:options.includes('conservation-of-energy:fire')?'fire':options.includes('conservation-of-energy:cold')?'cold':null;
-    waveEnergy=last?(last==='fire'?'cold':'fire'):await choice(actor,user,'热流谐摆：选择本次能量',[{value:'fire',label:'添加能量：火焰'},{value:'cold',label:'移除能量：寒冷'}]);
+    waveEnergy=last?(last==='fire'?'cold':'fire'):await choice(actor,user,'热流谐摆','选择本次能量',[{value:'fire',label:'添加能量：火焰'},{value:'cold',label:'移除能量：寒冷'}]);
    }
    if(action==='av:wheel'){
-    if(!turnKey(game))throw Error('熵能轮需要遭遇回合来限制每回合微子增长。');
+    if(!turnKey(game))throw new UserFacingError('熵能轮需要遭遇回合来限制每回合微子增长。');
     const rank=message.flags?.pf2e?.origin?.castRank??item.rank??item.system.level?.value;if(!Number.isInteger(rank)||rank<1||rank>10)throw Error('缺少熵能轮实际施法环级。');
+   }
+   let shield;
+   if(action==='av:shield'){
+    for(const old of values(actor.items))if(own(old)?.kind==='shield'&&own(old).claim)await shieldSettlement.preserveLegacyClaim(actor,old);
+    shieldSettlement.assertCanCast(actor);
+    if(hasEffect(actor,'effect-shield-immunity')||values(actor.items).some(i=>source(i)===AV_SOURCES.shieldImmunity&&!i.isExpired&&(!own(i)?.expiresAt||own(i).expiresAt>now())))throw new UserFacingError('护盾术仍在10分钟免疫期内。');
+    const current=message.item??item;let actions=Number(current.system?.time?.value);
+    if(![1,2,3].includes(actions))actions=Number(await choice(actor,user,'动态护盾','施放动作数',[1,2,3].map(n=>({value:String(n),label:`${n}动作`}))));
+    const rank=message.flags?.pf2e?.origin?.castRank??current.rank??item.rank??item.system.level?.value,plan=getShieldPlan(actions,rank);
+    shield={plan,timing:nextTurn(game,actor),effect:await loadEffect(plan.source)};
    }
    if(item.type==='spell'&&(action==='av:wheel'||waveEnergy||castState(item,message).amped))await castEvents.ensurePaid({actor,item,message,user});
    if(waveEnergy){
     await actor.toggleRollOption('all','conservation-of-energy',getAvWaveFeature(actor).id,true,waveEnergy);
     if(!hasAvWaveEnergy(actor,waveEnergy))throw Error('未能保存本次热流谐摆能量，未重复应用能力。');
-    await message.update({[`flags.${MODULE_ID}.avWave`]:{actorUuid:actor.uuid,itemUuid:item.uuid,sourceId:source(item),energy:waveEnergy}});
+    await message.update({[`flags.${MODULE_ID}.avWave`]:{actorUuid:actor.uuid,itemUuid:item.uuid,sourceId:source(item),energy:waveEnergy,actions:message.item?.system?.time?.value??castState(item,message).actions??item.system?.time?.value??null}});
     if(waveEncounterId)await saveState(actor,'waveEncounterId',waveEncounterId);
    }
    const result=await (async()=>{
    if(action==='av:shield'){
-    if(hasEffect(actor,'effect-shield-immunity')||values(actor.items).some(i=>source(i)===AV_SOURCES.shieldImmunity&&!i.isExpired&&(!own(i)?.expiresAt||own(i).expiresAt>now())))throw Error('护盾术仍在10分钟免疫期内。');
-    const current=message.item??item;let actions=Number(current.system?.time?.value);
-    if(![1,2,3].includes(actions))actions=Number(await choice(actor,user,'动态护盾：施放动作数',[1,2,3].map(n=>({value:String(n),label:`${n}动作`}))));
-    const rank=message.flags?.pf2e?.origin?.castRank??current.rank??item.rank??item.system.level?.value,plan=getShieldPlan(actions,rank),timing=nextTurn(game,actor);
-    const effect=await loadEffect(plan.source);effect.system.level={value:rank};effect.system.start={value:now(),initiative:actor.combatant?.initiative??null};
-    effect.flags??={};effect.flags[MODULE_ID]={av:{kind:'shield',casterUuid:actor.uuid,actions,rank,timing,castMessageId:message.id}};
+    const {effect,plan,timing}=shield;
+    effect.system.level={value:plan.rank};effect.system.start={value:now(),initiative:actor.combatant?.initiative??null};
+    effect.flags??={};effect.flags[MODULE_ID]={av:{kind:'shield',casterUuid:actor.uuid,actions:plan.actions,rank:plan.rank,timing,castMessageId:message.id}};
     await replace(actor,'shield',effect);return `动态护盾已生效：AC +${plan.ac}，硬度${plan.hardness}。`;
    }
-   if(action==='av:restore'){
-    if(!hasEffect(actor,'unleash-psyche'))throw Error('心灵再造需要心力解放正在生效。');
-    const token=await targetFor(actor,message),target=token.actor;
-    return targetQueue.run(target.uuid,async()=>{
-     if(findKind(target,'restore-immunity'))throw Error('该盟友对心灵再造仍处于10分钟暂时免疫。');
-     const selected=await choice(actor,user,'心灵再造：选择给予盟友的效果',[{value:'healing',label:`恢复${2+2*actor.level}生命值`},{value:'save',label:'对心灵效果豁免+1状态加值'}]);
-     await replace(target,'restore-immunity',timedEffect('心灵再造：暂时免疫','restore-immunity',now(),{seconds:600,casterUuid:actor.uuid}));
-     if(selected==='healing')await target.applyDamage({damage:-(2+2*actor.level),token,item,rollOptions:new Set(item.getRollOptions?.('item')??[])});
-     else await replace(target,'restore-save:'+actor.uuid,timedEffect('心灵再造：心灵豁免','restore-save',now(),{casterUuid:actor.uuid,seconds:600,rules:[{key:'FlatModifier',selector:'saving-throw',type:'status',value:1,predicate:['item:trait:mental']}]}));
-     return selected==='healing'?'已按原生治疗结算并登记10分钟免疫。':'盟友已获得心灵豁免加值，随你的心力解放结束。';
-    });
-   }
+   if(action==='av:restore')return restore.begin({actor,item,message,user});
    if(action==='av:shake'){
-    if(!hasEffect(actor,'rage'))throw Error('摆脱困境只能在狂暴中使用。');
-    if(actor.getCondition('frightened'))await actor.decreaseCondition('frightened');
-    const sickened=actor.getCondition('sickened');if(!sickened)return '惊惧已降低1；没有恶心状态。';
+    if(!hasEffect(actor,'rage'))throw new UserFacingError('摆脱困境只能在狂暴中使用。');
+    const frightened=actor.getCondition('frightened'),before=conditionValue(frightened);
+    if(frightened)await actor.decreaseCondition('frightened');
+    const frightenedResult=frightened?`惊惧 ${before} → ${conditionValue(actor.getCondition('frightened'))}。`:'使用时没有惊惧。';
+    const sickened=actor.getCondition('sickened');if(!sickened)return frightenedResult+'没有恶心状态。';
     const dc=sickened.flags?.['patreon-v3']?.dc??sickened.system?.context?.roll?.dc?.value;
-    if(!Number.isFinite(dc)||dc<=0)return '惊惧已降低1；恶心未记录来源DC，请在现有状态DC字段补入后正常干呕，未擅自减少恶心。';
+    if(!Number.isFinite(dc)||dc<=0)return frightenedResult+'恶心未记录来源 DC，请补入原状态的 DC 后使用干呕。';
     let reduction=null;const settle=async(_roll,outcome,rollMessage)=>{
      requireOwner(actor,user);
      const degree=OUTCOMES.indexOf(outcome)>=0?OUTCOMES.indexOf(outcome):degreeOf(rollMessage);
-     if(degree<0||degree>3)return;reduction=degree;
+     if(degree<0||degree>3)return;
+     const before=conditionValue(actor.items.get(sickened.id));
      // Operate on the same source condition, never walk down unrelated independent sources.
      for(let k=0;k<degree&&actor.items.has(sickened.id);k++)await actor.decreaseCondition(sickened);
+     reduction=`本来源恶心 ${before} → ${conditionValue(actor.items.get(sickened.id))}。`;
     };
     if(typeof runNative==='function'){
      const result=await runNative({actor,message,user},{type:'check',statistic:'fortitude',checkMethod:'roll',itemUuid:item.uuid,dc:{value:dc},action:'shake-it-off',options:['action:shake-it-off']});
      if(result?.status==='rolled'){
       const check=result.check??game.messages.get(result.messageId);
-      if(!check?.rolls?.[0])throw Error('摆脱困境的原生豁免卡尚未同步，不能重复投骰。');
+      if(!check?.rolls?.[0])throw new UserFacingError('摆脱困境的豁免卡尚未同步，不能重复掷骰。');
       await settle(check.rolls[0],check.flags?.pf2e?.context?.outcome,check);
      }
     }else await actor.saves.fortitude.roll({dc:{value:dc},skipDialog:false,event:null,item,extraRollOptions:['action:shake-it-off'],callback:settle});
-    return reduction==null?'惊惧已降低1；恶心豁免尚未完成。':`惊惧已降低1；恶心降低${reduction}。`;
+    return frightenedResult+(reduction??'恶心豁免尚未完成。');
    }
    if(action==='av:wheel'){
-    const turn=turnKey(game);if(!turn)throw Error('熵能轮需要遭遇回合来限制每回合微子增长。');
+    const turn=turnKey(game);if(!turn)throw new UserFacingError('熵能轮需要遭遇回合来限制每回合微子增长。');
     const rank=message.flags?.pf2e?.origin?.castRank??item.rank??item.system.level?.value;if(!Number.isInteger(rank)||rank<1||rank>10)throw Error('缺少熵能轮实际施法环级。');
     const cast=castState(item,message),amped=cast.amped&&!cast.alternateAmp;
     const effect=await loadEffect(AV_SOURCES.wheelEffect);effect.system.level={value:rank};effect.system.badge={...effect.system.badge,value:Math.min(rank,amped?2:1),max:rank};
     effect.system.duration={value:1,unit:'minutes',expiry:null,sustained:false};effect.system.start={value:now(),initiative:null};
-    effect.flags??={};effect.flags[MODULE_ID]={av:{kind:'wheel',casterUuid:actor.uuid,expiresAt:now()+60,lastTurn:turn,step:amped?2:1,castMessageId:message.id}};
+    effect.flags??={};effect.flags[MODULE_ID]={av:{kind:'wheel',casterUuid:actor.uuid,expiresAt:now()+60,lastTurn:turn,countedTurns:[turn],step:amped?2:1,castMessageId:message.id}};
     const oldNative=values(actor.items).filter(i=>source(i)===AV_SOURCES.wheelEffect&&!own(i));
     if(oldNative.length)await actor.deleteEmbeddedDocuments('Item',oldNative.map(i=>i.id));
     await replace(actor,'wheel',effect);return '熵能轮已开始：微子按回合自动累积，一分钟后结束。';
    }
    })();
    const balm=applyBalm?await applyBalm():'';
-   return [result,balm,waveEnergy?`本次热流谐摆使用${waveEnergy==='fire'?'火焰':'寒冷'}能量，原卡伤害已固定。`:''].filter(Boolean).join(' ')||'本次施法未采用心灵疗愈增幅。';
+   return [result,balm,waveEnergy?`本次热流谐摆使用${waveEnergy==='fire'?'火焰':'寒冷'}能量，卡上的伤害已固定。`:''].filter(Boolean).join(' ')||'本次施法未采用心灵疗愈增幅。';
   }));
  }
  async function processMessage(message){
+  const eventTurn=turnKey(game);
   if(!isGM(game)||message.flags?.[MODULE_ID]?.avProcessed||message.flags?.pf2e?.appliedDamage?.isReverted)return;
-  const pf=message.flags?.pf2e??{},item=message.item??(pf.origin?.uuid?await fromUuid(pf.origin.uuid):null);
+  const pf=message.flags?.pf2e??{},type=pf.context?.type,options=[...pf.origin?.rollOptions??[],...pf.context?.options??[]];
+  // Only a warp save, a use card or a damage receipt can settle anything here; ChatMessagePF2e#item
+  // rebuilds the item on every read, so other messages never reach it.
+  const used=!message.isRoll&&!message.isCheckRoll&&!message.rolls?.length&&options.some(o=>o==='origin:action:slug:cast-a-spell'||o==='origin:action:slug:use-action');
+  if(!(message.isCheckRoll&&type==='saving-throw')&&!used&&type!=='damage-taken')return;
+  const item=message.item??(pf.origin?.uuid?await fromUuid(pf.origin.uuid):null);
   if(!item)return;
   const roller=message.actor??game.actors.get?.(message.speaker?.actor),user=game.users.get(author(message));
   if(!user||!roller?.testUserPermission?.(user,'OWNER'))return;
-  if(message.isCheckRoll&&pf.context?.type==='saving-throw'&&[AV_SOURCES.warp,AV_SOURCES.coreWarp].includes(source(item))){
+  if(message.isCheckRoll&&type==='saving-throw'&&[AV_SOURCES.warp,AV_SOURCES.coreWarp].includes(source(item))){
    if(roller.modeOfBeing&&roller.modeOfBeing!=='living')return;
    const core=source(item)===AV_SOURCES.coreWarp,degree=degreeOf(message),overlay=pf.origin?.variant?.overlays?.find(id=>WARP_VARIANTS[id]),actions=core?2:WARP_VARIANTS[overlay]??Number(item.system?.time?.value);
    if(degree<0||degree>3)return;
@@ -300,10 +329,8 @@ export function createAvAutomation({game,fromUuid=globalThis.fromUuid,choose,run
   }
   const caster=item.actor;
   if(!caster||source(item)===AV_SOURCES.wheel)return;
-  const type=pf.context?.type,options=[...pf.origin?.rollOptions??[],...pf.context?.options??[]];
   const coldFire=(item.system?.traits?.value??[]).some(t=>t==='fire'||t==='cold')||options.some(o=>/^(?:origin:)?item:(?:trait|damage:type):(cold|fire)$/.test(o));
-  const used=!message.isRoll&&!message.isCheckRoll&&!message.rolls?.length&&
-   (item.type==='spell'&&options.includes('origin:action:slug:cast-a-spell')||['action','feat'].includes(item.type)&&options.includes('origin:action:slug:use-action'));
+  const cast=used&&(item.type==='spell'&&options.includes('origin:action:slug:cast-a-spell')||['action','feat'].includes(item.type)&&options.includes('origin:action:slug:use-action'));
   // A condition/effect belongs to the damaged actor, not necessarily its creator.
   // Native persistent conditions do not retain a reliable damage-dealer UUID.
   const dealt=type==='damage-taken'&&['weapon','spell','feat','action'].includes(item.type)&&(pf.appliedDamage?.updates??[]).some(u=>u.value>0&&u.path.startsWith('system.attributes.hp.'));
@@ -319,93 +346,83 @@ export function createAvAutomation({game,fromUuid=globalThis.fromUuid,choose,run
    damageQualifies=energy.length>0&&energy.length===instances.length;
    ambiguous=energy.length>0&&!damageQualifies;
   }
-  if(!(used&&coldFire)&&!damageQualifies&&!ambiguous)return;
+  if(!(cast&&coldFire)&&!damageQualifies&&!ambiguous)return;
   return queue.run(caster.uuid,async()=>{
    if(message.flags?.[MODULE_ID]?.avProcessed)return;
-   const effect=findKind(caster,'wheel'),turn=turnKey(game);if(!effect||!turn)return;
-   if(ambiguous&&!(used&&coldFire))return message.update({[`flags.${MODULE_ID}.avProcessed`]:{status:'wheel-uncertain',reason:'混合伤害仅记录总生命变化，无法确定寒冷/火焰分量穿过IWR；未擅自增加微子。'}});
+   const effect=findKind(caster,'wheel'),turn=eventTurn;if(!effect||!turn)return;
+   if(ambiguous&&!(cast&&coldFire))return message.update({[`flags.${MODULE_ID}.avProcessed`]:{status:'wheel-uncertain',actorUuid:caster.uuid,effectId:effect.id,castMessageId:own(effect).castMessageId,turn,reason:'混合伤害只记录了总生命变化。本次寒冷或火焰部分是否实际造成伤害待 GM 确认。'}});
+   await growWheel(effect,turn);
    await message.update({[`flags.${MODULE_ID}.avProcessed`]:{status:'wheel'}});
-   if(own(effect).lastTurn===turn)return;
-   const maximum=effect.system.level.value,next=Math.min(maximum,effect.system.badge.value+own(effect).step);
-   await effect.update({'system.badge.value':next,[`flags.${MODULE_ID}.av.lastTurn`]:turn});
   });
  }
- async function maintain(actor){
+ async function growWheel(effect,turn){
+  const data=own(effect),turns=data.countedTurns??[data.lastTurn].filter(Boolean);
+  if(turns.includes(turn))return '该回合已计数。';
+  const previous=effect.system.badge.value,next=Math.min(effect.system.level.value,previous+data.step);
+  await effect.update({'system.badge.value':next,[`flags.${MODULE_ID}.av.countedTurns`]:[...turns,turn],[`flags.${MODULE_ID}.av.lastTurn`]:turn});
+  return `微子 ${previous} → ${next}。`;
+ }
+ async function reviewWheel(message,qualifies){
+  gm();const record=message.flags?.[MODULE_ID]?.avProcessed;
+  if(record?.status!=='wheel-uncertain'||!record.actorUuid)return;
+  return queue.run(record.actorUuid,async()=>{
+   gm();if(game.messages.get(message.id)!==message||message.flags[MODULE_ID].avProcessed.status!=='wheel-uncertain')return;
+   const actor=await fromUuid(record.actorUuid),effect=actor&&findKind(actor,'wheel');
+   let result='本次未造成寒冷或火焰伤害。';
+   if(qualifies){
+    if(!effect||effect.id!==record.effectId||own(effect).castMessageId!==record.castMessageId)throw new UserFacingError('此次施法的熵之轮转已经结束。');
+    if(message.flags?.pf2e?.appliedDamage?.isReverted)throw new UserFacingError('该次伤害已撤销。');
+    result=await growWheel(effect,record.turn);
+   }
+   await message.update({[`flags.${MODULE_ID}.avProcessed`]:{...record,status:'wheel-reviewed',result}});
+  });
+ }
+ async function maintain(actor,{repairRules=true,checkEffects=true,itemId,current,observe}={}){
   if(!isGM(game)||!actor)return;
   return queue.run(actor.uuid,async()=>{
    if(!isGM(game))return;
-   const remove=[];
-   for(const item of values(actor.items)){
+   if(current&&!current(actor)){observe?.(actor,false);return;}
+   const remove=[];let related=false;
+   let items;
+   if(itemId)items=[actor.items.get?actor.items.get(itemId):values(actor.items).find(i=>i.id===itemId)];
+   else items=repairRules?values(actor.items):effectsOf(actor);
+   for(const item of items){
     if(!isGM(game))return;
-    const waveRepair=buildAvWaveRepair(item);if(waveRepair)await item.update(waveRepair);
-    const data=own(item);if(!data)continue;
+    if(!item)continue;
+    if(repairRules){
+     const repair=buildAvWaveRepair(item);if(repair){await item.update(repair);if(current&&!current(actor))return;}
+    }
+    if(!checkEffects)continue;
+    const data=own(item);if(!data)continue;related=true;
+    if(data.kind==='shield'&&data.claim){await shieldSettlement.preserveLegacyClaim(actor,item);if(current&&!current(actor))return;}
     let expired=Number.isFinite(data.expiresAt)&&data.expiresAt<=now()||timingExpired(game,data.timing);
-    if(data.kind==='restore-save'){const caster=await fromUuid(data.casterUuid);expired||=!caster||!hasEffect(caster,'unleash-psyche');}
-    if(expired)remove.push(item.id);
+    if(data.kind==='restore-save'){const caster=await fromUuid(data.casterUuid),unleashed=caster&&psyche(caster);expired||=!unleashed||!!data.psycheId&&unleashed.id!==data.psycheId;}
+    // Timed effects carry a native minute duration equal to expiresAt, so PF2e
+    // deletes them itself. It does not delete round effects when their encounter ends.
+    const encounterEnded=!!data.timing&&!game.combats?.get(data.timing.combatId)?.started;
+    if(expired&&(encounterEnded||!nativeRemovesExpired(item,game)))remove.push(item.id);
    }
-   if(remove.length&&isGM(game))await actor.deleteEmbeddedDocuments('Item',remove);
+   if(remove.length&&isGM(game)&&(!current||current(actor)))await safeDeleteEffects(actor,remove);
+   if(!related)observe?.(actor,false);
   });
  }
- async function claimShield(payload,user){
-  gm();const actor=await fromUuid(payload?.actorUuid);requireOwner(actor,user);
-  return queue.run(actor.uuid,async()=>{
-   const token=await fromUuid(payload.tokenUuid),message=game.messages.get(payload.messageId),effect=actor.items.get(payload.effectId);
-   const target=message?.flags?.pf2e?.context?.target,helper=message?.flags?.['pf2e-toolbelt']?.targetHelper;
-   if(token?.actor?.uuid!==actor.uuid||!message?.isDamageRoll||!Number.isInteger(payload.rollIndex)||!message.rolls?.[payload.rollIndex]||message.rolls[payload.rollIndex].total<=0)throw Error('动态护盾伤害来源或Token不匹配。');
-   if(target?.actor!==actor.uuid&&target?.token!==token.uuid&&!helper?.targets?.includes(token.uuid))throw Error('此伤害卡没有以护盾持有者为目标。');
-   if(own(effect)?.kind!=='shield'||effect.uuid!==payload.effectUuid||actor.attributes?.shield?.itemId!==effect.id||!actor.attributes.shield.raised||actor.attributes.shield.broken||actor.attributes.shield.destroyed||effect.isExpired||timingExpired(game,own(effect).timing))return null;
-   if(own(effect).claim)return null;
-   const receipt={actorUuid:actor.uuid,tokenUuid:token.uuid,effectUuid:effect.uuid,effectId:effect.id,messageId:message.id,rollIndex:payload.rollIndex,nonce:globalThis.foundry?.utils?.randomID?.(32)??globalThis.crypto.randomUUID()};
-   await effect.update({[`flags.${MODULE_ID}.av.claim`]:{...receipt,state:'claimed',userId:user.id}});return receipt;
-  });
- }
- async function completeShield({receipt,result},user){
-  gm();if(!receipt)return;const actor=await fromUuid(receipt.actorUuid);requireOwner(actor,user);
-  return queue.run(actor.uuid,async()=>{
-   const effect=actor.items.get(receipt.effectId),claim=own(effect)?.claim;
-   if(!claim||claim.nonce!==receipt.nonce||claim.state!=='claimed'||claim.effectUuid!==receipt.effectUuid||claim.messageId!==receipt.messageId||claim.tokenUuid!==receipt.tokenUuid||claim.rollIndex!==receipt.rollIndex||claim.userId!==user.id)return;
-   if(!result.applied){
-    await effect.update(result.uncertain?{[`flags.${MODULE_ID}.av.claim`]:{...claim,state:'uncertain'}}:{[`flags.${MODULE_ID}.av.-=claim`]:null});return;
-   }
-   const immunity=await loadEffect(AV_SOURCES.shieldImmunity);immunity.system.duration={value:10,unit:'minutes',expiry:null,sustained:false};immunity.system.start={value:now(),initiative:null};
-   immunity.flags??={};immunity.flags[MODULE_ID]={av:{kind:'shield-immunity',expiresAt:now()+600}};
-   await effect.update({[`flags.${MODULE_ID}.av.claim`]:{...claim,state:'done'}});
-   await replace(actor,'shield-immunity',immunity);await actor.deleteEmbeddedDocuments('Item',[effect.id]);
-  });
- }
- async function rpc(method,payload){
-  if(isGM(game))return method==='av-shield-claim'?claimShield(payload,game.user):completeShield(payload,game.user);
-  if(!socket||!game.users.activeGM)throw Error('动态护盾格挡需要在线主GM。');
-  const response=await socket.executeAsUser(method,game.users.activeGM.id,payload);if(!response?.ok)throw Error(response?.error??'动态护盾认领失败。');return response.value;
- }
- async function beforeDamage(contextualActor,params){
-  const effect=contextualActor.items?.get(contextualActor.attributes?.shield?.itemId);
-  if(own(effect)?.kind!=='shield'||!params.shieldBlockRequest||params.final)return {params};
-  const damage=params.damage,options=Array.from(params.rollOptions??[]),sourceOption=options.find(o=>o.startsWith(MODULE_ID+':source:'));
-  if(!sourceOption||!params.token?.uuid||!damage||typeof damage==='number'||damage.total<=0)throw Error('动态护盾需要原始伤害卡与目标Token，未应用伤害。');
-  const physical=damage.instances?.every(i=>['bludgeoning','piercing','slashing','bleed'].includes(i.type)),magical=params.item?.isMagical||options.some(o=>/^(?:(?:origin:)?item:)?(?:trait:)?(?:magical|arcane|divine|occult|primal)$/.test(o));
-  if(!physical&&!magical)throw Error('动态护盾不能格挡非物理且非魔法效果的伤害。');
-  const [messageId,index]=sourceOption.slice((MODULE_ID+':source:').length).split(':');
-  const receipt=await rpc('av-shield-claim',{actorUuid:contextualActor.uuid,tokenUuid:params.token.uuid,effectUuid:effect.uuid,effectId:effect.id,messageId,rollIndex:Number(index)});
-  return receipt?{params:{...params,rollOptions:new Set([...options,MODULE_ID+':av-dynamic-shield'])},receipt}:{params:{...params,shieldBlockRequest:false}};
- }
- async function afterDamage(receipt,result){if(receipt)await rpc('av-shield-complete',{receipt,result});}
  function register({Hooks,libWrapper,socket:socketApi,onError:report=onError}={}){
-  socket=socketApi;const subscriptions=[];
+  const subscriptions=[];
+  const unregisterShield=shieldSettlement.register({Hooks,socket:socketApi,onError:report});
   const unregisterCast=castEvents.register({libWrapper,socket:socketApi});
   const unregisterDamageSnapshot=registerAvDamageSnapshot({game,libWrapper});
-  const unregisterRefocus=registerAvRefocusEvents({game,Hooks,libWrapper,registerActorUpdate:fn=>castEvents.addActorUpdateMiddleware(fn),refocusPrivacy,explorationRefocus,onError:report,runExclusive:(actor,fn)=>queue.run(actor.uuid,fn),
+  const unregisterRefocus=registerAvRefocusEvents({game,Hooks,libWrapper,registerActorUpdate:fn=>castEvents.addActorUpdateMiddleware(fn),refocusPrivacy,onError:report,runExclusive:(actor,fn)=>queue.run(actor.uuid,fn),
    actorMatchers:refocusSubscribers.map(subscriber=>subscriber.matchesActor),
    onRefocus:refocusSubscribers.length?async event=>{for(const subscriber of refocusSubscribers)if(subscriber.matchesActor(event.actor))await subscriber.onRefocus(event)}:undefined});
-  if(socket)for(const[method,fn]of [['av-shield-claim',claimShield],['av-shield-complete',completeShield]])socket.register(method,async function(payload){
-   try{return {ok:true,value:await fn(payload,game.users.get(this.socketdata.userId))};}catch(error){return {ok:false,error:error.message};}
-  });
   const on=(name,fn)=>subscriptions.push([name,Hooks.on(name,fn)]);
+  on('renderChatMessageHTML',(message,html)=>renderAvCard({game,message,html,reviewWheel,reviewRestore:restore.review,onError:report}));
   on('preCreateChatMessage',message=>{
-   const item=message.item;if(item?.type==='spell'&&resolveAction(item)&&!message.flags?.[MODULE_ID]?.avCast){
+   // A spell reaches ChatMessagePF2e#item only through its origin or an embedded casting.
+   if(message.flags?.[MODULE_ID]?.avCast||!message.flags?.pf2e?.origin&&!message.flags?.pf2e?.casting?.embeddedSpell)return;
+   const item=message.item;if(item?.type==='spell'&&resolveAction(item)){
     // Legacy drafts may have no creator snapshot. Origin tags take precedence
     // over a live reconstructed item; missing alternate choice is not invented.
-    const saved=message.flags?.pf2e?.origin?.rollOptions?{itemUuid:item.uuid,sourceId:source(item),...castState(item,message)}:buildAvCastSnapshot(item);
+    const saved=message.flags?.pf2e?.origin?.rollOptions?{itemUuid:item.uuid,sourceId:source(item),wave:isAvWaveSpell(item),actions:item.system?.time?.value??null,...castState(item,message)}:buildAvCastSnapshot(item,game);
     message.updateSource({[`flags.${MODULE_ID}.avCast`]:saved});
    }
   });
@@ -421,14 +438,74 @@ export function createAvAutomation({game,fromUuid=globalThis.fromUuid,choose,run
   },'WRAPPER');
   on('createChatMessage',message=>processMessage(message).catch(report));
   on('updateChatMessage',message=>processMessage(message).catch(report));
-  const maintenance=createDirtyMaintenance({enabled:()=>isGM(game),run:async()=>{
+  const actorsInScope=()=>{
    const actors=new Map(values(game.actors).map(a=>[a.uuid,a]));
-   for(const scene of values(game.scenes))for(const token of values(scene.tokens))if(token.actor)actors.set(token.actor.uuid,token.actor);
+   for(const scene of values(game.scenes))for(const token of values(scene.tokens)){const actor=token.actor;if(actor)actors.set(actor.uuid,actor);}
    for(const combatant of values(game.combat?.combatants))if(combatant.actor)actors.set(combatant.actor.uuid,combatant.actor);
-   await Promise.all([...actors.values()].map(maintain));
+   return [...actors.values()];
+  };
+  const enabled=()=>isGM(game);
+  const index=createActorStateIndex({game,observedRecovery:true,matches:actor=>effectsOf(actor).some(item=>!!own(item))});
+  let recovered=false,observedCombat,epoch=0;
+  const registered=actor=>{
+   if(!actor.isToken)return game.actors?.get?.(actor.id);
+   const token=actor.token;
+   return game.scenes?.get?.(token?.parent?.id)?.tokens?.get?.(token.id)?.actor;
+  };
+  const current=actor=>{
+   const live=registered(actor);
+   return live?live===actor:values(game.combat?.combatants).some(c=>c.actor===actor);
+  };
+  const inventoryChanged=changes=>Object.keys(changes??{}).some(k=>k==='items'||k==='-=items'||k.startsWith('items.')||k==='type');
+  const tokenInventory=changes=>changes.delta===null||'-=delta' in changes||inventoryChanged(changes.delta)||Object.keys(changes).some(k=>k.startsWith('delta.')&&inventoryChanged({[k.slice(6)]:true}));
+  index.register({on(name,listener){
+   on(name,(doc,changes={},options)=>{
+    if(!enabled()||!recovered||doc?.pack)return;
+    if(name==='updateActor'&&options?.diff!==false&&!inventoryChanged(changes))return;
+    if(name.endsWith('Item')&&doc.type!=='effect'&&!own(doc))return;
+    if(name==='updateToken'&&(options?.diff===false||tokenInventory(changes)))return listener(doc,{actorId:doc.actorId});
+    return listener(doc,changes);
+   });
+  }},{recover:false});
+  on('updateScene',(scene,changes={},options)=>{
+   if(!enabled()||!recovered)return;
+   if(options?.diff===false||Object.keys(changes).some(k=>k.startsWith('tokens.'))){
+    for(const token of values(scene.tokens))index.refresh(token.actor);
+   }else if(Array.isArray(changes.tokens)){
+    for(const row of changes.tokens)if('actorId' in row||'actorLink' in row||tokenInventory(row))index.refresh(scene.tokens.get(row._id)?.actor);
+   }
+  });
+  const maintenance=createDirtyMaintenance({enabled,run:()=>{
+   // The first timed pass observes the original cohort inside each Actor's queue.
+   // Later passes read only owners whose effects still need a time or turn check.
+   const generation=epoch;
+   if(!recovered){index.initialize(actorsInScope());recovered=true;observedCombat=game.combat;}
+   else if(observedCombat!==game.combat){
+    observedCombat=game.combat;for(const c of values(observedCombat?.combatants))rememberCombatant(c);
+   }
+   const stillCurrent=actor=>generation===epoch&&current(actor);
+   const observe=(actor,related)=>{if(generation===epoch)index.observe(actor,related);};
+   return Promise.all(index.values().map(actor=>maintain(actor,{repairRules:false,current:stillCurrent,observe})));
   },onError:report}),all=()=>maintenance.request();
-  on('updateCombat',(_combat,changes={})=>{if(!isUnrelatedMaintenanceUpdate(changes,COSMETIC_UPDATE_FIELDS))return all()});on('deleteCombat',all);on('updateWorldTime',all);on('deleteItem',item=>{if(effectSlug(item)==='unleash-psyche')return all()});
-  return ()=>{maintenance.dispose();for(const[name,id]of subscriptions)Hooks.off(name,id);unregisterCast();unregisterDamageSnapshot();unregisterRefocus();if(libWrapper)libWrapper.unregister(MODULE_ID,rerollPath);};
+  function rememberCombatant(combatant){
+   const actor=combatant.actor;if(actor&&!registered(actor))index.refresh(actor);
+  }
+  on('createCombatant',combatant=>{if(enabled()&&recovered&&combatant.parent===game.combat)rememberCombatant(combatant);});
+  on('updateCombatant',(combatant,changes={},options)=>{
+   if(enabled()&&recovered&&combatant.parent===game.combat&&(options?.diff===false||['actorId','tokenId','sceneId'].some(key=>key in changes)))rememberCombatant(combatant);
+  });
+  const repairs=createInventoryRepairs({on,game,enabled,actors:actorsInScope,inScene:scene=>!!scene&&game.scenes?.get?.(scene.id)===scene,
+   repair:(actor,current)=>maintain(actor,{checkEffects:false,current}),onError:report});
+  const repairChanged=item=>{
+   if(enabled()&&item.actor&&source(item)===WAVE_SOURCE)return maintain(item.actor,{checkEffects:false,itemId:item.id}).catch(report);
+  };
+  on('createItem',repairChanged);on('updateItem',repairChanged);
+  let electedGM=game.users.activeGM?.id;
+  const authorityChanged=()=>{const current=game.users.activeGM?.id;if(current===electedGM)return;electedGM=current;epoch++;index.invalidate();recovered=false;return repairs.request()};
+  on('userConnected',authorityChanged);on('updateUser',authorityChanged);
+  repairs.request();
+  on('updateCombat',(combat,changes={})=>{if(combat===game.combat&&Object.keys(changes).some(k=>k==='combatants'||k.startsWith('combatants.')))observedCombat=undefined;if(!isUnrelatedMaintenanceUpdate(changes,COSMETIC_UPDATE_FIELDS))return all()});on('deleteCombat',all);on('updateWorldTime',all);on('deleteItem',item=>{if(effectSlug(item)==='unleash-psyche')return all()});
+  return ()=>{epoch++;maintenance.dispose();repairs.dispose();for(const[name,id]of subscriptions)Hooks.off(name,id);unregisterShield();unregisterCast();unregisterDamageSnapshot();unregisterRefocus();if(libWrapper)libWrapper.unregister(MODULE_ID,rerollPath);};
  }
- return {resolveAction,captureUsage,executeUsage,processMessage,maintain,register,beforeDamage,afterDamage};
+ return {resolveAction,captureUsage,executeUsage,processMessage,maintain,register,beforeDamage:shieldSettlement.beforeDamage,afterDamage:shieldSettlement.afterDamage};
 }

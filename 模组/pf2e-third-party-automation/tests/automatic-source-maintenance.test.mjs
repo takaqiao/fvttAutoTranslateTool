@@ -5,15 +5,15 @@ import path from 'node:path';
 import os from 'node:os';
 import {createHash} from 'node:crypto';
 import {maintainSourcePatches} from '../tools/automatic-source-patches/maintain.mjs';
+import {scanProcesses} from '../tools/automatic-source-patches/startup-guard.mjs';
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-const files = {pf2e: 'Data/systems/pf2e/pf2e.mjs', toolbelt: 'Data/modules/pf2e-toolbelt/scripts/main.js', patreon: 'Data/modules/patreon-v3/src/index.js'};
-const original = {pf2e: 'export const damage = 1;\n', toolbelt: 'export const heal = 1;\n', patreon: 'export const time = 1;\n'};
+const files = {pf2e: 'Data/systems/pf2e/pf2e.mjs', toolbelt: 'Data/modules/pf2e-toolbelt/scripts/main.js'};
+const original = {pf2e: 'export const damage = 1;\n', toolbelt: 'export const heal = 1;\n'};
 // patched.toolbelt is what an earlier release wrote there; no builder produces it now.
-const patched = {pf2e: 'export const damage = 2;\n', toolbelt: 'export const heal = 2;\n', patreon: 'export const time = 2;\n'};
+const patched = {pf2e: 'export const damage = 2;\n', toolbelt: 'export const heal = 2;\n'};
 const builders = {
- buildNativeBridge({source}) { return {status: source.equals(Buffer.from(patched.pf2e)) ? 'unchanged' : 'patch', buffer: Buffer.from(patched.pf2e)}; },
- buildPatreonSource({source}) { return {status: source.equals(Buffer.from(patched.patreon)) ? 'unchanged' : 'patch', buffer: Buffer.from(patched.patreon)}; }
+ buildNativeBridge({source}) { return {status: source.equals(Buffer.from(patched.pf2e)) ? 'unchanged' : 'patch', buffer: Buffer.from(patched.pf2e)}; }
 };
 async function fixture(t) {
  const dataPath = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'source-maintenance-')));
@@ -22,7 +22,7 @@ async function fixture(t) {
   await fs.mkdir(path.dirname(path.join(dataPath, relative)), {recursive: true});
   await fs.writeFile(path.join(dataPath, relative), original[role]);
  }
- for (const [relative, id] of [['Data/systems/pf2e/system.json', 'pf2e'], ['Data/modules/pf2e-toolbelt/module.json', 'pf2e-toolbelt'], ['Data/modules/patreon-v3/module.json', 'patreon-v3']]) {
+ for (const [relative, id] of [['Data/systems/pf2e/system.json', 'pf2e'], ['Data/modules/pf2e-toolbelt/module.json', 'pf2e-toolbelt']]) {
   await fs.writeFile(path.join(dataPath, relative), JSON.stringify({id, version: 'unlisted-future-version'}));
  }
  const opts = {dataPath, builders, assertIdle: async () => ({idle: true}), report: () => {}};
@@ -32,7 +32,7 @@ async function fixture(t) {
 }
 const status = (result, name) => result.groups.find(group => group.group === name)?.status;
 
-for (const [state, toolbelt] of [['an original', original.toolbelt], ['an already patched', patched.toolbelt]]) test(`automatically installs the PF2e bridge and independent Patreon without a version approval, leaving ${state} Toolbelt alone`, async t => {
+for (const [state, toolbelt] of [['an original', original.toolbelt], ['an already patched', patched.toolbelt]]) test(`automatically installs the PF2e bridge without a version approval, leaving ${state} Toolbelt alone`, async t => {
  const f = await fixture(t), journals = [];
  await fs.writeFile(f.file('toolbelt'), toolbelt);
  const before = await f.modified('toolbelt');
@@ -42,30 +42,69 @@ for (const [state, toolbelt] of [['an original', original.toolbelt], ['an alread
   return async (from, to) => { if (to.endsWith('.pending.json')) journals.push(JSON.parse(await target.readFile(from, 'utf8'))); return target.link(from, to); };
  }});
  const result = await maintainSourcePatches({...f.opts, io});
- assert.equal(status(result, 'native'), 'patched'); assert.equal(status(result, 'patreon'), 'patched');
- for (const role of ['pf2e', 'patreon']) assert.equal(await fs.readFile(f.file(role), 'utf8'), patched[role]);
+ assert.equal(status(result, 'native'), 'patched');
+ assert.equal(await fs.readFile(f.file('pf2e'), 'utf8'), patched.pf2e);
  assert.equal(await fs.readFile(f.file('toolbelt'), 'utf8'), toolbelt); assert.deepEqual(await f.modified('toolbelt'), before);
  assert.equal(await fs.readFile(path.join(f.backup, `pf2e-${sha(original.pf2e)}.bin`), 'utf8'), original.pf2e);
- assert.deepEqual((await fs.readdir(f.backup)).sort(), [`patreon-${sha(original.patreon)}.bin`, `pf2e-${sha(original.pf2e)}.bin`]);
- assert.deepEqual(journals.map(journal => [journal.group, journal.entries.map(entry => entry.role)]), [['native', ['pf2e']], ['patreon', ['patreon']]]);
+ assert.deepEqual((await fs.readdir(f.backup)).sort(), [`pf2e-${sha(original.pf2e)}.bin`]);
+ assert.deepEqual(journals.map(journal => [journal.group, journal.entries.map(entry => entry.role)]), [['native', ['pf2e']]]);
  assert.deepEqual(result.groups[0].files.map(entry => entry.file), [files.pf2e]);
 });
-test('already patched groups perform no source, backup, or journal writes', async t => {
+test('startup maintenance neither reads nor writes an installed Patreon file', async t => {
+ const f = await fixture(t), patreon = path.join(f.dataPath, 'Data/modules/patreon-v3/src/index.js'), touched = [];
+ await fs.mkdir(path.dirname(patreon), {recursive: true}); await fs.writeFile(patreon, 'export const time = 1;\n');
+ const io = new Proxy(fs, {get(target, key) {
+  const value = target[key];
+  if (typeof value !== 'function') return value;
+  return (...args) => { if (args.some(arg => String(arg).includes('patreon-v3'))) touched.push(key); return value.apply(target, args); };
+ }});
+ const result = await maintainSourcePatches({...f.opts, io});
+ assert.deepEqual(result.groups.map(group => [group.group, group.status]), [['native', 'patched']]);
+ assert.deepEqual(result.capabilities.map(({id, status}) => [id, status]), [['native-damage-iwr', 'source-verified']]);
+ assert.deepEqual(touched, []); assert.equal(await fs.readFile(patreon, 'utf8'), 'export const time = 1;\n');
+});
+test('an already patched group performs no source, backup, or journal writes', async t => {
  const f = await fixture(t);
  for (const role of Object.keys(files)) await fs.writeFile(f.file(role), patched[role]);
  const before = await Promise.all(Object.keys(files).map(f.modified));
  const result = await maintainSourcePatches(f.opts);
- assert.equal(status(result, 'native'), 'unchanged'); assert.equal(status(result, 'patreon'), 'unchanged');
+ assert.equal(status(result, 'native'), 'unchanged');
  assert.deepEqual(await Promise.all(Object.keys(files).map(f.modified)), before);
  await assert.rejects(fs.stat(f.backup), {code: 'ENOENT'});
 });
-test('a mismatched PF2e seam leaves both native files untouched while Patreon recovers', async t => {
+test('a mismatched PF2e seam leaves both native files untouched and hands damage to the GM', async t => {
  const f = await fixture(t);
  const result = await maintainSourcePatches({...f.opts, builders: {...builders, buildNativeBridge() { throw Error('pf2e pf2e.mjs: applyDamage seam is ambiguous'); }}});
- assert.equal(status(result, 'native'), 'needs-adaptation'); assert.equal(status(result, 'patreon'), 'patched');
+ assert.equal(status(result, 'native'), 'needs-adaptation');
  assert.match(result.groups[0].reason, /pf2e\.mjs.*applyDamage/);
+ assert.deepEqual(result.capabilities.map(({id,status})=>[id,status]),[['native-damage-iwr','manual']]);
+ assert.match(result.capabilities[0].handoff,/盾牌/);
  assert.equal(await fs.readFile(f.file('pf2e'), 'utf8'), original.pf2e);
  assert.equal(await fs.readFile(f.file('toolbelt'), 'utf8'), original.toolbelt);
+});
+test('missing PF2e files report the damage capability as manual', async t => {
+ const f=await fixture(t);
+ await fs.unlink(f.file('pf2e'));
+ await fs.unlink(path.join(f.dataPath,'Data/systems/pf2e/system.json'));
+ const result=await maintainSourcePatches(f.opts);
+ assert.equal(status(result,'native'),'unavailable');
+ assert.deepEqual(result.capabilities.map(({status})=>status),['manual']);
+});
+test('the process scan still detects a running installation after the PF2e package is removed', async()=>{
+ const context={dataPath:'/table',systemDir:'/table/Data/systems/pf2e',bundlePath:'/table/Data/systems/pf2e/pf2e.mjs',manifestPath:'/table/Data/systems/pf2e/system.json'};
+ const io={
+  stat:async()=>{throw Object.assign(Error('package absent'),{code:'ENOENT'})},
+  readdir:async file=>file==='/proc'?['10','20']:[],
+  readlink:async()=>'/app',
+  realpath:async file=>file,
+  readFile:async file=>{
+   if(file.endsWith('/stat'))return '20 (node) S '+'0 '.repeat(23);
+   if(file.endsWith('/cmdline'))return Buffer.from('node\0/app/main.mjs\0--dataPath=/table\0');
+   return Buffer.alloc(0);
+  }
+ };
+ const result=await scanProcesses({context,io,pid:10,mainPath:'/app/main.mjs'});
+ assert.equal(result.idle,false);assert.deepEqual(result.occupants.map(({pid,reason})=>[pid,reason]),[[20,'same-data-path']]);
 });
 test('a failed PF2e replacement leaves the original in place and no pending record', async t => {
  const f = await fixture(t); let failed = false;
@@ -74,7 +113,7 @@ test('a failed PF2e replacement leaves the original in place and no pending reco
   return async (from, to) => { if (to === f.file('pf2e') && !failed) {failed = true; throw Error('disk write refused');} return target.rename(from, to); };
  }});
  const result = await maintainSourcePatches({...f.opts, io});
- assert.equal(status(result, 'native'), 'failed'); assert.equal(status(result, 'patreon'), 'patched');
+ assert.equal(status(result, 'native'), 'failed');
  assert.equal(await fs.readFile(f.file('pf2e'), 'utf8'), original.pf2e);
  assert.equal(await fs.readFile(f.file('toolbelt'), 'utf8'), original.toolbelt);
  await assert.rejects(fs.stat(path.join(f.backup, 'native.pending.json')), {code: 'ENOENT'});
@@ -112,7 +151,6 @@ test('pending recovery never overwrites an unknown later edit or restores only h
  assert.equal(status(result, 'native'), 'failed'); assert.match(result.groups[0].reason, /unknown.*toolbelt/i);
  assert.equal(await fs.readFile(f.file('pf2e'), 'utf8'), patched.pf2e);
  assert.equal(await fs.readFile(f.file('toolbelt'), 'utf8'), 'export const aLaterUpdate = true;\n');
- assert.equal(status(result, 'patreon'), 'patched');
 });
 test('a corrupted original backup prevents all pending restoration', async t => {
  const f = await fixture(t); await pending(f, {pf2e: 'after', toolbelt: 'before'});
@@ -120,6 +158,14 @@ test('a corrupted original backup prevents all pending restoration', async t => 
  const result = await maintainSourcePatches(f.opts);
  assert.equal(status(result, 'native'), 'failed'); assert.match(result.groups[0].reason, /backup/i);
  assert.equal(await fs.readFile(f.file('pf2e'), 'utf8'), patched.pf2e);
+});
+test('a missing historical Toolbelt backup keeps the pending pair and reports recovery failure', async t => {
+ const f=await fixture(t);await pending(f,{pf2e:'after',toolbelt:'before'});
+ await fs.unlink(path.join(f.backup,`toolbelt-${sha(original.toolbelt)}.bin`));
+ const result=await maintainSourcePatches(f.opts);
+ assert.equal(status(result,'native'),'failed');assert.match(result.groups[0].reason,/native\.pending\.json recovery/);
+ assert.equal((await fs.stat(path.join(f.backup,'native.pending.json'))).isFile(),true);
+ assert.equal(await fs.readFile(f.file('pf2e'),'utf8'),patched.pf2e);
 });
 test('generated syntax errors prevent any native replacement', async t => {
  const f = await fixture(t);
@@ -132,9 +178,10 @@ for (const [changed, kept] of [['pf2e', 'toolbelt'], ['toolbelt', 'pf2e']]) test
  const f = await fixture(t); let calls = 0;
  const assertIdle = async () => { if (++calls === 2) await fs.writeFile(f.file(changed), 'export const newer = true;\n'); return {idle: true}; };
  const result = await maintainSourcePatches({...f.opts, assertIdle});
- assert.equal(status(result, 'native'), 'failed'); assert.match(result.groups[0].reason, /changed/i);
+ assert.equal(status(result, 'native'), changed === 'pf2e' ? 'failed' : 'patched');
+ if (changed === 'pf2e') assert.match(result.groups[0].reason, /changed/i);
  assert.equal(await fs.readFile(f.file(changed), 'utf8'), 'export const newer = true;\n');
- assert.equal(await fs.readFile(f.file(kept), 'utf8'), original[kept]);
+ assert.equal(await fs.readFile(f.file(kept), 'utf8'), kept === 'pf2e' ? patched.pf2e : original.toolbelt);
 });
 test('a manifest update during preparation prevents the group write', async t => {
  const f = await fixture(t); let calls = 0;
@@ -149,11 +196,11 @@ test('maintenance requires a real idle guard and refuses positive occupancy', as
  await assert.rejects(maintainSourcePatches({...f.opts, assertIdle: async () => ({idle: false})}), /busy|idle/i);
  assert.equal(await fs.readFile(f.file('pf2e'), 'utf8'), original.pf2e);
 });
-for (const role of ['pf2e', 'toolbelt']) test(`a hard-linked ${role} source leaves the native group unmodified`, async t => {
+for (const role of ['pf2e', 'toolbelt']) test(`hard links are checked only for an active target: ${role}`, async t => {
  const f = await fixture(t); await fs.link(f.file(role), path.join(f.dataPath, 'another-source.js'));
  const result = await maintainSourcePatches(f.opts);
- assert.equal(status(result, 'native'), 'failed');
- assert.equal(await fs.readFile(f.file('pf2e'), 'utf8'), original.pf2e);
+ assert.equal(status(result, 'native'), role === 'pf2e' ? 'failed' : 'patched');
+ assert.equal(await fs.readFile(f.file('pf2e'), 'utf8'), role === 'pf2e' ? original.pf2e : patched.pf2e);
  assert.equal(await fs.readFile(f.file('toolbelt'), 'utf8'), original.toolbelt);
 });
 test('pending journals cannot select a fourth source file', async t => {
@@ -211,7 +258,6 @@ test('an unknown journal hard link is refused before creating another backup', a
  const result = await maintainSourcePatches(f.opts);
  assert.equal(status(result, 'native'), 'failed'); assert.match(result.groups[0].reason, /Unknown publication links/);
  assert.deepEqual(await nativeBackups(), backups);
- assert.equal(status(result, 'patreon'), 'patched');
  assert.equal(await fs.readFile(f.file('pf2e'), 'utf8'), patched.pf2e);
  assert.equal(await fs.readFile(f.file('toolbelt'), 'utf8'), original.toolbelt);
 });

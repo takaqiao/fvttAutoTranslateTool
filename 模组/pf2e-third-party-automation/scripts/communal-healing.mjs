@@ -2,24 +2,35 @@ import {MODULE_ID as ID} from './rules.mjs';
 import {getSourceId,isActiveGM,publicTargetName} from './native-context.mjs';
 import {getNativeCastEvents} from './amp-cast-events.mjs';
 import {registerAvDamageSnapshot} from './av-damage-snapshot.mjs';
+import {isSuppressedItem} from './exploration/capabilities.mjs';
 import {SerialActions} from './runtime.mjs';
-import {BOB2_AUTOMATION_WORLDS} from './world-gates.mjs';
+import {COMMUNAL_HEALING_WORLDS,worldFeatureEnabled} from './world-gates.mjs';
+import {UserFacingError} from './errors.mjs';
 
 const HEAL='Compendium.pf2e.spells-srd.Item.rfZpqmj0AIIdkVIs',FEAT='Compendium.pf2e.feats-srd.Item.yExxOkHN1PN37hUa';
+export {FEAT as COMMUNAL_HEALING_SOURCE};
 const TAG=`${ID}:communal-healing:cast:`,PATH=`flags.${ID}.communalHealing`;
 const values=c=>Array.from(c?.values?.()??c??[]),author=m=>m?.author?.id??m?.user?.id??m?.user;
-const feature=a=>values(a?.items).find(i=>i.type==='feat'&&getSourceId(i)===FEAT);
+const feature=a=>values(a?.items).find(i=>i.type==='feat'&&getSourceId(i)===FEAT&&!isSuppressedItem(i));
+const isHeal=item=>item?.type==='spell'&&getSourceId(item)===HEAL;
 const living=a=>a?.modeOfBeing==='living'&&a.isDead!==true&&a.system?.attributes?.hp?.negativeHealing!==true;
+function fullHealth(actor){
+ const hp=actor.hitPoints??actor.system?.attributes?.hp;
+ return Number.isFinite(hp?.value)&&Number.isFinite(hp.max)&&hp.value>=Math.max(0,hp.max-(hp.unrecoverable??0));
+}
 const single=i=>['1','2'].includes(String(i?.system?.time?.value))&&!i.system.area;
 
 export function createCommunalHealing({game,fromUuid=globalThis.fromUuid,choose,onError=error=>console.error(ID,error),castEvents=getNativeCastEvents({game,fromUuid})}={}){
  const queue=new SerialActions(),rolling=new WeakMap();let installed=false;
- const enabled=()=>installed&&BOB2_AUTOMATION_WORLDS.has(game.world?.id);
- const matches=item=>enabled()&&item?.type==='spell'&&getSourceId(item)===HEAL&&!!feature(item.actor);
+ const enabled=()=>installed&&worldFeatureEnabled(game,COMMUNAL_HEALING_WORLDS);
+ const matches=item=>isHeal(item)&&enabled()&&!!feature(item.actor);
  function sourceContext(message){
   if(!enabled()||!message||game.messages.get(message.id)!==message||message.rolls?.length)return null;
-  const item=message.item,actor=item?.actor,proof=message.flags?.[ID]?.nativeCast,input=message.flags?.[ID]?.nativeCastInput,origin=message.flags?.pf2e?.origin;
-  if(!matches(item)||!proof?.id||proof.actorUuid!==actor.uuid||proof.itemUuid!==item.uuid||proof.userId!==author(message)||origin?.uuid!==item.uuid)return null;
+  const proof=message.flags?.[ID]?.nativeCast,input=message.flags?.[ID]?.nativeCastInput,origin=message.flags?.pf2e?.origin;
+  // ChatMessagePF2e#item rebuilds the spell on every read; only a TPA cast card can qualify.
+  if(message.flags?.[ID]?.communalHealingEligible===false||!proof?.id)return null;
+  const item=message.item,actor=item?.actor;
+  if(!matches(item)||proof.actorUuid!==actor.uuid||proof.itemUuid!==item.uuid||proof.userId!==author(message)||origin?.uuid!==item.uuid)return null;
   const user=game.users.get(proof.userId),receipt=actor.flags?.[ID]?.nativeCasts?.find(r=>r.id===proof.id);
   if(!user||!actor.testUserPermission(user,'OWNER')||!receipt||!['paid','used'].includes(receipt.state)||receipt.userId!==user.id||receipt.itemUuid!==item.uuid||receipt.messageId&&receipt.messageId!==message.id)return null;
   const rank=input?.rank;
@@ -38,8 +49,9 @@ export function createCommunalHealing({game,fromUuid=globalThis.fromUuid,choose,
   if(context?.type!=='damage-taken'||!context.domains?.includes('healing-received')||applied?.isReverted||applied&&applied.isHealing!==true)return null;
   const tags=context.options?.filter(o=>typeof o==='string'&&o.startsWith(TAG))??[];
   if(tags.length!==1)return null;
-  const source=sourceContext(game.messages.get(tags[0].slice(TAG.length)));
-  if(!source||!single(message.item)||getSourceId(message.item)!==HEAL||pf.origin?.uuid!==source.item.uuid||pf.origin.castRank!==source.rank)return null;
+  const source=sourceContext(game.messages.get(tags[0].slice(TAG.length)));if(!source)return null;
+  const item=message.item;
+  if(!single(item)||getSourceId(item)!==HEAL||pf.origin?.uuid!==source.item.uuid||pf.origin.castRank!==source.rank)return null;
   const scene=game.scenes.get(message.speaker?.scene),token=scene?.tokens.get(message.speaker?.token),primary=token?.actor;
   if(!primary||message.speaker.actor!==primary.id||!living(primary)||applied&&applied.uuid!==primary.uuid)return null;
   return {...source,result:message,scene,primary};
@@ -62,20 +74,31 @@ export function createCommunalHealing({game,fromUuid=globalThis.fromUuid,choose,
    // A nativeCast receipt is required before ensurePaid: a display card must
    // never enter the helper's separate chat-payment path.
    await castEvents.ensurePaid({actor:context.actor,item:context.item,message:context.message,user:context.user});
+   if(!feature(context.actor))return;
    const state={castId:context.castId,resultMessageId:message.id,primaryUuid:context.primary.uuid,rank:context.rank,status:'choosing'};
+   const cancel=()=>context.message.update({[PATH]:{...state,status:'cancelled'}});
    await context.message.update({[PATH]:state});
    try{
-    const targets=candidates(context),choices=targets.map(token=>({value:token.uuid,label:`${publicTargetName(token,{game,user:context.user})}：恢复 ${context.rank} HP`}));
-    choices.push({value:'decline',label:'不使用共享治疗'});
-    const selected=await choose({actor:context.actor,user:context.user,title:'共享治疗：选择另一名范围内的自愿活体（选择即确认）',choices});
+    if(!feature(context.actor))return await cancel();
+    const targets=candidates(context),injured=[],full=[];
+    for(const token of targets){
+     const list=fullHealth(token.actor)?full:injured;
+     list.push({value:token.uuid,label:publicTargetName(token,{game,user:context.user})});
+    }
+    const selected=targets.length&&await choose({actor:context.actor,user:context.user,title:`共享治疗 · 恢复 ${context.rank} HP`,mode:'communalHealing',choices:injured.concat(full)});
     if(!enabled()||!isActiveGM(game)||game.user.id!==gmId)throw Error('共享治疗结算期间主GM或功能状态已改变。');
-    if(!selected||selected==='decline'){await context.message.update({[PATH]:{...state,status:'declined'}});return;}
+    if(!selected){await context.message.update({[PATH]:{...state,status:'declined'}});return;}
     const target=targets.find(t=>t.uuid===selected),current=healingSource(message);
-    if(!current||!target||current.scene.tokens.get(target.id)!==target||!candidates(current).includes(target))throw Error('共享治疗所选受益人无效或已改变。');
-    const application={...state,targetUuid:target.uuid,status:'applying'};
+    if(!current&&!feature(context.actor))return await cancel();
+    if(!current||!target||current.scene.tokens.get(target.id)!==target||!candidates(current).includes(target))throw new UserFacingError('共享治疗所选受益人无效或已改变。');
+    const application={...state,targetUuid:target.uuid,status:fullHealth(target.actor)?'full':'applying'};
     await context.message.update({[PATH]:application});
+    if(application.status==='full')return;
+    const feat=feature(context.actor);
+    if(!feat)return await cancel();
+    if(fullHealth(target.actor))return await context.message.update({[PATH]:{...application,status:'full'}});
     // final keeps this fixed-rank benefit from rolling receiver bonus dice.
-    await target.actor.applyDamage({damage:-context.rank,token:target,item:feature(context.actor),final:true,skipIWR:true,rollOptions:new Set(['item:slug:communal-healing','item:trait:healing','item:trait:vitality'])});
+    await target.actor.applyDamage({damage:-context.rank,token:target,item:feat,final:true,skipIWR:true,rollOptions:new Set(['item:slug:communal-healing','item:trait:healing','item:trait:vitality'])});
     await context.message.update({[PATH]:{...application,status:'applied'}});
    }catch(error){
     const current=context.message.flags?.[ID]?.communalHealing;
@@ -85,8 +108,10 @@ export function createCommunalHealing({game,fromUuid=globalThis.fromUuid,choose,
   });
  }
  function register({Hooks=globalThis.Hooks,libWrapper=globalThis.libWrapper}={}){
-  if(installed||!BOB2_AUTOMATION_WORLDS.has(game.world?.id))return()=>{};installed=true;
+  if(installed||!worldFeatureEnabled(game,COMMUNAL_HEALING_WORLDS))return()=>{};installed=true;
   castEvents.addMatcher(matches);
+  // Losing a secondary benefit in the cast queue must not block Heal itself.
+  castEvents.addCapture('communalHealingEligible',item=>isHeal(item)&&enabled()?!!feature(item.actor):undefined,{recheck:false});
   const damagePath='CONFIG.PF2E.Item.documentClasses.spell.prototype.getDamage';
   const unregisterRoll=registerAvDamageSnapshot({game,libWrapper,interceptRollDamage:async function(wrapped,event,...args){
    const context=rollSource(this,event);if(!context)return wrapped(event,...args);

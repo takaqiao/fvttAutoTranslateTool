@@ -2,7 +2,7 @@ import {MODULE_ID} from './rules.mjs';
 import {withDamageMessageTarget} from './damage-message-targets.mjs';
 import {getSourceId,isActiveGM,resolveMessageTargets,nativeStrikeChoiceLabel} from './native-context.mjs';
 import {SerialActions} from './runtime.mjs';
-import {getNativeCastEvents} from './amp-cast-events.mjs';
+import {getNativeCastEvents,matchesNativeCastMessageInput} from './amp-cast-events.mjs';
 import {preserveDamagePartForMerge,preserveMergedDamageBypass} from './native-damage-components.mjs';
 import {isCuttingWeapon} from './rune-transfer.mjs';
 import {isActualUseMessage} from './usage-events.mjs';
@@ -12,8 +12,13 @@ import {nativeRollEvent} from './manual-native-roll.mjs';
 import {mergeDamageMessagePrivacy} from './damage-message-privacy.mjs';
 import {VOLATILE_SPARK_SOURCES as V,hasVolatileSpark,heldFirearm} from './volatile-spark.mjs';
 import {createVolatileSparkReload} from './volatile-spark-reload.mjs';
-import {createVolatileSparkDamage,volatileSparkDamageParts} from './volatile-spark-damage.mjs';
+import {createVolatileSparkDamage,prepareVolatileSparkDamage} from './volatile-spark-damage.mjs';
 import {canPreflightFlatChecks} from './dual-strike-flat-checks.mjs';
+import {createSpellCombinationSetup,spellSwipeCapacity,validateSpellCombinationSetup} from './spell-combination-choices.mjs';
+import {strikeAttackMaps} from './strike-choice-fields.mjs';
+import {keptManeuverResult,maneuverResult,maneuverTarget,restrictedResult,telekineticManeuvers} from './telekinetic-maneuver.mjs';
+import {clearEndedEncounter,encounterIds,isSpent,recharge,rechargeRecorded,spend,spendRecorded} from './spellstrike-charge.mjs';
+import {UserFacingError} from './errors.mjs';
 export {preserveDamagePartForMerge} from './native-damage-components.mjs';
 
 export const SPELL_COMBINATION_SOURCES=Object.freeze({
@@ -23,6 +28,7 @@ export const SPELL_COMBINATION_SOURCES=Object.freeze({
  disintegrate:'Compendium.pf2e.spells-srd.Item.r7ihOgKv19eJQnik',
  ignition:'Compendium.pf2e.spells-srd.Item.6DfLZBl8wKIV03Iq',
  needleDarts:'Compendium.pf2e.spells-srd.Item.iYRDFxeVpJ5KIjmr',
+ telekineticManeuver:'Compendium.pf2e.spells-srd.Item.mrDi3v933gsmnw25',
 });
 const S=SPELL_COMBINATION_SOURCES,values=c=>Array.from(c?.values?.()??c??[]),own=d=>d?.flags?.[MODULE_ID]??{};
 const Message=()=>globalThis.CONFIG?.ChatMessage?.documentClass??globalThis.ChatMessage;
@@ -37,11 +43,6 @@ const actionKind=item=>activeItem(item)&&['action','feat'].includes(item?.type)?
 const hasAttackOrSave=spell=>spell.isAttack||spell.system.traits?.value.includes('attack')||!!spell.system.defense?.save;
 const hasEligibleTime=spell=>/^[12]$|^[12] (?:or|to) [23]$/.test(String(spell.system.time?.value??''));
 const eligibleSpell=spell=>spell?.type==='spell'&&hasAttackOrSave(spell)&&hasEligibleTime(spell);
-const canAffectSeveral=spell=>{
- if(spell.system.area)return true;
- const count=String(spell.system.target?.value??'').split(/creature|target|生物|目标/i)[0];
- return /\b(all|each|any number of)\b|所有|任意数量/i.test(count)||[...count.matchAll(/\d+/g)].some(m=>Number(m[0])>=2);
-};
 const melee=strike=>strike?.type==='strike'&&strike.ready!==false&&strike.item?.type==='weapon'&&strike.item.isMelee;
 const unarmed=item=>(item.category??item.system.category)==='unarmed';
 const fist=strike=>melee(strike)&&unarmed(strike.item)&&['fist','basic-unarmed'].includes(strike.item.slug??strike.item.system.slug);
@@ -61,9 +62,27 @@ export function spellCombinationTargetChoices({game,targets,user}){
  return targets.map((target,index)=>({value:target.uuid,label:publicTargetName(game,target)||user?.isGM===true||!!user&&target.actor?.testUserPermission?.(user,'OWNER')===true?target.name??target.actor?.name??`目标 ${index+1}`:`目标 ${index+1}`}));
 }
 
-export function criticalSpellPersistentFormula(spell){
+function spellPaymentDescription(spell,receipt){
+ if(!receipt)return '法术已消耗。';
+ const entry=spell.spellcasting;
+ const source=entry?.name??'施法栏';
+ if(spell.atWill)return `通过${source}随意施放。`;
+ if(receipt.focusPoints>0)return `通过${source}施放，已消耗 ${receipt.focusPoints} 点聚能。`;
+ if(spell.isCantrip||spell.isFocusSpell)return `通过${source}施放，无需消耗法术位。`;
+ if(entry?.isInnate)return `${source}已消耗一次天生法术使用次数。`;
+ const slot=Number.isInteger(receipt.slotId)?`（第 ${receipt.slotId+1} 位）`:'';
+ return `${source}已消耗 ${receipt.rank} 环法术位${slot}。`;
+}
+
+export function criticalSpellPersistentFormula(spell,damage){
  if(getSourceId(spell)===S.ignition)return `${spell.rank}d${spell.system.range?.value==='touch'?6:4}[persistent,fire]`;
- if(getSourceId(spell)===S.needleDarts)return `${spell.rank}[persistent,bleed]`;
+ if(getSourceId(spell)===S.needleDarts&&!damage?.instances?.some(i=>i.persistent&&i.type==='bleed')){
+  // PF2e puts the critical bleed on the spell card, outside getDamage().
+  const link=spell.system?.description?.value?.match(/@Damage\[((?:\(@item\.level\)|@item\.level)\[bleed\])\]/);
+  const DamageRoll=globalThis.CONFIG?.Dice?.rolls?.find(c=>c.name==='DamageRoll');
+  if(link&&DamageRoll?.replaceFormulaData&&spell.getRollData)return DamageRoll.replaceFormulaData(link[1],spell.getRollData({castRank:spell.rank}));
+  return `${spell.rank}[persistent,bleed]`;
+ }
  return null;
 }
 
@@ -84,18 +103,20 @@ export function scaleSpellDamage(roll,multiplier,{critical=false}={}){
 }
 
 /** Source based activities; normal player choices finish before any resource or die is spent. */
-export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose,runTargetSave,onError=()=>{},afterAttack=async()=>{},nativeCasts=getNativeCastEvents({game,fromUuid}),nativeOperations,volatileSparkEnabled=false,volatileSparkReload,getRollContext}={}){
+export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose,chooseSetup,runTargetSave,onError=()=>{},afterAttack=async()=>{},nativeCasts=getNativeCastEvents({game,fromUuid}),nativeOperations,volatileSparkEnabled=false,volatileSparkReload,getRollContext}={}){
  const queue=new SerialActions(),damageContexts=new WeakMap(),scopes=new WeakMap();
- // Recharging is one action and free outside encounters, so a spent charge only
- // blocks within the started encounter it was spent in.
- const encounterIds=actor=>new Set(values(game.combats).filter(combat=>combat?.started===true&&values(combat.combatants).some(c=>c?.actor?.uuid===actor.uuid)).map(combat=>combat.id));
- const spentThisEncounter=actor=>{const spent=own(actor).spellstrike;return spent?.charged===false&&typeof spent.combatId==='string'&&encounterIds(actor).has(spent.combatId);};
+ const setup=createSpellCombinationSetup({game,fromUuid});
  const ownerOperations=nativeOperations??createNativeOwnerOperations({game,fromUuid,scope:'spell-combination'});
  const volatile=actor=>volatileSparkEnabled&&hasVolatileSpark(actor);
  const reloading=volatileSparkReload??createVolatileSparkReload({game,fromUuid});
  const volatileDamage=createVolatileSparkDamage({game,getRollContext});
  const booming=item=>volatileSparkEnabled&&getSourceId(item)===V.booming&&isConflux(item);
  const allowedStrike=(actor,strike,kind)=>held(strike)||unarmed(strike.item)&&melee(strike)||kind==='strike'&&volatile(actor)&&heldFirearm(strike);
+ const privacy=(...cards)=>mergeDamageMessagePrivacy(cards.filter(Boolean).map(card=>({blind:card.blind===true,whisper:[...card.whisper??[]]})));
+ const privateSummary='本次活动已处理，结果只有能看到掷骰的人可见。';
+ function observeResultAudience(activity,result){
+  if(restrictedResult(activity,result))scopes.get(activity).privateSummary=true;
+ }
  const damageFromResult=result=>result.nativeRoll??globalThis.CONFIG.Dice.rolls.find(c=>c.name==='DamageRoll').fromData(result.roll);
  const requireGM=document=>{if(!isActiveGM(game))throw Error('主 GM 已交接；旧客户端停止组合活动，已发生的消耗与攻击不会重试。');scopes.get(document)?.assertLive();};
  const resolveAction=item=>{
@@ -109,16 +130,17 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
  nativeCasts.addActorMatcher?.(hasSpellstrike);
  nativeCasts.addActivityMatcher?.(item=>['strike','swipe'].includes(actionKind(item)));
  const captureUsage=(item,context)=>nativeCasts.captureUsage(item,context);
- async function select(actor,user,title,choices){
+ async function select(actor,user,title,prompt,choices){
   requireGM(actor);
-  if(!choices.length)throw Error(`${title}：没有合法选项。`);
+  if(!choices.length)throw new UserFacingError(`${title}：没有合法选项。`);
   if(choices.length===1)return choices[0].value;
-  const result=await choose({actor,user,title,choices});
+  const result=await choose({actor,user,title,prompt,choices});
   requireGM(actor);
   if(result===null||result===undefined)return null;
-  if(!choices.some(c=>c.value===result))throw Error('组合活动选择已失效。');return result;
+  if(!choices.some(c=>c.value===result))throw new UserFacingError('组合活动选择已失效。');return result;
  }
  const demand=(ok,reason='无权执行此组合活动；原操作者、能力或来源已改变，既有消耗与攻击不会重试。')=>{if(!ok)throw Error(reason)};
+ const rechargeLost='法术打击充能未保存；既有消耗不会重试。';
  const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
  const actorProof=actor=>({actor,uuid:actor?.uuid,token:actor?.isToken?actor.token:null,scene:actor?.isToken?actor.token?.parent:null,baseActor:actor?.isToken?actor.token?.baseActor:null,actorId:actor?.isToken?actor.token?.actorId:null});
  function currentActor(p){
@@ -136,7 +158,7 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
    if(receipt)demand(equal(own(message).spellCombinationUse,scope.receipt));
    for(const p of scope.tokens)demand(p.token.documentName==='Token'&&p.token.uuid===p.uuid&&p.token.actor===p.actor&&p.token.parent===p.scene&&game.scenes.get(p.scene?.id)===p.scene&&p.scene.tokens.get(p.token.id)===p.token&&currentActor(p.actorProof),'组合活动的原场景目标已改变；已有消耗与攻击不会重试。');
   }
-  if(requiresActualUse(item,action)&&!isActualUseMessage(message))throw Error('此组合活动需要从原技能的实际使用入口执行。');
+  if(requiresActualUse(item,action)&&!isActualUseMessage(message))throw new UserFacingError('此组合活动需要从原技能的实际使用入口执行。');
  }
  async function sourceToken(actor,message,target){
   if(message.speaker?.scene&&message.speaker?.token){
@@ -145,12 +167,12 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
    throw Error('组合活动的来源 Token 不匹配。');
   }
   const docs=values(actor.getActiveTokens?.(true,true)).map(t=>t.document??t).filter(t=>t.actor?.uuid===actor.uuid&&t.parent?.id===target.parent?.id);
-  if(docs.length!==1)throw Error('无法唯一确定组合活动来源 Token；请从场景角色使用。');return docs[0];
+  if(docs.length!==1)throw new UserFacingError('无法唯一确定组合活动来源 Token；请从场景角色使用。');return docs[0];
  }
  function requireSceneTarget(actor,origin,target){
   // Preserve the original native Strike recipient without policing spatial legality.
   const scene=origin.parent;
-  if(origin.actor?.uuid!==actor.uuid||!scene||game.scenes?.get(scene.id)!==scene||scene.tokens?.get(origin.id)!==origin||target.parent!==scene||scene.tokens.get(target.id)!==target||!target.object||!target.actor)throw Error('组合活动的来源或场景目标已改变。');
+  if(origin.actor?.uuid!==actor.uuid||!scene||game.scenes?.get(scene.id)!==scene||scene.tokens?.get(origin.id)!==origin||target.parent!==scene||scene.tokens.get(target.id)!==target||!target.object||!target.actor)throw new UserFacingError('组合活动的来源或场景目标已改变。');
  }
  const strikes=actor=>values(actor.system.actions).flatMap(s=>[s,...s.altUsages??[]]).filter(s=>melee(s)||volatileSparkEnabled&&heldFirearm(s));
  async function spellChoices(actor){
@@ -163,38 +185,55 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
     for(const [slotId,slot] of (group.active??[]).entries()){
      const spell=slot?.spell;if(!spell||slot.expended&&!spell.atWill||!hasAttackOrSave(spell))continue;
      const rank=slot.castRank??group.maxRank??spell.rank;
-     const variants=values(spell.overlays).filter(o=>o.overlayType==='override');
-     const hasLegalVariant=variants.some(o=>eligibleSpell(spell.loadVariant({castRank:rank,overlayIds:[o._id??[...spell.overlays.entries()].find(([,v])=>v===o)?.[0]]})));
-     if(!eligibleSpell(spell)&&!hasLegalVariant)continue;
-     available.push({entry,spell,rank,slotId:entry.isPrepared&&!entry.isFlexible&&group.id!=='cantrips'?slotId:null,key:`${entry.id}:${spell.id}:${rank}:${slotId}`,label:`${spell.name} · ${rank}环（${entry.name??'施法栏'}${entry.isPrepared&&!entry.isFlexible&&group.id!=='cantrips'?`，第${slotId+1}位`:''}）`});
+     const variants=Array.from(spell.overlays?.entries()??[]).filter(([,v])=>v.overlayType==='override').sort((a,b)=>(a[1].sort??0)-(b[1].sort??0));
+     const prepared=entry.isPrepared&&!entry.isFlexible&&group.id!=='cantrips';
+     for(const [id] of variants.length?variants:[[null]]){
+      const item=spell.loadVariant?.({castRank:rank,...id?{overlayIds:[id]}:{}})??spell;
+      if(!eligibleSpell(item))continue;
+      const time=String(item.system.time.value).replace(/\bor\b/g,'或').replace(/\bto\b/g,'至');
+      available.push({spell:item,rank,slotId:prepared?slotId:null,key:`${entry.id}:${spell.id}:${rank}:${slotId}:${id??''}`,label:`${item.name} · ${rank}环（${entry.name??'施法栏'}${prepared?`，第${slotId+1}位`:''}） · ${time} 动作`});
+     }
     }
    }
   }
   return available;
  }
- async function chooseSpell(actor,user){
-  const available=await spellChoices(actor),key=await select(actor,user,'选择灌注的法术与法术位',available.map(s=>({value:s.key,label:s.label})));
-  if(key===null)return null;
-  const choice=available.find(s=>s.key===key),overlays=values(choice.spell.overlays).filter(o=>o.overlayType==='override');
-  let selected=choice.spell.loadVariant?.({castRank:choice.rank})??choice.spell;
-  if(overlays.length){
-   const variants=overlays.map(o=>{const id=o._id??[...choice.spell.overlays.entries()].find(([,v])=>v===o)[0];return {id,sort:o.sort??0,item:choice.spell.loadVariant({castRank:choice.rank,overlayIds:[id]})}}).filter(v=>eligibleSpell(v.item)).sort((a,b)=>a.sort-b.sort);
-   // Native variants may share their spell's name; action time distinguishes
-   // one-action damage from the two-action version without rewriting formulas.
-   const id=await select(actor,user,'选择法术变体',variants.map(v=>({value:v.id,label:`${v.item.name} · ${String(v.item.system.time.value).replace(/\bor\b/g,'或').replace(/\bto\b/g,'至')} 动作`})));
-   if(id===null)return null;selected=variants.find(v=>v.id===id).item;
+ async function prepare({actor,user,message,kind,available,targets}){
+  const fists=kind==='combination'?strikes(actor).filter(fist):[];
+  const spells=['strike','swipe'].includes(kind)?await spellChoices(actor):[];
+  if(!available.length)throw new UserFacingError('没有可用于此活动的武器。');
+  if(kind==='combination'&&!fists.length)throw new UserFacingError('没有可用的拳头攻击。');
+  if(['strike','swipe'].includes(kind)&&!spells.length)throw new UserFacingError('没有合法的灌注法术或可用法术位。');
+  const form={kind,targets:spellCombinationTargetChoices({game,targets,user}),
+   // Overwhelming Combination's first attack may be the fist, so its attack numbers stay generic.
+   weapons:available.map(s=>({value:strikeKey(s),label:nativeStrikeChoiceLabel(s)+(kind==='strike'&&heldFirearm(s)?'（选择即确认目标在第一射程增量内）':''),...kind==='combination'?{}:{maps:strikeAttackMaps(s)}})),
+   fists:fists.map(s=>({value:strikeKey(s),label:nativeStrikeChoiceLabel(s)})),
+    spells:spells.map(s=>({value:s.key,label:s.label,capacity:spellSwipeCapacity(s.spell),telekineticManeuver:kind==='strike'&&getSourceId(s.spell)===S.telekineticManeuver}))};
+  requireGM(message);
+  const result=chooseSetup?await chooseSetup(form):await setup.choose(actor,user,message,form);
+  requireGM(message);
+  const selected=validateSpellCombinationSetup(form,result);
+  if(!selected)return null;
+  const choice=spells.find(s=>s.key===result.spell);
+  if(kind==='swipe'&&spellSwipeCapacity(choice.spell)==='uncertain'&&!user.isGM){
+   const recipient=result.recipient==='both'?'两名命中者':form.targets.find(t=>t.value===result.recipient).label;
+   const text=choice.spell.system.target?.value??'未标明目标数量';
+   const decision=await select(actor,game.user,'法术横扫',`${choice.spell.name}（${text}）`,[{value:'confirm',label:`确认法术分配给${recipient}`},{value:'cancel',label:'取消本次活动'}]);
+   if(decision!=='confirm')return null;
   }
-  if(!eligibleSpell(selected))throw Error('所选法术不满足一或二动作及攻击或豁免要求。');
-  return {...choice,spell:selected};
+  const maneuver=kind==='strike'&&getSourceId(choice?.spell)===S.telekineticManeuver?telekineticManeuvers.find(option=>option.value===result.maneuver):null;
+  return {key:result.weapon,second:fists.find(s=>strikeKey(s)===result.fist),choice,maneuver,order:result.order,map:Number(result.map),
+   spellTarget:kind==='swipe'&&result.recipient!=='both'?result.recipient:null,
+   target:targets.find(t=>t.uuid===result.recipient),saveTargets:targets.filter(t=>result.saves?.includes(t.uuid))};
  }
  async function record(message,state,extra={}){
   requireGM(message);const scope=scopes.get(message),next={...own(message).spellCombinationUse,state,...extra};
   await message.update({[`flags.${MODULE_ID}.spellCombinationUse`]:next});
   if(scope){scope.assertLive({receipt:false});demand(equal(own(message).spellCombinationUse,next));scope.receipt=clone(next);}requireGM(message);
  }
- async function attack(actor,strike,target,map,message,index,kind,sequence,user,beforeRoll,origin){
+ async function attack(actor,strike,target,map,message,index,kind,sequence,user,beforeRoll,origin,onRequest){
   requireGM(message);
-  if(heldFirearm(strike)&&!game.modules.get('pf2e-ranged-combat')?.active)throw Error('火器组合活动需要启用 Ranged Combat 的原生弹药处理。');
+  if(heldFirearm(strike)&&!game.modules.get('pf2e-ranged-combat')?.active)throw new UserFacingError('火器组合活动需要启用 Ranged Combat 的弹药处理。');
   let created;
   if(!['combination','booming'].includes(kind)){
    const infused=actor.clone({items:[...clone(actor._source.items),{_id:globalThis.foundry?.utils?.randomID?.()??'ComboArcane00001',name:'Spellstrike infusion',type:'effect',system:{duration:{value:-1,unit:'unlimited'},rules:[{key:'AdjustStrike',mode:'add',property:'traits',value:'arcane',definition:[`item:id:${strike.item.id}`]},{key:'AdjustStrike',mode:'add',property:'weapon-traits',value:'magical',definition:[`item:id:${strike.item.id}`]}]}}]},{keepId:true});
@@ -208,28 +247,33 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
   // would otherwise hide the card this activity waits for. Sure Strike and
   // Blind-Fight exemptions skip the check entirely.
   const preflight=canPreflightFlatChecks(game,actor,strike.item)?{tokenUuid:origin.uuid,automaticFlatChecks:true}:{};
-  const nativeResult=await ownerOperations.run({actor,message,user},{type:'attack',weaponId:strike.item.id,altUsageType:strike.item.altUsageType??'',map,targetUuid:target.uuid,...preflight,options:[...options],transientItems:nativeTransientItems(strike,actor),flags:{spellCombinationAttack:{activityMessageId:message.id,index,kind}}},async()=>{
+  onRequest?.();
+  const nativeResult=await ownerOperations.run({actor,message,user},{type:'attack',weaponId:strike.item.id,altUsageType:strike.item.altUsageType??'',map,targetUuid:target.uuid,minimumPrivacy:privacy(message),...preflight,options:[...options],transientItems:nativeTransientItems(strike,actor),flags:{spellCombinationAttack:{activityMessageId:message.id,index,kind}}},async()=>{
   const check=await strike.variants[map].roll({target:target.object,options,event:skipEvent(game,'attack'),createMessage:false,callback:async(_roll,_outcome,raw)=>{
    requireGM(message);
    const data=raw.toObject();delete data._id;
    data.author=message.author?.id??message.user?.id??message.user;
    data.flags={...data.flags,'xdy-pf2e-workbench':{...data.flags?.['xdy-pf2e-workbench'],noAutoDamageRoll:true},[MODULE_ID]:{...data.flags?.[MODULE_ID],usageGenerated:true,spellCombinationAttack:{activityMessageId:message.id,index,kind}}};
+   Object.assign(data,privacy(message,data));
    created=await Message().create(data);
    requireGM(message);
   }});
   return !check&&!created?{status:'cancelled'}:created?{status:'rolled',messageId:created.id}:{status:'uncertain'};
   },beforeRoll);
   requireGM(message);
-  if(nativeResult.status==='cancelled')throw Object.assign(Error('本次原生攻击已取消。'),{nativeCancelled:true});
+  if(nativeResult.status==='cancelled')throw Object.assign(new UserFacingError('本次攻击已取消。'),{nativeCancelled:true});
   if(nativeResult.status==='flat-check-failed'){
    // The Strike was still attempted: its spell and charge are spent and
    // next-Strike effects are used, but nothing is rolled against the target.
+   const receipt=game.messages.get(nativeResult.messageId);
+   observeResultAudience(message,own(receipt).dualStrikeFlatCheck?.privacy??receipt);
    await beforeRoll?.();requireGM(message);
    sequence.recordFlatCheckFailure(frame);await frame.consume();requireGM(message);
    return {strike,target,map,message:null,outcome:'flat-check-failed',frame,activityMessage:message,user};
   }
   created=game.messages.get(nativeResult.messageId);
   if(!created)throw Error('组合活动的原生攻击未完成，已发生的攻击不会重试。');
+  observeResultAudience(message,created);
   frame.capture(created);
   await afterAttack(created);
   requireGM(message);
@@ -239,18 +283,19 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
   requireGM(message);
   return {strike,target,map,message:created,outcome,frame,activityMessage:message,user};
  }
- async function weaponDamage(attack){
+ async function weaponDamage(attack,{allowCancelled=false}={}){
   requireGM(attack.activityMessage);
   const {strike,target,map,message,outcome}=attack;if(!hit(outcome))return null;
   const {strike:damageStrike,options:sequenceOptions}=attack.frame.damage(strike);
   const options=new Set([`${MODULE_ID}:bear-attack:${message.id}`,...sequenceOptions]);
-  const nativeResult=await ownerOperations.run({actor:strike.item.actor,message:attack.activityMessage,user:attack.user},{type:'damage',weaponId:damageStrike.item.id,altUsageType:damageStrike.item.altUsageType??'',map,targetUuid:target.uuid,critical:outcome==='criticalSuccess',checkContext:clone(message.flags.pf2e.context),options:[...options],transientItems:nativeTransientItems(damageStrike,strike.item.actor)},async()=>{
+  const nativeResult=await ownerOperations.run({actor:strike.item.actor,message:attack.activityMessage,user:attack.user},{type:'damage',weaponId:damageStrike.item.id,altUsageType:damageStrike.item.altUsageType??'',map,targetUuid:target.uuid,minimumPrivacy:privacy(attack.activityMessage,message),critical:outcome==='criticalSuccess',checkContext:clone(message.flags.pf2e.context),options:[...options],transientItems:nativeTransientItems(damageStrike,strike.item.actor)},async()=>{
    const roll=await damageStrike[outcome==='criticalSuccess'?'critical':'damage']({target:target.object,checkContext:message.flags.pf2e.context,mapIncreases:map,options,event:skipEvent(game,'damage'),createMessage:false});return roll?{status:'rolled',nativeRoll:roll}:{status:'cancelled'};
   });
   requireGM(attack.activityMessage);
+  if(allowCancelled&&nativeResult.status==='cancelled')return null;
   if(nativeResult.status!=='rolled')throw Error('攻击已发生，但原生武器伤害尚未完成。');
   const result=damageFromResult(nativeResult);
-  damageContexts.set(result,{...clone(message.flags.pf2e.context),manualPrivacy:nativeResult.privacy,sourceType:'attack',domains:['damage','strike-damage'],options:[...attack.frame.damageOptions([...(message.flags.pf2e.context.options??[]),...strike.item.getRollOptions?.('item')??[],...strike.item.actor.getRollOptions?.(['damage','strike-damage'])??[],...options])]});
+  damageContexts.set(result,{...clone(message.flags.pf2e.context),...nativeResult.context,manualPrivacy:privacy(attack.activityMessage,message,nativeResult.privacy),sourceType:'attack',domains:nativeResult.context?.domains??['damage','strike-damage'],options:[...attack.frame.damageOptions([...(nativeResult.context?.options??[]),...(message.flags.pf2e.context.options??[]),...strike.item.getRollOptions?.('item')??[],...strike.item.actor.getRollOptions?.(['damage','strike-damage'])??[],...options])]});
   return result;
  }
  async function publishSpell({actor,user,message,choice,payment,targets,kind}){
@@ -259,8 +304,10 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
   requireGM(message);
   data.author=user.id;data.flags??={};data.flags[MODULE_ID]={...data.flags[MODULE_ID],...payment.flags,usageGenerated:true,usageInput:{...data.flags[MODULE_ID]?.usageInput,targetUuids:targets.map(t=>t.uuid)},spellCombination:{activityMessageId:message.id,kind}};
   data.flags.pf2e??={};data.flags.pf2e.origin={...data.flags.pf2e.origin,uuid:choice.spell.uuid,type:'spell',actor:actor.uuid,castRank:choice.rank};
+  Object.assign(data,privacy(message,data));
   const card=await Message().create(data);
   requireGM(message);
+  observeResultAudience(message,card);
   await nativeCasts.ensurePaid({actor,item:choice.spell,message:card,user});
   requireGM(message);
   return card;
@@ -270,123 +317,167 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
   const dc=spell.spellcasting?.statistic?.getChatData({item:spell})?.dc?.value;
   const adjust=getSourceId(spell)===S.disintegrate&&attack.outcome==='criticalSuccess';
   const marker=`${MODULE_ID}:spell-combination-save:${card.id}`;
+  const minimumPrivacy=privacy(card,attack.message,attack.activityMessage);
+  const source={spellMessageId:card.id,targetUuid:target.uuid,activityMessageId:attack.activityMessage.id};
   if(target.actor.type==='character'){
    if(typeof runTargetSave!=='function')throw Error('缺少目标角色的玩家豁免连接，尚未由GM代投。');
-   const result=await runTargetSave({sourceActor:spell.actor,sourceItem:spell,sourceMessage:card,target},{statistic:defense.statistic,action:'spell-combination-save',dc:{value:dc},traits:[...spell.system.traits.value],options:[...spell.getRollOptions?.('item')??[],...(defense.basic?['damaging-effect']:[]),marker],rank:spell.rank,overlayIds:[...spell.appliedOverlays?.values?.()??[]],minimumPrivacy:{blind:card.blind===true,whisper:[...card.whisper??[]]},...adjust?{adjustment:'one-degree-worse'}:{}});
-   requireGM(attack.activityMessage);if(result.status!=='rolled')throw Error('目标玩家的原生豁免已取消；既有攻击与支付保留。');
-   const check=result.check;await check.update({[`flags.${MODULE_ID}.usageGenerated`]:true,[`flags.${MODULE_ID}.spellCombinationSave`]:{spellMessageId:card.id,targetUuid:target.uuid,activityMessageId:attack.activityMessage.id}});requireGM(attack.activityMessage);
-   const outcome=check.flags?.pf2e?.context?.outcome;if(!['criticalFailure','failure','success','criticalSuccess'].includes(outcome))throw Error('原生豁免尚未完成，不会重复投骰。');return outcome;
+   const result=await runTargetSave({sourceActor:spell.actor,sourceItem:spell,sourceMessage:card,target},{statistic:defense.statistic,action:'spell-combination-save',dc:{value:dc},traits:[...spell.system.traits.value],options:[...spell.getRollOptions?.('item')??[],...(defense.basic?['damaging-effect']:[]),marker],rank:spell.rank,overlayIds:[...spell.appliedOverlays?.values?.()??[]],minimumPrivacy,...adjust?{adjustment:'one-degree-worse'}:{}});
+   requireGM(attack.activityMessage);if(result.status!=='rolled')throw new UserFacingError('目标玩家取消了豁免；已掷的攻击和已消耗的资源保留。');
+   const check=result.check;await check.update({[`flags.${MODULE_ID}.usageGenerated`]:true,[`flags.${MODULE_ID}.spellCombinationSave`]:source});requireGM(attack.activityMessage);
+   observeResultAudience(attack.activityMessage,check);
+   const outcome=check.flags?.pf2e?.context?.outcome;if(!['criticalFailure','failure','success','criticalSuccess'].includes(outcome))throw Error('原生豁免尚未完成，不会重复投骰。');return {outcome,check};
   }
   const roller=adjust?target.actor.clone({items:[...clone(target.actor._source.items),{_id:globalThis.foundry?.utils?.randomID?.()??'ComboSave0000001',name:spell.name,type:'effect',system:{duration:{value:-1,unit:'unlimited'},rules:[{key:'AdjustDegreeOfSuccess',selector:'saving-throw',predicate:[marker],adjustment:{all:'one-degree-worse'}}]}}]},{keepId:true}):target.actor;
   const statistic=roller.getStatistic(defense.statistic);if(!statistic?.check||!Number.isFinite(dc))throw Error('无法确定该法术的原生豁免与 DC。');
-  let outcome;
+  let outcome,check;
   const result=await statistic.check.roll({origin:spell.actor,item:spell,token:target,dc:{value:dc},extraRollOptions:[...spell.getRollOptions?.('item')??[],...(defense.basic?['damaging-effect']:[]),marker],skipDialog:false,event:null,createMessage:false,callback:async(_roll,result,raw)=>{
     requireGM(attack.activityMessage);
     outcome=result;const data=raw.toObject();delete data._id;
-    data.flags??={};data.flags[MODULE_ID]={...data.flags[MODULE_ID],usageGenerated:true,spellCombinationSave:{spellMessageId:card.id,targetUuid:target.uuid,activityMessageId:attack.activityMessage.id}};
-    await Message().create(data);
+    data.flags??={};data.flags[MODULE_ID]={...data.flags[MODULE_ID],usageGenerated:true,spellCombinationSave:source};
+    Object.assign(data,privacy(minimumPrivacy,data));
+    check=await Message().create(data);
     requireGM(attack.activityMessage);
    }});
   requireGM(attack.activityMessage);
   if(!result||!['criticalFailure','failure','success','criticalSuccess'].includes(outcome))throw Error('原生豁免尚未完成，不会重复投骰。');
-  return outcome;
+  observeResultAudience(attack.activityMessage,check);
+  return {outcome,check};
  }
- async function spellDamage(spell,target,outcome,{saveOutcome,shared,activityMessage,user}={}){
+ async function spellDamage(spell,target,outcome,{saveOutcome,shared,activityMessage,user,minimumPrivacy}={}){
   requireGM(activityMessage);
-  const native=shared?.native??await ownerOperations.run({actor:spell.actor,message:activityMessage,user},{type:'spell-damage',spellId:spell.id,rank:spell.rank,overlayIds:[...spell.appliedOverlays?.values?.()??[]],targetUuid:target.uuid},async()=>{
+  if(saveOutcome==='criticalSuccess'||Object.keys(spell.system.damage??{}).length===0)return null;
+  const native=shared?.native??await ownerOperations.run({actor:spell.actor,message:activityMessage,user},{type:'spell-damage',spellId:spell.id,rank:spell.rank,overlayIds:[...spell.appliedOverlays?.values?.()??[]],targetUuid:target.uuid,minimumPrivacy},async()=>{
    const data=await spell.getDamage({target,skipDialog:false,event:null});if(!data)return {status:'cancelled'};
    const roll=data.template.damage.roll;if(!roll)throw Error('该法术没有可识别的原生伤害骰。');
    return {status:'rolled',nativeRoll:await roll.evaluate(),context:data.context};
-  });if(native.status==='cancelled')return null;
+  });if(native.status!=='rolled')throw new UserFacingError('法术伤害未完成；请在施法卡上继续。');
   requireGM(activityMessage);
   let damage=shared?.roll??damageFromResult(native);if(shared){shared.native=native;shared.roll=damage;}
   requireGM(activityMessage);
   const multiplier=saveOutcome?{criticalSuccess:0,success:0.5,failure:1,criticalFailure:2}[saveOutcome]:outcome==='criticalSuccess'?2:1;
   if(multiplier===0)return null;
   if(multiplier!==1)damage=scaleSpellDamage(damage,multiplier,{critical:!saveOutcome&&outcome==='criticalSuccess'});
-  damageContexts.set(damage,{...native.context,manualPrivacy:native.privacy,options:[...native.context.options??[]],outcome:saveOutcome??outcome});
+  damageContexts.set(damage,{...native.context,manualPrivacy:privacy(minimumPrivacy,native.privacy),options:[...native.context.options??[]],outcome:saveOutcome??outcome});
   return damage;
  }
- async function damageCard({actor,message,target,parts,attacks,kind,volatileSpell=false}){
+ async function damageCard({actor,message,target,parts,attacks,saves=[],kind,volatileSpell=false}){
   requireGM(message);
   if(!parts.length)return;
+  const targetContext={actor:target.actor.uuid,token:target.uuid};
+  const proof={activityMessageId:message.id,kind,targetUuid:target.uuid,attacks:attacks.map(a=>({messageId:a.message.id,weaponUuid:a.strike.item.uuid,outcome:a.outcome})),saves,parts:parts.map(p=>({itemUuid:p.item.uuid,total:p.roll.total}))};
+  const audience=privacy(message,...attacks.map(a=>a.message),...saves.map(s=>game.messages.get(s.messageId)),...parts.map(p=>damageContexts.get(p.roll)?.manualPrivacy));
+  observeResultAudience(message,audience);
+  const merge=game.modules.get('pf2e-toolbelt')?.active&&game.toolbelt?.api?.betterChat?.mergeDamageMessages;
+  async function manualSettlement(){
+   const rows=parts.map(({item,roll})=>{
+    const instances=roll.instances?.map(i=>`${i.formula??''} ${i.type??''}（${i.persistent?'持续':i.total}）`).join(' + ');
+    return `<li>${escape(item.name)} · ${escape(instances||roll.total)}</li>`;
+   }).join('');
+   // This is one settlement. Separate apply buttons would apply IWR multiple times.
+   proof.manualParts=parts.map(({item,roll})=>({itemUuid:item.uuid,roll:roll.toJSON()}));
+   const gmIds=values(game.users).filter(u=>u.isGM).map(u=>u.id);
+   await Message().create({speaker:message.speaker,...audience,whisper:audience.whisper.length?audience.whisper:gmIds,
+    content:spellCombinationDamageHeading({game,target,kind})+`<p>伤害合并失败，请 GM 手算：按下列结果对目标算一次抗力、免疫和弱点后扣 HP，并处理持续伤害。不用重新施法或掷攻击。</p><ul>${rows}</ul>`,
+    flags:{[MODULE_ID]:{usageGenerated:true,spellCombinationDamage:proof}}});
+   requireGM(message);return 'manual';
+  }
+  if(parts.length>1&&typeof merge!=='function')return manualSettlement();
   const docs=[];
   for(const part of parts){
-   preserveDamagePartForMerge(part.roll);
-   const context=damageContexts.get(part.roll)??{options:part.item.getRollOptions?.('item')??[]};
-   const data=await part.roll.toMessage({speaker:message.speaker,flavor:escape(part.item.name),flags:{pf2e:{origin:{uuid:part.item.uuid,type:part.item.type,actor:actor.uuid},context:{type:'damage-roll',sourceType:context.sourceType??(part.item.type==='spell'&&part.item.system.defense?.save?'save':'attack'),outcome:context.outcome??'success',domains:context.domains??['damage'],options:[...context.options??[]],target:{actor:target.actor.uuid,token:target.uuid}}}}},{create:false});
+   if(parts.length>1)preserveDamagePartForMerge(part.roll);
+   const context=damageContexts.get(part.roll)??{};
+   const sourceType=context.sourceType??(part.item.type==='spell'&&part.item.system.defense?.save?'save':'attack');
+   const data=await part.roll.toMessage({speaker:message.speaker,flavor:escape(part.item.name),flags:{pf2e:{origin:{uuid:part.item.uuid,type:part.item.type,actor:actor.uuid},context:{type:'damage-roll',sourceType,outcome:context.outcome??'success',domains:context.domains??['damage'],options:[...context.options??part.item.getRollOptions?.('item')??[]],target:targetContext}}}},{create:false});
    requireGM(message);
    docs.push(new (Message())(typeof data.toObject==='function'?data.toObject():data));
   }
-  let combined=docs[0];for(const next of docs.slice(1)){requireGM(message);combined=await game.toolbelt.api.betterChat.mergeDamageMessages(combined,next,{updateMessages:false});requireGM(message);if(!combined)throw Error('原生伤害合并未完成。');}
-  if(docs.length>1)preserveMergedDamageBypass(combined.rolls[0],parts.map(part=>part.roll));
-  if(attacks.some(a=>a.outcome==='criticalSuccess'))combined.rolls[0].options.degreeOfSuccess=3;
-  const data=combined.toObject();delete data._id;Object.assign(data,mergeDamageMessagePrivacy(parts.map(part=>damageContexts.get(part.roll)?.manualPrivacy)));data.flags??={};data.flags.pf2e??={};
-  // Persist corrections to derived rolls: Foundry toObject() reads _source.
+  let combined=docs[0];
+  for(const next of docs.slice(1)){
+   try{combined=await game.toolbelt.api.betterChat.mergeDamageMessages(combined,next,{updateMessages:false});}
+   catch(error){requireGM(message);onError(error);return manualSettlement();}
+   requireGM(message);
+   if(!combined)return manualSettlement();
+  }
+  if(docs.length>1){
+   preserveMergedDamageBypass(combined.rolls[0],parts.map(part=>part.roll));
+   if(attacks.some(a=>a.outcome==='criticalSuccess'))combined.rolls[0].options.degreeOfSuccess=3;
+  }
+  const volatileProof=volatileSpell?prepareVolatileSparkDamage(combined.rolls[0],parts):null;
+  const data=combined.toObject();delete data._id;Object.assign(data,privacy(audience,...docs));data.flags??={};data.flags.pf2e??={};
   data.rolls=combined.rolls.map(roll=>roll.toJSON());
-  const markers=attacks.filter(a=>hit(a.outcome)).map(a=>`${MODULE_ID}:bear-attack:${a.message.id}`);
-  if(attacks.some(a=>a.outcome==='criticalSuccess'))markers.push('check:outcome:critical-success');
-  data.flags.pf2e.context={...data.flags.pf2e.context,type:'damage-roll',sourceType:'attack',outcome:'success',options:[...new Set([...(data.flags.pf2e.context?.options??[]),...parts.flatMap(p=>damageContexts.get(p.roll)?.options??p.item.getRollOptions?.('item')??[]),...markers])],target:{actor:target.actor.uuid,token:target.uuid}};
-  data.flags[MODULE_ID]={...data.flags[MODULE_ID],usageGenerated:true,spellCombinationDamage:{activityMessageId:message.id,kind,targetUuid:target.uuid,attacks:attacks.map(a=>({messageId:a.message.id,weaponUuid:a.strike.item.uuid,outcome:a.outcome})),parts:parts.map(p=>({itemUuid:p.item.uuid,total:p.roll.total}))}};
-  if(volatileSpell)data.flags[MODULE_ID].volatileSparkSpellDamage={activityMessageId:message.id,targetUuid:target.uuid,spellUuid:parts.find(p=>p.item.type==='spell')?.item.uuid,weaponUuid:attacks[0].strike.item.uuid,...volatileSparkDamageParts(parts)};
-  data.flavor=spellCombinationDamageHeading({game,target,kind})+(data.flavor??'');
-  const mixed=data.flags[MODULE_ID].volatileSparkSpellDamage?.mixedTypes??[];
-  if(mixed.length)data.flavor+=`<p>轰燃枪火：武器与法术共同造成 ${mixed.map(type=>escape(game.i18n?.localize(globalThis.CONFIG.PF2E.damageTypes[type]??type)??type)).join('、')} 伤害。该类型保留原生抗力，请 GM 核定法术部分的最低抗力并在原生调整栏修正；本卡仍只结算一次。</p>`;
-  await Message().create(withDamageMessageTarget(data,target.uuid));
-  requireGM(message);
+  data.flags[MODULE_ID]={...data.flags[MODULE_ID],usageGenerated:true,spellCombinationDamage:proof};
+  if(docs.length>1){
+   const markers=attacks.filter(a=>hit(a.outcome)).map(a=>`${MODULE_ID}:bear-attack:${a.message.id}`);
+   if(attacks.some(a=>a.outcome==='criticalSuccess'))markers.push('check:outcome:critical-success');
+   data.flags.pf2e.context={...data.flags.pf2e.context,type:'damage-roll',sourceType:'attack',outcome:'success',options:[...new Set([...(data.flags.pf2e.context?.options??[]),...parts.flatMap(p=>damageContexts.get(p.roll)?.options??p.item.getRollOptions?.('item')??[]),...markers])],target:targetContext};
+   data.flavor=spellCombinationDamageHeading({game,target,kind})+(data.flavor??'');
+  }
+  if(volatileProof)data.flags[MODULE_ID].volatileSparkSpellDamage={activityMessageId:message.id,targetUuid:target.uuid,spellUuid:parts.find(p=>p.item.type==='spell')?.item.uuid,weaponUuid:attacks[0].strike.item.uuid,...volatileProof};
+  if(volatileProof?.mixedParts.length){
+   const details=volatileProof.mixedParts.map(({type,weapon,spell})=>`${escape(game.i18n?.localize(globalThis.CONFIG.PF2E.damageTypes[type]??type)??type)}（武器 ${weapon}，法术 ${spell}）`).join('、');
+   data.flavor+=`<p>轰燃枪火：${details}。请 GM 核定法术部分的最低抗力，并在伤害调整栏修正；本卡只结算一次。</p>`;
+  }
+  const card=await Message().create(withDamageMessageTarget(data,target.uuid));requireGM(message);
+  return card;
  }
  async function boomingBlast({actor,item,message,user,captureTokens}){
-  const paidAtEntry=!!own(message).nativeCast;let charged=false;
-  if(!paidAtEntry&&!isActualUseMessage(message))throw Error('裂胆鸣爆需要从法术的实际施放入口执行。');
+  const nativeCast=own(message).nativeCast;let paid=false,charged=false,attackRequested=false;
+  function hasCastToReview(){
+   if(!nativeCast?.id||nativeCast.actorUuid!==actor.uuid||nativeCast.itemUuid!==item.uuid||nativeCast.userId!==user.id||nativeCast.activityMessageId)return false;
+   const receipt=own(actor).nativeCasts?.find(r=>r.id===nativeCast.id);
+   if(!receipt||receipt.actorUuid!==actor.uuid||receipt.itemUuid!==item.uuid||receipt.sourceId!==getSourceId(item)||receipt.userId!==user.id)return false;
+   if(receipt.activity||receipt.messageId&&receipt.messageId!==message.id||!['paid','used'].includes(receipt.state))return false;
+   return matchesNativeCastMessageInput(receipt,item,message);
+  }
+  const followUp=verifyRolls=>{
+   const charge=charged||rechargeRecorded(actor)?'法术打击已充能。':'法术打击充能待 GM 确认。';
+   const steps=verifyRolls?'先看已有的枪击、伤害和范围意志豁免，只补做还没做的步骤。':'手动进行一次枪击，命中时结算伤害，再让范围内选定的敌人进行意志豁免。';
+   return `聚能点已用掉，${charge}不用重新施法，${steps}`;
+  };
+  if(!nativeCast&&!isActualUseMessage(message))throw new UserFacingError('裂胆鸣爆需要从法术的实际施放入口执行。');
   const chargeConflux=async()=>{
    if(charged)return;
-   requireGM(message);await nativeCasts.ensurePaid({actor,item,message,user});requireGM(message);
-   await actor.update({[`flags.${MODULE_ID}.spellstrike`]:{charged:true,messageId:message.id}});requireGM(message);
-   demand(own(actor).spellstrike?.charged===true&&own(actor).spellstrike.messageId===message.id);charged=true;
+   requireGM(message);await nativeCasts.ensurePaid({actor,item,message,user});paid=true;requireGM(message);
+   await recharge(actor);requireGM(message);
+   demand(rechargeRecorded(actor),rechargeLost);charged=true;
   };
   const cancelled=async()=>{
    if(own(message).spellCombinationUse)await record(message,'cancelled');
-   return {status:'cancelled',result:charged?'原生施法已支付并为法术打击充能；后续枪击已取消，未完成的伤害与范围豁免请手工处理。':'原生火器打击已取消，未追加支付或充能。'};
+   return {status:'cancelled',result:paid?followUp(false):'火器打击已取消，没有再消耗资源或充能。'};
   };
   // A native Cast has already paid before publishing this card. Its conflux
   // recharge survives closing the follow-up Strike window.
-  if(paidAtEntry){await record(message,'started',{kind:'booming'});await chargeConflux();}
-  const targets=await resolveMessageTargets(message,{game,fromUuid});requireGM(message);
-  if(!targets.length||targets.some(t=>!t.object||!t.actor))throw Error('请选择枪击目标及要进行 Will 豁免的敌人。');
-  captureTokens(targets);
-  const origin=await sourceToken(actor,message,targets[0]);captureTokens([origin]);
-  for(const target of targets)requireSceneTarget(actor,origin,target);
-  const available=strikes(actor).filter(heldFirearm),key=await select(actor,user,'裂胆鸣爆：选择已装填火器',available.map(s=>({value:strikeKey(s),label:nativeStrikeChoiceLabel(s)})));
-  if(key===null)return cancelled();
-  const targetKey=await select(actor,user,'裂胆鸣爆：选择枪击目标',spellCombinationTargetChoices({game,targets,user}));
-  if(targetKey===null)return cancelled();
-  const saveTargets=[];
-  for(const target of targets){
-   const label=spellCombinationTargetChoices({game,targets:[target],user})[0].label;
-   const choice=await select(actor,user,`裂胆鸣爆：${label} 是否为你周围 20 尺内的敌人？`,[{value:'save',label:'确认，进行 Will 豁免'},{value:'omit',label:'仅作为枪击目标，不进行范围豁免'}]);
-   if(choice===null)return cancelled();
-   if(choice==='save')saveTargets.push(target);
-  }
-  const tier=await select(actor,user,'当前多重攻击惩罚档位',[{value:'0',label:'MAP 0'},{value:'1',label:'MAP 1'},{value:'2',label:'MAP 2'}]);
-  if(tier===null)return cancelled();
-  const selected=strikes(actor).find(s=>strikeKey(s)===key);
-  if(!heldFirearm(selected))throw Error('所选火器已不再持用。');
-  const target=targets.find(t=>t.uuid===targetKey);
-  await record(message,'started',{kind:'booming',weaponUuid:selected.item.uuid});
   try{
-   const result=await attack(actor,selected,target,Number(tier),message,0,'booming',createAttackSequence({actor}),user,chargeConflux,origin);
+   if(nativeCast){await record(message,'started',{kind:'booming'});await chargeConflux();}
+   const targets=await resolveMessageTargets(message,{game,fromUuid});requireGM(message);
+   if(!targets.length||targets.some(t=>!t.object||!t.actor))throw new UserFacingError(charged?'施法卡缺少可用的场景目标。':'请选择枪击目标及要进行意志豁免的敌人。');
+   captureTokens(targets);
+   const origin=await sourceToken(actor,message,targets[0]);captureTokens([origin]);
+   for(const target of targets)requireSceneTarget(actor,origin,target);
+   const selection=await prepare({actor,user,message,kind:'booming',available:strikes(actor).filter(heldFirearm),targets});
+   if(!selection)return cancelled();
+   const {key,target,saveTargets,map}=selection;
+   const selected=strikes(actor).find(s=>strikeKey(s)===key);
+   if(!selected||!heldFirearm(selected))throw new UserFacingError('所选火器已不再持用。');
+   await record(message,'started',{kind:'booming',weaponUuid:selected.item.uuid});
+   const result=await attack(actor,selected,target,map,message,0,'booming',createAttackSequence({actor}),user,chargeConflux,origin,()=>{attackRequested=true});
    const damage=await weaponDamage(result);
    if(damage)await damageCard({actor,message,target,parts:[{roll:damage,item:selected.item}],attacks:[result],kind:'booming'});
    for(const recipient of saveTargets){
-    const outcome=await save(item,recipient,result,message,{statistic:'will',basic:false});requireGM(message);
+    const {outcome}=await save(item,recipient,result,message,{statistic:'will',basic:false});requireGM(message);
     const value=outcome==='criticalFailure'?2:outcome==='failure'?1:0;
     if(value>(recipient.actor.getCondition('frightened')?.value??0)&&!recipient.actor.isImmuneTo?.(item))await recipient.actor.increaseCondition('frightened',{value,max:value});
     requireGM(message);
    }
-   await record(message,'done');return `裂胆鸣爆已完成${result.outcome==='flat-check-failed'?'火器打击（平检未通过，未进行攻击掷骰）':'火器打击'}、所选敌人的 Will 豁免与惊惧；法术打击已充能。`;
+   await record(message,'done');
+   if(scopes.get(message).privateSummary)return privateSummary+'法术打击已充能。';
+   return `裂胆鸣爆已完成${result.outcome==='flat-check-failed'?'火器打击（平检未通过，未进行攻击掷骰）':'火器打击'}、所选敌人的意志豁免与惊惧；法术打击已充能。`;
   }catch(error){
    if(error.nativeCancelled)return cancelled();
-   if(isActiveGM(game))await record(message,'error',{error:String(error.message??error)});throw error;
+   const guidance=paid?followUp(attackRequested):hasCastToReview()?'请沿用这次施法，由 GM 先核对聚能点、法术打击充能、已有枪击和范围意志豁免记录，再补齐确认尚未进行的步骤。':null;
+   const failure=guidance?new Error(`${error.message??error} ${guidance}`,{cause:error}):error;
+   if(isActiveGM(game)&&own(message).spellCombinationUse)await record(message,'error',{error:String(failure.message??failure)}).catch(onError);
+   throw failure;
   }
  }
  async function executeUsage({actor,item,message,user,action}){
@@ -399,17 +490,17 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
    try{
    const prior=own(message).spellCombinationUse;
    if(prior?.state==='done')return '本次组合活动已经结算。';
-   if(prior)throw Error('本次组合活动已开始但未完成；为避免重复消耗与攻击，不会自动重试。');
+   if(prior)throw new UserFacingError('本次组合活动已开始但未完成；为避免重复消耗与攻击，不会自动重试。');
    const kind=action.split(':')[1];
    if(kind==='reload'){
-    const available=strikes(actor).filter(heldFirearm),key=await select(actor,user,'填弹奔涌：选择要装填的火器',available.map(s=>({value:strikeKey(s),label:nativeStrikeChoiceLabel(s)})));
+    const available=strikes(actor).filter(heldFirearm),key=await select(actor,user,'填弹奔涌','选择要装填的火器',available.map(s=>({value:strikeKey(s),label:nativeStrikeChoiceLabel(s)})));
     if(key===null)return {status:'cancelled',result:'已取消。'};
     const selected=available.find(s=>strikeKey(s)===key);
     await record(message,'reloading',{kind,userId:user.id,weaponId:selected.item.id});
     try{
      const result=await reloading.run({actor,item,message,user,weaponId:selected.item.id,assertLive:scope.assertLive});requireGM(message);
      await record(message,result.status==='cancelled'?'cancelled':'done');
-     return result.status==='cancelled'?{status:'cancelled',result:'已取消装填，未追加奥术奔涌效果。'}:'已完成一次原生装填并进入奥术奔涌；法术打击充能不变。';
+     return result.status==='cancelled'?{status:'cancelled',result:'已取消装填，未追加奥术奔涌效果。'}:'已装填一次并进入奥术奔涌；法术打击充能不变。';
     }catch(error){if(isActiveGM(game))await record(message,'error',{error:String(error.message??error)});throw error;}
    }
    if(kind==='conflux'&&booming(item))return await boomingBlast({actor,item,message,user,captureTokens});
@@ -417,42 +508,32 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
     await record(message,'started',{kind});
     if(kind==='conflux'){requireGM(message);await nativeCasts.ensurePaid({actor,item,message,user});requireGM(message);}
     requireGM(message);
-    await actor.update({[`flags.${MODULE_ID}.spellstrike`]:{charged:true,messageId:message.id}});requireGM(message);demand(own(actor).spellstrike?.charged===true&&own(actor).spellstrike.messageId===message.id);await record(message,'done');return '法术打击已充能。';
+    await recharge(actor);requireGM(message);demand(rechargeRecorded(actor),rechargeLost);await record(message,'done');return '法术打击已充能。';
    }
-   if(!game.modules.get('pf2e-toolbelt')?.active||typeof game.toolbelt?.api?.betterChat?.mergeDamageMessages!=='function')throw Error('需要已启用的 Toolbelt 原生伤害合并接口，尚未攻击。');
-   if(kind!=='combination'&&spentThisEncounter(actor))throw Error('法术打击尚未充能；请使用充能动作或施放汇聚法术。');
+   if(kind!=='combination'&&isSpent(actor,game))throw new UserFacingError('法术打击尚未充能；请使用充能动作或施放汇聚法术。');
    const targets=await resolveMessageTargets(message,{game,fromUuid});
    requireGM(message);captureTokens(targets);
-   if(targets.length!==(kind==='swipe'?2:1)||targets.some(t=>!t.object||!t.actor))throw Error(`请选定${kind==='swipe'?'两个相邻的':'一个'}场景目标。`);
+   if(targets.length!==(kind==='swipe'?2:1)||targets.some(t=>!t.object||!t.actor))throw new UserFacingError(`请选定${kind==='swipe'?'两个相邻的':'一个'}场景目标。`);
    const origin=await sourceToken(actor,message,targets[0]),available=strikes(actor).filter(kind==='combination'?allowedCombinationWeapon:s=>allowedStrike(actor,s,kind));
    captureTokens([origin]);
-   const key=await select(actor,user,volatile(actor)&&kind==='strike'?'选择武器或无武装攻击':'选择近战武器或无武装攻击',available.map(s=>({value:strikeKey(s),label:nativeStrikeChoiceLabel(s)})));if(key===null)return {status:'cancelled',result:'已取消。'};
-   const selected=available.find(s=>strikeKey(s)===key);let second=null;
-   if(heldFirearm(selected)){
-    const confirmation=await select(actor,user,'确认目标位于火器第一射程增量内',[{value:'confirm',label:'确认在第一射程增量内'},{value:'cancel',label:'取消本次法术打击'}]);
-    if(confirmation!=='confirm')return {status:'cancelled',result:'已取消，未支付法术或消耗充能。'};
-   }
-   if(kind==='combination'){
-    const fists=strikes(actor).filter(fist),fistKey=await select(actor,user,'选择拳头攻击',fists.map(s=>({value:strikeKey(s),label:nativeStrikeChoiceLabel(s)})));if(fistKey===null)return {status:'cancelled',result:'已取消。'};second=fists.find(s=>strikeKey(s)===fistKey);
-   }
    for(const target of targets)requireSceneTarget(actor,origin,target);
-   const choice=kind==='combination'?null:await chooseSpell(actor,user);if(kind!=='combination'&&!choice)return {status:'cancelled',result:'已取消。'};
-   let spellTarget=null;
-   if(kind==='swipe'&&!canAffectSeveral(choice.spell)){spellTarget=await select(actor,user,'选择承受法术的目标',spellCombinationTargetChoices({game,targets,user}));if(spellTarget===null)return {status:'cancelled',result:'已取消。'};}
-   const tier=await select(actor,user,'当前多重攻击惩罚档位',[{value:'0',label:'本回合尚未攻击（MAP 0）'},{value:'1',label:'已攻击一次（MAP 1）'},{value:'2',label:'已攻击两次或更多（MAP 2）'}]);if(tier===null)return {status:'cancelled',result:'已取消。'};
-   const order=kind==='combination'?await select(actor,user,'神威连击：攻击顺序',[{value:'weapon',label:'先武器，后拳头'},{value:'fist',label:'先拳头，后武器'}]):null;
-   if(kind==='combination'&&order===null)return {status:'cancelled',result:'已取消。'};
-   const map=Number(tier);let payment;
+   const selection=await prepare({actor,user,message,kind,available,targets});
+   if(!selection)return {status:'cancelled',result:'已取消，法术和充能都没有消耗。'};
+   const {key,second,choice,maneuver,spellTarget,map,order}=selection;
+   const privateManeuver=()=>maneuver&&(scope.privateSummary||message.blind||game.pf2e?.settings?.metagame?.results===false);
+   let payment;
    scope.assertLive();
    // Recheck equipped state and recipient identity after normal player choices.
    const current=strikes(actor).find(s=>strikeKey(s)===key);
-   if(!current||!(kind==='combination'?allowedCombinationWeapon(current):allowedStrike(actor,current,kind)))throw Error('所选武器的持用状态已改变，尚未攻击。');
+   if(!current||!(kind==='combination'?allowedCombinationWeapon(current):allowedStrike(actor,current,kind)))throw new UserFacingError('所选武器的持用状态已改变，尚未攻击。');
    for(const target of targets)requireSceneTarget(actor,origin,target);
-   await record(message,'started',{kind,weaponUuid:current.item.uuid,spellUuid:choice?.spell.uuid??null});
+   await record(message,'started',{kind,weaponUuid:current.item.uuid,spellUuid:choice?.spell.uuid??null,...(maneuver?{maneuver:maneuver.value}:{})});
    const commitAttack=choice?async()=>{
     scope.assertLive();for(const target of targets)requireSceneTarget(actor,origin,target);
+    if(payment)return;
     payment=await nativeCasts.payForActivity({actor,item:choice.spell,message,user,rank:choice.rank,slotId:choice.slotId});requireGM(message);
-    await actor.update({[`flags.${MODULE_ID}.spellstrike`]:{charged:false,messageId:message.id,combatId:[...encounterIds(actor)][0]??null}},{render:false});requireGM(message);demand(own(actor).spellstrike?.charged===false&&own(actor).spellstrike.messageId===message.id);
+    const combatId=[...encounterIds(actor,game)][0]??null;
+    await spend(actor,{messageId:message.id,combatId,img:spellstrike(actor)?.img});requireGM(message);demand(spendRecorded(actor,game,combatId),'法术打击的已用效果未保存；既有消耗与攻击不会重试。');
    }:undefined;
    try{
     requireGM(message);
@@ -461,46 +542,70 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
      for(const [index,selected]of (order==='fist'?[second,current]:[current,second]).entries()){
       requireGM(message);
       const strike=strikes(actor).find(s=>strikeKey(s)===strikeKey(selected));
-      if(!strike||!(fist(strike)||allowedCombinationWeapon(strike)))throw Error('连击的下一把武器已不可用。');
+      if(!strike||!(fist(strike)||allowedCombinationWeapon(strike)))throw new UserFacingError('连击的下一把武器已不可用。');
       requireSceneTarget(actor,origin,targets[0]);attacks.push(await attack(actor,strike,targets[0],Math.min(map+index,2),message,index,kind,sequence,user,undefined,origin));
      }
     }else for(const [index,target]of targets.entries()){requireGM(message);requireSceneTarget(actor,origin,target);attacks.push(await attack(actor,current,target,map,message,index,kind,sequence,user,index===0?commitAttack:undefined,origin));}
     // A failed flat check leaves the target unaffected, even by a save spell.
     const receivesSpell=attack=>choice&&!!attack.message&&(!spellTarget||attack.target.uuid===spellTarget)&&(kind==='swipe'&&!spellTarget?hit(attack.outcome):choice.spell.isAttack||choice.spell.system.traits.value.includes('attack')?hit(attack.outcome):attack.outcome!=='criticalFailure');
-    const eligible=attacks.filter(receivesSpell),spellCard=choice?await publishSpell({actor,user,message,choice,payment,targets:spellTarget?targets.filter(target=>target.uuid===spellTarget):targets,kind}):null;
+    const spellCard=choice?await publishSpell({actor,user,message,choice,payment,targets:spellTarget?targets.filter(target=>target.uuid===spellTarget):targets,kind}):null;
     const sharedSpellDamage=choice?.spell.system.defense?.save&&!choice.spell.isAttack&&!choice.spell.system.traits.value.includes('attack')?{}:null;
+    let manual=false,maneuverDamage=null;
     for(const target of targets){
      requireGM(message);
-     const forTarget=attacks.filter(a=>a.target.uuid===target.uuid),parts=[];
-     for(const a of forTarget){const damage=await weaponDamage(a);if(damage)parts.push({roll:damage,item:a.strike.item});}
+     const forTarget=attacks.filter(a=>a.target.uuid===target.uuid),parts=[],saves=[];
+     for(const a of forTarget){const damage=await weaponDamage(a,{allowCancelled:!!maneuver});if(damage)parts.push({roll:damage,item:a.strike.item});}
      const spellAttack=forTarget.find(receivesSpell);
      if(spellAttack){
       const spell=choice.spell,defense=spell.system.defense?.save;
-      const outcome=defense?await save(spell,target,spellAttack,spellCard):null;
-      const damage=await spellDamage(spell,target,spellAttack.outcome,{saveOutcome:defense?.basic?outcome:null,shared:sharedSpellDamage,activityMessage:message,user});if(damage)parts.push({roll:damage,item:spell});
-      const extra=spellAttack.outcome==='criticalSuccess'&&!defense?criticalSpellPersistentFormula(spell):null;
+      const saved=defense?await save(spell,target,spellAttack,spellCard):null;
+      if(saved)saves.push({messageId:saved.check.id,spellMessageId:spellCard.id,targetUuid:target.uuid,outcome:saved.outcome});
+      const minimumPrivacy=privacy(message,spellCard,spellAttack.message,saved?.check);
+      const damage=await spellDamage(spell,target,spellAttack.outcome,{saveOutcome:defense?.basic?saved.outcome:null,shared:sharedSpellDamage,activityMessage:message,user,minimumPrivacy});if(damage)parts.push({roll:damage,item:spell});
+      const extra=spellAttack.outcome==='criticalSuccess'&&!defense?criticalSpellPersistentFormula(spell,damage):null;
       if(extra&&damage){
-       requireGM(message);const result=await ownerOperations.run({actor,message,user},{type:'formula-damage',itemUuid:item.uuid,tokenUuid:origin.uuid,formula:extra});requireGM(message);
-       if(result.status!=='rolled')throw Error('法术的额外持续伤害投骰已取消；既有攻击、伤害与支付保留，不能自动重投。');
-       const roll=result.roll;damageContexts.set(roll,{...damageContexts.get(damage),manualPrivacy:result.privacy});parts.push({roll,item:spell});
+       requireGM(message);const result=await ownerOperations.run({actor,message,user},{type:'formula-damage',itemUuid:item.uuid,tokenUuid:origin.uuid,formula:extra,minimumPrivacy});requireGM(message);
+       if(result.status!=='rolled')throw new UserFacingError('法术的额外持续伤害掷骰已取消；已掷的攻击、伤害和已消耗的资源保留，不会自动重骰。');
+       const roll=result.roll;damageContexts.set(roll,{...damageContexts.get(damage),manualPrivacy:privacy(minimumPrivacy,result.privacy)});parts.push({roll,item:spell});
       }
      }
-     await damageCard({actor,message,target,parts,attacks:forTarget.filter(a=>a.message),kind,volatileSpell:kind==='strike'&&volatile(actor)&&heldFirearm(current)&&current.item.system.traits.value.includes('concussive')&&parts.some(p=>p.item.type==='spell')});
+     const settlement=await damageCard({actor,message,target,parts,attacks:forTarget.filter(a=>a.message),saves,kind,volatileSpell:kind==='strike'&&volatile(actor)&&heldFirearm(current)&&current.item.system.traits.value.includes('concussive')&&parts.some(p=>p.item.type==='spell')});
+     if(settlement==='manual')manual=true;
+     else if(maneuver&&settlement){maneuverDamage=settlement;observeResultAudience(message,settlement);}
     }
     requireGM(message);
+    if(maneuver){
+     const paid=`念动战技（${maneuver.label}）。`+spellPaymentDescription(choice.spell,payment.receipt)+'法术打击充能已消耗。';
+     const privateResult=!!privateManeuver();
+     await record(message,'done',{maneuverPayment:paid,maneuverPrivate:privateResult});
+     const attack=attacks[0],subject=maneuverTarget(game,attack.target);
+     const keptId=own(message).activityResultChecks?.[attack.message?.id],kept=keptId&&game.messages.get(keptId);
+     if(kept){
+      const result=keptManeuverResult({subject,maneuver,outcome:kept.flags.pf2e.context.outcome,previousOutcome:attack.outcome,
+       privateResult:privateResult||restrictedResult(message,kept),hasOldDamage:!!maneuverDamage});
+      return {status:'waiting',result:paid+result};
+     }
+     if(privateResult)return {status:'waiting',result:paid+privateSummary};
+     const result=paid+maneuverResult({subject,maneuver,outcome:attack.outcome,hasWeaponDamage:!!maneuverDamage});
+     return {status:['failure','flat-check-failed'].includes(attack.outcome)?'done':'waiting',result};
+    }
     await record(message,'done');
+    if(scope.privateSummary)return privateSummary;
+    if(manual)return '攻击已完成，需手工合算的目标已记录各项伤害，请 GM 对每个目标应用一次。';
     const flatFailures=attacks.filter(a=>a.outcome==='flat-check-failed').length;
-    if(flatFailures)return `${flatFailures===attacks.length?'平检未通过':`有 ${flatFailures} 次平检未通过`}，该击没有攻击或伤害掷骰${choice?'；法术已支付、法术打击充能已消耗':''}。${flatFailures<attacks.length?'其余攻击已按原生伤害卡结算。':''}`;
-    return '已完成攻击、法术支付与合并伤害；每个目标按原生伤害卡应用一次。';
+    if(flatFailures)return `${flatFailures===attacks.length?'平检未通过':`有 ${flatFailures} 次平检未通过`}，该击没有攻击或伤害掷骰${choice?'；法术和法术打击充能已消耗':''}。${flatFailures<attacks.length?'其余攻击已按各自的伤害卡结算。':''}`;
+    return '活动已结算。每名目标按自己的伤害卡应用一次。'+(choice&&getSourceId(choice.spell)===S.disintegrate?'若强韧豁免重骰了，先撤销该目标已应用的旧伤害，再在施法卡上重新结算法术伤害，不用重新施法。':'');
    }catch(error){
     if(error.nativeCancelled&&isActiveGM(game)){
      if(payment&&!values(game.messages).some(card=>own(card).spellCombination?.activityMessageId===message.id))await publishSpell({actor,user,message,choice,payment,targets:spellTarget?targets.filter(target=>target.uuid===spellTarget):targets,kind});
      await record(message,'cancelled',{error:undefined});
+     if(scope.privateSummary)return {status:'cancelled',result:privateSummary+(payment?'本次法术和充能已消耗。':'')};
      const rolled=values(game.messages).some(card=>own(card).spellCombinationAttack?.activityMessageId===message.id);
      // A failed flat check already paid without any attack card.
-     return {status:'cancelled',result:rolled?'后续攻击已取消；已经投出的攻击和本次支付保留，可沿原生攻击卡处理。':payment?'后续攻击已取消；平检未通过的那一击已支付法术并消耗法术打击充能。':'本次攻击已取消，未支付法术或消耗充能。'};
+     return {status:'cancelled',result:rolled?'后续攻击已取消；已掷的攻击和已消耗的资源保留，可在打击卡上继续处理。':payment?'后续攻击已取消；平检未通过的那一击已消耗法术和法术打击充能。':'本次攻击已取消，法术和充能都没有消耗。'};
     }
-    if(isActiveGM(game))await record(message,'error',{error:String(error.message??error)});throw error;
+    const failure=privateManeuver()?new UserFacingError('请由能看到这次掷骰的人查看结果后继续。',{cause:error}):error;
+    if(isActiveGM(game))await record(message,'error',{error:String(failure.message??failure)});throw failure;
    }
    }finally{scopes.delete(actor);scopes.delete(message);}
   });
@@ -515,15 +620,17 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
   }
  }
  function register({Hooks,libWrapper,socket}){
+  setup.register(socket);
   ownerOperations.register({Hooks,socket});
   if(volatileSparkEnabled)reloading.register({socket});
   const unregister=nativeCasts.register({libWrapper,socket});
   const id=Hooks.on('pf2e.restForTheNight',actor=>{
    if(!actor?.testUserPermission(game.user,'OWNER')||!hasSpellstrike(actor))return;
    const startedAsGM=isActiveGM(game);
-   queue.run(actor.uuid,()=>{if(startedAsGM)requireGM();if(!hasSpellstrike(actor))return;return actor.update({[`flags.${MODULE_ID}.spellstrike`]:{charged:true}})}).catch(onError);
+   queue.run(actor.uuid,()=>{if(startedAsGM)requireGM();if(!hasSpellstrike(actor))return;return recharge(actor)}).catch(onError);
   });
-  return()=>{Hooks.off('pf2e.restForTheNight',id);unregister();};
+  const ended=Hooks.on('deleteCombat',combat=>{if(isActiveGM(game))clearEndedEncounter(combat,game).catch(onError)});
+  return()=>{Hooks.off('pf2e.restForTheNight',id);Hooks.off('deleteCombat',ended);unregister();};
  }
  return {resolveAction,requiresActualUse,captureUsage,executeUsage,maintain,register,applyDamage:(actor,params,next)=>volatileSparkEnabled?volatileDamage.applyDamage(actor,params,next):next(params)};
 }

@@ -10,10 +10,10 @@ const unraised={not:'self:shield:raised'};
 export function defensiveAdvanceStartupCompatibility({game,rules}){
  const module=game.modules?.get('patreon-v3'),group=rules?.[GROUP];
  const unavailable=reason=>Object.freeze({status:'unavailable',reason});
- if(module?.active!==true)return unavailable('需要启用 Patreon；请使用手工后续流程。');
+ if(module?.active!==true)return Object.freeze({status:'native',reason:'列盾突进使用 PF2e 的举盾效果。'});
  if(group?.isActive!==true||group.uuid!==GROUP||group.source?.length!==1||group.source[0]!==DEFENSIVE_ADVANCE_SOURCE)return unavailable('列盾突进准确上游规则未启用或来源不匹配。');
  const candidates=(group.baseRules??[]).filter(r=>r.target==='SelfEffect'&&r.value===RAISED_SHIELD_SOURCE);
- if(candidates.length!==1||candidates[0].type!=='base'||candidates[0].triggerType!=='postInfo'||!Array.isArray(candidates[0].predicate)||!candidates[0].predicate.includes('origin:item:defensive-advance'))return unavailable('无法唯一确认原生举盾执行器。');
+ if(candidates.length!==1||candidates[0].type!=='base'||candidates[0].triggerType!=='postInfo'||!Array.isArray(candidates[0].predicate)||!candidates[0].predicate.includes('origin:item:defensive-advance'))return unavailable('无法确定 PF2e 举盾由哪条规则执行。');
  const predicate=candidates[0].predicate;
  const ready=predicate.includes(USE_ACTION_OPTION)&&predicate.some(p=>JSON.stringify(p)===JSON.stringify(unraised));
  return Object.freeze({status:ready?'ready':'requires-reload',reason:ready?null:'本客户端启动时尚未编译真实Use举盾门禁；保存修复后请整页刷新。'});

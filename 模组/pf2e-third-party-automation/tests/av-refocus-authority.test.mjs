@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import {registerAvRefocusEvents} from '../scripts/av-refocus-events.mjs';
 import {WAVE_SOURCE} from '../scripts/av-wave-repair.mjs';
 import {MODULE_ID as ID} from '../scripts/rules.mjs';
-import {createRefocusAdapter} from '../scripts/exploration/refocus.mjs';
 
 function fixture(t,{at,change,repair=false,notify=false,synthetic=false,note=false}={}){
  const calls=[],errors=[],hooks=new Map(),gm={id:'gm',isGM:true,active:true},nextGM={id:'next',isGM:true,active:true},user={id:'owner',active:true};
@@ -57,27 +56,6 @@ test('losing actor ownership while awaiting a native note prevents the subscribe
 
 test('losing GM authority during a subscriber preserves claimed evidence without a done write',async t=>{
  const f=fixture(t,{at:'subscriber',change:'gm',notify:true});await f.execute();assert.equal(f.calls.filter(c=>c.point==='subscriber').length,1);assert.equal(f.actor.flags[ID].refocusEvents[0].state,'claimed');assert.equal(f.errors.length,1);
-});
-
-test('an ordinary exploration Refocus keeps its admitted subscriber after the native scope completes',async t=>{
- const gm={id:'gm',isGM:true,active:true},users=new Map([[gm.id,gm]]);users.activeGM=gm;
- const actor={id:'pc',uuid:'Actor.pc',type:'character',items:new Map(),flags:{},system:{resources:{focus:{value:0,max:1}}},testUserPermission:()=>true,hasCondition:()=>false};
- const token={id:'token',uuid:'Scene.scene.Token.token',actor},scene={id:'scene',tokens:new Map([[token.id,token]])};
- const game={user:gm,users,actors:new Map([[actor.id,actor]]),scenes:new Map([[scene.id,scene]]),time:{worldTime:600},PF2eWorkbench:{}};
- const hooks=new Map(),errors=[],observations=[],Hooks={on:(name,fn)=>{hooks.set(name,fn);return fn},off:name=>hooks.delete(name)};
- actor.update=async changes=>{for(const [path,value]of Object.entries(changes)){const parts=path.split('.');let target=actor;for(const part of parts.slice(0,-1))target=target[part]??={};target[parts.at(-1)]=structuredClone(value)}return actor};
- const activity={id:'ordinary-native',actorUUID:actor.uuid,startedAt:0,endsAt:600,options:{}},ctx={validate(){}};
- const adapter=createRefocusAdapter({game,canvas:{tokens:{controlled:[{actor,document:token}]}},fromUuid:async()=>actor,ownerOperations:{isActivityContext:c=>c===ctx}});
- const off=registerAvRefocusEvents({game,Hooks,actorMatchers:[a=>!!adapter.getCurrent(a)],onRefocus:async event=>{observations.push(event.proof.nonce);adapter.capture(event)},onError:e=>errors.push(String(e))});t.after(off);
- let observer;
- game.PF2eWorkbench.refocus=async()=>{
-  const proof={nonce:activity.id,actorUuid:actor.uuid,itemUuid:null,userId:gm.id,before:0,after:1,tokenUuid:token.uuid,startedAt:0},changes={'system.resources.focus.value':1,[`flags.${ID}.avRefocusIntent`]:proof};
-  await actor.update(changes);
-  // Foundry emits updateActor without awaiting asynchronous subscribers.
-  observer=hooks.get('updateActor')(actor,changes,{[ID]:{refocusReceipt:proof}},gm.id);return actor;
- };
- const receipt=await adapter.complete(activity,ctx);await observer;
- assert.equal(receipt.id,activity.id);assert.equal(adapter.getCurrent(actor),null);assert.deepEqual(errors,[]);assert.deepEqual(observations,[activity.id]);assert.equal(actor.flags[ID].refocusEvents[0].state,'done');
 });
 
 test('unrelated actor updates never enter a private Refocus admission matcher',t=>{

@@ -2,8 +2,9 @@ import {MODULE_ID} from './rules.mjs';
 import {SerialActions,requireOwner} from './runtime.mjs';
 import {getSourceId,isActiveGM,resolveMessageTargets} from './native-context.mjs';
 import {getNativeCastEvents} from './amp-cast-events.mjs';
-import {createDirtyMaintenance,isUnrelatedMaintenanceUpdate,COSMETIC_UPDATE_FIELDS} from './maintenance-events.mjs';
+import {createDirtyMaintenance,createInventoryRepairs,isUnrelatedMaintenanceUpdate,COSMETIC_UPDATE_FIELDS} from './maintenance-events.mjs';
 import {isActualUseMessage} from './usage-events.mjs';
+import {UserFacingError} from './errors.mjs';
 
 export const PARTY_SOURCES=Object.freeze({
  clue:'Compendium.pf2e.actionspf2e.Item.25WDi1cVUrW92sUj',clueEffect:'Compendium.pf2e.feat-effects.Item.vhSYlQiAQMLuXqoc',
@@ -33,8 +34,7 @@ export function buildPartyPatreonRepairs(original){
 }
 const needsKnownWeaknessCheck=r=>r==null||(r.key==='TokenMark'&&r.slug==='known-weakness');
 export function buildKnownWeaknessRepair(item){
- // Most inventory has no legacy TokenMark. Check current rules before the
- // PF2e sourceId getter; retain every maintenance hook and avoid a stale cache.
+ // Most inventory has no legacy TokenMark. Check current rules before the PF2e sourceId getter.
  const currentRules=item?.system?.rules;
  if(Array.isArray(currentRules)&&!currentRules.some(needsKnownWeaknessCheck))return null;
  if(getSourceId(item)!==PARTY_SOURCES.knownEffect)return null;
@@ -50,6 +50,13 @@ export function isImperialBloodMagic(item){
 export function guardianActive(source,target){
  const shield=source?.actor?.attributes?.shield;
  return !!target?.actor&&!!shield?.raised&&!shield.broken&&!shield.destroyed;
+}
+function adjacent(source,target){
+ if(source.parent!==target.parent)return false;
+ if(!source.object||!target.object||source.parent?.grid?.type===0)return null;
+ if(typeof source.object.isAdjacentTo==='function')return source.object.isAdjacentTo(target.object);
+ const distance=source.object.distanceTo?.(target.object),step=source.parent?.grid?.distance;
+ return Number.isFinite(distance)&&distance>=0&&Number.isFinite(step)&&step>0?distance===step:null;
 }
 export function createPartyAutomation({game,fromUuid=globalThis.fromUuid,choose,onError=console.error,castEvents=getNativeCastEvents({game,fromUuid})}={}){
  castEvents.addMatcher(isImperialBloodMagic);
@@ -78,7 +85,7 @@ export function createPartyAutomation({game,fromUuid=globalThis.fromUuid,choose,
  async function targetFor(context,guard){
   const targets=await resolveMessageTargets(context.message,{fromUuid});guard();
   const source=await sourceToken(context.actor,context.message);guard();
-  if(targets.length!==1||targets[0].actor.uuid===context.actor.uuid)throw Error(`使用此能力时请选中一个其他生物作为目标。能力：${context.item.name}`);
+  if(targets.length!==1||targets[0].actor.uuid===context.actor.uuid)throw new UserFacingError(`使用此能力时请选中一个其他生物作为目标。能力：${context.item.name}`);
   return {source,target:targets[0]};
  }
  function origin(data,actor,item,token){
@@ -100,12 +107,12 @@ export function createPartyAutomation({game,fromUuid=globalThis.fromUuid,choose,
   const tokenProofs=['party:anoint','party:guardian'].includes(action)?new Map(values(globalThis.canvas?.scene?.tokens).map(token=>[token.actor,capture(token)])):null;
   const currentActor=(a,proof)=>proof?.synthetic?a.isToken===true&&a.token===proof.token&&proof.actorLink===false&&proof.token.actorLink===false&&proof.token.actorId===proof.actorId&&proof.baseActor?.id===proof.actorId&&proof.token.baseActor===proof.baseActor&&game.actors.get(proof.actorId)===proof.baseActor:!a.isToken&&game.actors.get(a.id)===a;
   const assertToken=proof=>{
-   if(!proof||proof.token.documentName!=='Token'||proof.token.uuid!==proof.uuid||proof.token.actor!==proof.actor||proof.token.parent!==proof.scene||game.scenes.get(proof.scene?.id)!==proof.scene||proof.scene.tokens.get(proof.token.id)!==proof.token||!currentActor(proof.actor,proof))throw Error('协作能力的原始Token、角色或场景已改变。');
+   if(!proof||proof.token.documentName!=='Token'||proof.token.uuid!==proof.uuid||proof.token.actor!==proof.actor||proof.token.parent!==proof.scene||game.scenes.get(proof.scene?.id)!==proof.scene||proof.scene.tokens.get(proof.token.id)!==proof.token||!currentActor(proof.actor,proof))throw new UserFacingError('协作能力的原始Token、角色或场景已改变。');
   };
   const assertSource=()=>{
    gm();requireOwner(actor,user);
    if(game.user!==originalGM||game.users.activeGM!==originalGM||game.users.get(originalGM.id)!==originalGM||game.users.get(user.id)!==user||actor.uuid!==actorUUID||item.uuid!==itemUUID||actor.items.get(item.id)!==item||item.actor!==actor||resolveAction(item)!==action||item.suppressed===true||item.isSuppressed||item.system?.suppressed||game.messages.get(message.id)!==message||(message.author?.id??message.author??message.user?.id??message.user)!==user.id||message.speaker?.actor!==actor.id||message.flags?.pf2e?.origin?.actor!==actorUUID||message.flags.pf2e.origin.uuid!==itemUUID||JSON.stringify(message.flags.pf2e.origin)!==JSON.stringify(sourceOrigin)||JSON.stringify(message.speaker)!==JSON.stringify(speaker)||JSON.stringify(message.flags?.[MODULE_ID]?.usageInput??{})!==JSON.stringify(input)||JSON.stringify(message.flags?.[MODULE_ID]?.usage??null)!==usage||itemSources.some((source,index)=>source!==[item.sourceId,item._stats?.compendiumSource,item.flags?.core?.sourceId][index]))throw Error('协作能力的原始来源、消息或执行权限已改变；不会重放。');
-   if(!sources.length||sources.some(proof=>proof.actor!==actor))throw Error('协作能力需要原始使用者Token。');
+   if(!sources.length||sources.some(proof=>proof.actor!==actor))throw new UserFacingError('协作能力需要原始使用者Token。');
    for(const proof of sources)assertToken(proof);
    if(receipt&&(!receipt.id||receipt.itemUuid!==itemUUID||receipt.userId!==user.id||receipt.before!==1||receipt.after!==0||input.frequencyReceiptId!==receipt.id||JSON.stringify(message.flags?.[MODULE_ID]?.usage?.frequencyReceipt)!==JSON.stringify(receipt)))throw Error('协作能力的原始次数回执已改变。');
   };
@@ -135,17 +142,28 @@ export function createPartyAutomation({game,fromUuid=globalThis.fromUuid,choose,
    }};
    const targetGuard=(source,target)=>{
     const sourceProof=sources.find(proof=>proof.token===source),targetProof=targets.get(target);
-    return ()=>{assertSource();assertToken(sourceProof);assertToken(targetProof);if(sourceProof.actor!==actor||targetProof.actor===actor)throw Error('协作能力的原始目标已改变。');};
+    return ()=>{assertSource();assertToken(sourceProof);assertToken(targetProof);if(sourceProof.actor!==actor||targetProof.actor===actor)throw new UserFacingError('协作能力的原始目标已改变。');};
    };
+   async function checkPosition(source,target,bound,previousUnknown=false){
+    const initial=adjacent(source,target);
+    if(initial===false)throw new UserFacingError('此能力要求使用者与目标相邻。');
+    if(initial===null||previousUnknown){
+     const conditions=[previousUnknown?'上一个动作是举盾':'',initial===null?'使用者与目标相邻':''].filter(Boolean).join('、');
+     if(!choose)throw new UserFacingError(`请确认${conditions}后手动施加。`);
+     const decision=await choose({actor,user,title:item.name??'忠诚卫士',prompt:'确认条件',choices:[{value:'confirm',label:`确认${conditions}`},{value:'cancel',label:'取消'}]});
+     bound();if(decision!=='confirm')return null;
+    }
+    return ()=>{bound();const current=adjacent(source,target);if(current===false||initial===true&&current===null)throw new UserFacingError('双方已分开或量距状态已改变。');};
+   }
    try{
    if(action==='party:clue'){
     const cooldown=actor.flags?.[MODULE_ID]?.party?.clueUntil,uses=item.system.frequency?.value??item.system.frequency?.max??0,max=item.system.frequency?.max;
     let expectedUses=uses,expectedCooldown=cooldown;
     const {source,target}=await targetFor(context,assertSource),bound=targetGuard(source,target);bound();const recipient=targets.get(target).actor;
-    const guard=()=>{bound();if((item.system.frequency?.value??item.system.frequency?.max??0)!==expectedUses||item.system.frequency?.max!==max||actor.flags?.[MODULE_ID]?.party?.clueUntil!==expectedCooldown)throw Error('线索指引的原始次数或冷却已改变。');};guard();
+    const guard=()=>{bound();if((item.system.frequency?.value??item.system.frequency?.max??0)!==expectedUses||item.system.frequency?.max!==max||actor.flags?.[MODULE_ID]?.party?.clueUntil!==expectedCooldown)throw new UserFacingError('线索指引的原始次数或冷却已改变。');};guard();
     // World time can be negative; zero is a valid absolute expiry.
-    if(cooldown!=null&&cooldown>now())throw Error('线索指引尚未结束10分钟冷却。');
-    if(!frequencyReceipt&&uses<1)throw Error('线索指引没有可用次数。');
+    if(cooldown!=null&&cooldown>now())throw new UserFacingError('线索指引尚未结束10分钟冷却。');
+    if(!frequencyReceipt&&uses<1)throw new UserFacingError('线索指引没有可用次数。');
     const data=origin(await load(PARTY_SOURCES.clueEffect),actor,item,source);guard();
     await upsert(recipient,'clue:'+actor.uuid,data,guard);
     delivered=true;
@@ -154,7 +172,8 @@ export function createPartyAutomation({game,fromUuid=globalThis.fromUuid,choose,
    }
    if(action==='party:anoint'){
     const {source,target}=await targetFor(context,assertSource),bound=targetGuard(source,target);bound();const recipient=targets.get(target).actor;
-    const guard=()=>{bound();if(recipient.isAllyOf&&!recipient.isAllyOf(actor))throw Error('符血点化的目标必须是盟友。');};guard();
+    const ally=()=>{bound();if(recipient.isAllyOf&&!recipient.isAllyOf(actor))throw new UserFacingError('符血点化的目标必须是盟友。');};ally();
+    const guard=await checkPosition(source,target,ally);if(!guard)return {status:'cancelled',result:'已取消膏立，原血符保留。'};guard();
     const data=origin(await load(PARTY_SOURCES.anointEffect),actor,item,source);guard();
     data.flags??={};data.flags[MODULE_ID]={party:{kind:'anoint',sourceActor:actor.uuid,sourceToken:source?.uuid??null,targetToken:target.uuid,expiresAt:now()+60}};
     await removeForSource('anoint',guard);await upsert(recipient,'anoint:'+actor.uuid,data,guard);return `已点化${recipient.name}，持续1分钟。`;
@@ -162,19 +181,24 @@ export function createPartyAutomation({game,fromUuid=globalThis.fromUuid,choose,
    if(action==='party:guardian'){
     const last=lastActions.get(actor.uuid),shield=actor.items.get(actor.attributes?.shield?.itemId),shieldType=shield?.baseType,shieldBase=shield?.system?.baseItem;
     const {source,target}=await targetFor(context,assertSource),bound=targetGuard(source,target);bound();const recipient=targets.get(target).actor;
-    const guard=()=>{bound();if(!guardianActive(source,target)||!shield||actor.items.get(shield.id)!==shield||actor.attributes.shield.itemId!==shield.id||shield.baseType!==shieldType||shield.system?.baseItem!==shieldBase)throw Error('需要举起可用的盾牌。');if(last?.kind!=='raise-shield'||lastActions.get(actor.uuid)!==last)throw Error('忠诚卫士要求上一个动作是举盾；请通过角色卡或HUD举盾后使用。');};guard();
+    const raised=()=>{bound();if(!guardianActive(source,target)||!shield||actor.items.get(shield.id)!==shield||actor.attributes.shield.itemId!==shield.id||shield.baseType!==shieldType||shield.system?.baseItem!==shieldBase)throw new UserFacingError('需要举起可用的盾牌。');if(last&&last.kind!=='raise-shield'||lastActions.get(actor.uuid)!==last)throw new UserFacingError('忠诚卫士要求上一个动作是举盾。');};raised();
+    const guard=await checkPosition(source,target,raised,!last);if(!guard)return {status:'cancelled',result:'已取消守护。'};guard();
     const tower=shield?.baseType==='tower-shield'||shield?.system?.baseItem==='tower-shield';
     const data=origin({name:'忠诚卫士',type:'effect',img:item.img,system:{description:{value:''},rules:[{key:'FlatModifier',selector:'ac',type:'circumstance',value:tower?2:1,predicate:['parent:origin:shield:raised']}],duration:{value:-1,unit:'unlimited',expiry:null,sustained:false},level:{value:actor.level},traits:{value:[]},tokenIcon:{show:true}},flags:{[MODULE_ID]:{party:{kind:'guardian',sourceActor:actor.uuid,sourceToken:source.uuid,targetToken:target.uuid,shieldId:shield.id}}}},actor,item,source);
-    await removeForSource('guardian',guard);await upsert(recipient,'guardian:'+actor.uuid,data,guard);lastActions.set(actor.uuid,{kind:'guardian'});return `已守护${recipient.name}；盾牌放下或不再可用时自动结束。`;
+    data.flags[MODULE_ID].party.messageId=message.id;
+    await removeForSource('guardian',guard);const effect=await upsert(recipient,'guardian:'+actor.uuid,data,guard);
+    await write(()=>message.update({[`flags.${MODULE_ID}.guardian`]:{source:source.uuid,target:target.uuid,effectId:effect.id}}),guard);
+    lastActions.set(actor.uuid,{kind:'guardian'});return `已守护${recipient.name}。双方分开时，可在本卡结束守护。`;
    }
    if(action==='party:imperial'){
-    const marks=actors().flatMap(a=>values(a.items).filter(i=>own(i)?.kind==='anoint'&&own(i).sourceActor===actor.uuid&&!i.isExpired&&own(i).expiresAt>now()).map(i=>({actor:a,item:i,actorUUID:a.uuid,state:clone(own(i)),target:capture(lookupToken(own(i).targetToken))})));
+    const marks=actors().flatMap(a=>values(a.items).filter(i=>own(i)?.kind==='anoint'&&own(i).sourceActor===actor.uuid&&!i.isExpired&&own(i).expiresAt>now()&&lookupToken(own(i).targetToken)?.actor===a).slice(0,1).map(i=>({actor:a,item:i,actorUUID:a.uuid,state:clone(own(i)),target:capture(lookupToken(own(i).targetToken))})));
     const choices=[{value:actor.uuid,label:`自己 · ${actor.name}`},...marks.map(m=>({value:m.actor.uuid,label:`已点化盟友 · ${m.actor.name}`}))];
-    const selected=await choose({actor,user,title:'帝皇血统奥秘 · 受益者',choices});assertSource();if(!selected)return '已取消血统奥秘。';
-    const mark=marks.find(m=>m.actorUUID===selected),recipient=selected===actor.uuid?actor:mark?.actor;if(!recipient)throw Error('符血点化已失效。');
+    const selected=marks.length?await choose({actor,user,title:'帝皇血统奥秘',prompt:'选择受益者',choices}):actor.uuid;assertSource();if(!selected)return {status:'cancelled',result:'已取消血统奥秘。'};
+    const mark=marks.find(m=>m.actorUUID===selected),recipient=selected===actor.uuid?actor:mark?.actor;if(!recipient)throw new UserFacingError('符血点化已失效。');
     const markProof=mark?.state,recipientUUID=mark?.actorUUID??actorUUID,targetProof=mark?.target;
-    const guard=()=>{assertSource();if(recipient.uuid!==recipientUUID||recipient!==actor&&(!mark||recipient.items.get(mark.item.id)!==mark.item||mark.item.isExpired||JSON.stringify(own(mark.item))!==JSON.stringify(markProof)||own(mark.item)?.expiresAt<=now()))throw Error('选择期间符血点化已失效，未转交血统奥秘。');if(recipient!==actor){assertToken(targetProof);if(targetProof.actor!==recipient)throw Error('血统奥秘的原始受益者已改变。');}};guard();
-    const defense=await choose({actor,user,title:'帝皇血统奥秘 · 防护',choices:[{value:'ac',label:'AC +1状态加值'},{value:'saving-throw',label:'豁免 +1状态加值'}]});guard();if(!defense)return '已取消血统奥秘。';
+    const guard=()=>{assertSource();if(recipient.uuid!==recipientUUID||recipient!==actor&&(!mark||recipient.items.get(mark.item.id)!==mark.item||mark.item.isExpired||JSON.stringify(own(mark.item))!==JSON.stringify(markProof)||own(mark.item)?.expiresAt<=now()))throw new UserFacingError('选择期间符血点化已失效，未转交血统奥秘。');if(recipient!==actor){assertToken(targetProof);if(targetProof.actor!==recipient)throw new UserFacingError('血统奥秘的原始受益者已改变。');}};guard();
+    const defense=await choose({actor,user,title:'帝皇血统奥秘',prompt:'选择防护',choices:[{value:'ac',label:'AC +1状态加值'},{value:'saving-throw',label:'豁免 +1状态加值'}]});guard();if(!defense)return {status:'cancelled',result:'已取消血统奥秘。'};
+    if(!['ac','saving-throw'].includes(defense))throw new UserFacingError('请选择 AC 或豁免。');
     await castEvents.ensurePaid(context);
     guard();const data=await load(PARTY_SOURCES.imperialEffect);guard();const source=await sourceToken(actor,message);guard();origin(data,actor,item,source);
     const combat=game.combat,index=combat?.turns?.findIndex(c=>c.actor?.uuid===actor.uuid);
@@ -193,50 +217,104 @@ export function createPartyAutomation({game,fromUuid=globalThis.fromUuid,choose,
    }
   });
  }
- async function maintain(actor){
+ async function maintain(actor,{repairRules=true,checkEffects=true,itemId,current}={}){
   if(!isActiveGM(game)||!actor?.items)return;
   return queue.run(actor.uuid,async()=>{
-   if(!isActiveGM(game))return;
-   for(const item of values(actor.items)){
+   if(!isActiveGM(game)||current&&!current(actor))return;
+   let items;
+   if(itemId)items=[actor.items.get?actor.items.get(itemId):values(actor.items).find(i=>i.id===itemId)];
+   else items=repairRules?values(actor.items):actor.itemTypes?.effect??values(actor.items);
+   for(const item of items){
     if(!isActiveGM(game))return;
-    const repaired=buildKnownWeaknessRepair(item);if(repaired){await item.update({[`flags.${MODULE_ID}.knownWeaknessBefore`]:clone(item.system.rules),'system.rules':repaired});continue;}
+    if(!item)continue;
+    if(repairRules){
+     const repaired=buildKnownWeaknessRepair(item);
+     if(repaired){
+      await item.update({[`flags.${MODULE_ID}.knownWeaknessBefore`]:clone(item.system.rules),'system.rules':repaired});
+      if(current&&!current(actor))return;
+      continue;
+     }
+    }
+    if(!checkEffects)continue;
     const state=own(item);if(!state)continue;
     let expired=state.expiresAt&&state.expiresAt<=now();
     if(state.kind==='guardian'){
      const s=await fromUuid(state.sourceToken),t=await fromUuid(state.targetToken);
-     expired=!guardianActive(s,t)||s?.actor?.attributes?.shield?.itemId!==state.shieldId||!has(s?.actor,'guardian');
+     expired=!guardianActive(s,t)||s.actor.attributes.shield.itemId!==state.shieldId||
+      !(s.actor.itemTypes?.feat??values(s.actor.items)).some(i=>getSourceId(i)===PARTY_SOURCES.guardian)||adjacent(s,t)===false;
     }
     if(expired&&isActiveGM(game))await item.delete();
    }
-   if(!isActiveGM(game))return;
+   if(!checkEffects||!isActiveGM(game))return;
    const until=actor.flags?.[MODULE_ID]?.party?.clueUntil;if(until!=null&&until<=now()){
-    const clue=values(actor.items).find(i=>getSourceId(i)===PARTY_SOURCES.clue);
+    const clue=(actor.itemTypes?.action??values(actor.items)).find(i=>getSourceId(i)===PARTY_SOURCES.clue);
     if(clue?.system.frequency)await clue.update({'system.frequency.value':clue.system.frequency.max},{[MODULE_ID]:{usageInternal:true}});
-    await actor.update({[`flags.${MODULE_ID}.party.-=clueUntil`]:null});
+    if(isActiveGM(game)&&actor.flags?.[MODULE_ID]?.party?.clueUntil===until)await actor.update({[`flags.${MODULE_ID}.party.-=clueUntil`]:null});
    }
   });
  }
- function register({Hooks}={}){
+ async function endGuardian(id,user){
+  gm();const message=game.messages.get(id),state=message?.flags?.[MODULE_ID]?.guardian;
+  if(!state||state.ended)return;
+  const [source,target]=await Promise.all([fromUuid(state.source),fromUuid(state.target)]),actor=source?.actor,recipient=target?.actor;
+  if(!actor||!recipient)throw new UserFacingError('守护的原棋子已移除。');
+  return queue.run(actor.uuid,async()=>{
+   gm();const current=t=>game.scenes.get(t.parent?.id)?.tokens.get(t.id)===t;
+   if(game.messages.get(id)!==message||!current(source)||!current(target)||source.actor!==actor||target.actor!==recipient||!user||game.users.get(user.id)!==user||!user.isGM&&!actor.testUserPermission?.(user,'OWNER')&&!recipient.testUserPermission?.(user,'OWNER'))throw new UserFacingError('原守护者、目标或所有者权限已改变。');
+   const effect=recipient.items.get(state.effectId),mark=own(effect);
+   if(mark?.kind==='guardian'&&mark.messageId===id&&mark.sourceActor===actor.uuid&&mark.sourceToken===source.uuid&&mark.targetToken===target.uuid)await effect.delete();
+   await message.update({[`flags.${MODULE_ID}.guardian.ended`]:true});
+  });
+ }
+ function register({Hooks,socket}={}){
   const registrations=[],on=(name,fn)=>registrations.push([name,Hooks.on(name,fn)]);
-  const maintenance=createDirtyMaintenance({enabled:()=>isActiveGM(game),run:scope=>Promise.all((scope===null?actors():[...new Map([...scope].map(a=>[a.uuid,a])).values()]).map(maintain)),onError}),all=()=>maintenance.request();
+  socket?.register('party-end-guardian',async function({id}){await endGuardian(id,game.users.get(this.socketdata.userId));return true;});
+  on('renderChatMessageHTML',(message,html)=>{
+   const state=message.flags?.[MODULE_ID]?.guardian;
+   if(!state||state.ended||message.visible===false||message.isContentVisible===false)return;
+   const token=uuid=>{const parts=uuid.split('.');return game.scenes.get(parts[1])?.tokens.get(parts[3]);};
+   if(!game.user.isGM&&![state.source,state.target].some(uuid=>token(uuid)?.actor?.testUserPermission?.(game.user,'OWNER')))return;
+   const root=html?.[0]??html;if(!root?.ownerDocument||root.querySelector('[data-end-guardian]'))return;
+   const button=root.ownerDocument.createElement('button');button.type='button';button.dataset.endGuardian='';button.textContent='结束守护';
+   button.addEventListener('click',()=>{button.disabled=true;Promise.resolve().then(()=>isActiveGM(game)?endGuardian(message.id,game.user):socket.executeAsUser('party-end-guardian',game.users.activeGM.id,{id:message.id})).catch(error=>{button.disabled=false;onError(error);});});
+   (root.querySelector('.message-content')??root).append(button);
+  });
+  const enabled=()=>isActiveGM(game);
+  const maintenance=createDirtyMaintenance({enabled,run:scope=>Promise.all((scope===null?actors():[...new Map([...scope].map(a=>[a.uuid,a])).values()]).map(a=>maintain(a,{repairRules:false}))),onError}),all=()=>maintenance.request();
+  const repairs=createInventoryRepairs({on,game,enabled,actors,inScene:scene=>!!scene&&globalThis.canvas?.scene===scene,
+   repair:(actor,current)=>maintain(actor,{checkEffects:false,current}),onError});
+  const repairChanged=item=>maintain(item.actor,{checkEffects:false,itemId:item.id}).catch(onError);
+  repairs.request();
   on('createItem',item=>{
-   if(isActiveGM(game)&&item.actor&&getSourceId(item)===PARTY_SOURCES.raiseShieldEffect)lastActions.set(item.actor.uuid,{kind:'raise-shield'});
-   if(item.type==='effect'&&item.actor)return maintenance.request(item.actor);
+   if(!enabled()||!item.actor)return;
+   const sourceId=getSourceId(item);
+   if(sourceId===PARTY_SOURCES.raiseShieldEffect)lastActions.set(item.actor.uuid,{kind:'raise-shield'});
+   if(sourceId===PARTY_SOURCES.knownEffect)return Promise.all([repairChanged(item),maintenance.request(item.actor)]);
+   if(item.type==='effect')return maintenance.request(item.actor);
   });
   on('createChatMessage',m=>{
    if(!isActiveGM(game)||m.flags?.[MODULE_ID]?.usageGenerated)return;
-   if(requiresActualUse(m.item,resolveAction(m.item))&&!isActualUseMessage(m))return;
    const actor=m.actor;if(!actor)return;
-   const source=m.item?.sourceId,context=m.flags?.pf2e?.context;
-   if(m.item?.slug==='raise-a-shield'){lastActions.set(actor.uuid,{kind:'raise-shield'});return;}
-   if(source===PARTY_SOURCES.guardian)return;
-   if(['attack-roll','skill-check'].includes(context?.type)||m.item?.type==='spell'||['feat','action'].includes(m.item?.type))lastActions.set(actor.uuid,{kind:'other'});
+   // ChatMessagePF2e#item rebuilds the item on every read.
+   const item=m.item,context=m.flags?.pf2e?.context;
+   if(requiresActualUse(item,resolveAction(item))&&!isActualUseMessage(m))return;
+   if(item?.slug==='raise-a-shield'){lastActions.set(actor.uuid,{kind:'raise-shield'});return;}
+   if(item?.sourceId===PARTY_SOURCES.guardian)return;
+   if(['attack-roll','skill-check'].includes(context?.type)||item?.type==='spell'||['feat','action'].includes(item?.type))lastActions.set(actor.uuid,{kind:'other'});
   });
   let electedGM=game.users.activeGM?.id;
-  const authorityChanged=()=>{const current=game.users.activeGM?.id;if(current!==electedGM){lastActions.clear();electedGM=current;}return all();};
-  on('userConnected',authorityChanged);on('updateUser',authorityChanged);on('canvasReady',all);
-  on('deleteToken',all);on('deleteItem',all);on('updateItem',(item,changes={})=>{if(!isUnrelatedMaintenanceUpdate(changes,COSMETIC_UPDATE_FIELDS)&&(item.type==='shield'||getSourceId(item)===PARTY_SOURCES.raiseShieldEffect))return all()});on('updateWorldTime',all);on('updateCombat',(_combat,changes={})=>{if(isUnrelatedMaintenanceUpdate(changes,COSMETIC_UPDATE_FIELDS))return;if('round'in changes||'turn'in changes)lastActions.clear();return all()});on('deleteCombat',()=>{lastActions.clear();return all()});
-  return()=>{maintenance.dispose();for(const[n,id]of registrations)Hooks.off(n,id);};
+  const checkScene=()=>Promise.all([repairs.request(),all()]);
+  const authorityChanged=()=>{const current=game.users.activeGM?.id;if(current!==electedGM){lastActions.clear();electedGM=current;return checkScene()}return all()};
+  on('userConnected',authorityChanged);on('updateUser',authorityChanged);on('canvasReady',checkScene);
+  on('updateItem',(item,changes={})=>{
+   if(!enabled())return;
+   const sourceId=getSourceId(item);
+   if(item.actor&&sourceId===PARTY_SOURCES.knownEffect)return repairChanged(item);
+   if((item.type==='shield'||sourceId===PARTY_SOURCES.raiseShieldEffect)&&!isUnrelatedMaintenanceUpdate(changes,COSMETIC_UPDATE_FIELDS))return all();
+  });
+  // Of deleted items, only a shield, the raised-shield effect or the feat itself can end a guardian effect.
+  on('deleteToken',all);on('deleteItem',item=>{if(item.type==='shield'||[PARTY_SOURCES.raiseShieldEffect,PARTY_SOURCES.guardian].includes(getSourceId(item)))return all()});on('updateWorldTime',all);on('updateCombat',(_combat,changes={})=>{if(isUnrelatedMaintenanceUpdate(changes,COSMETIC_UPDATE_FIELDS))return;if('round'in changes||'turn'in changes)lastActions.clear();return all()});on('deleteCombat',()=>{lastActions.clear();return all()});
+  return()=>{maintenance.dispose();repairs.dispose();for(const[n,id]of registrations)Hooks.off(n,id);};
  }
  return {resolveAction,requiresActualUse,executeUsage,maintain,register,captureUsage:(item,context)=>isImperialBloodMagic(item)?castEvents.captureUsage(item,context):null};
 }

@@ -35,11 +35,19 @@ function fixture({castRank=2,casting=true,actualCast=true,spellSource=THRALL_CHA
  const fromUuid=async uuid=>uuid===spell.uuid?spell:uuid===THRALL_CHARGE_EFFECT?effectDoc:scene.tokens.get(uuid.split('.')[3])??null;
  const choose=createNativeChooser({game,send:async(userId,payload)=>{prompts.push({userId,...payload});const answer=answers.length?answers.shift():payload.choices[0].value;return typeof answer==='function'?answer(payload):answer;}});
  const castMessage=(id='cast',props={})=>{const message={id,author:player,speaker:{scene:scene.id,token:casterToken.id,actor:caster.id},flags:{pf2e:{origin:{actor:caster.uuid,uuid:spell.uuid,type:'spell',castRank,rollOptions:actualCast?['origin:item:slug:thrall-charge','origin:action:slug:cast-a-spell']:['origin:item:slug:thrall-charge']},...casting?{casting:{id:'entry',tradition:'occult'}}:{}}},async update(changes){patch(this,changes);return this;},...props};game.messages.set(id,message);return message;};
- const strikeMessage=(token,kind,outcome)=>({id:`${kind}${++nextId}`,author:player,speaker:{scene:scene.id,token:token.id,actor:token.actor.id},flags:{pf2e:{context:kind==='attack'?{type:'attack-roll',action:'strike',domains:['strike-attack-roll','attack-roll'],outcome}:{type:'damage-roll',sourceType:'attack',domains:['strike-damage','damage'],outcome}}}});
- const provider=createThrallCharge({game,fromUuid,choose,onError:error=>errors.push(error.message)});
+ const strikeMessage=(token,kind,outcome,options=[])=>{
+  const item={uuid:token.actor.uuid+'.Item.claw'},ctx=kind==='attack'?{type:'attack-roll',action:'strike',domains:['strike-attack-roll','attack-roll'],outcome}:{type:'damage-roll',sourceType:'attack',domains:['strike-damage','damage'],options,outcome};
+  return {id:`${kind}${++nextId}`,author:player,speaker:{scene:scene.id,token:token.id,actor:token.actor.id},actor:token.actor,item,isCheckRoll:kind==='attack',isDamageRoll:kind==='damage',flags:{pf2e:{context:ctx,origin:{uuid:item.uuid}}}};
+ };
+ const query=async(user,type,config)=>{
+  assert.equal(type,'input');prompts.push({userId:user.id,...config});
+  const answer=answers.length?answers.shift():{thrall:'0',destroy:false};
+  return typeof answer==='function'?answer(config):answer;
+ };
+ const provider=createThrallCharge({game,fromUuid,choose,query,onError:error=>errors.push(error.message)});
  const unregister=provider.register({Hooks});
  return {game,gmUser,player,scene,caster,casterToken,addThrall,castMessage,strikeMessage,prompts,errors,deleted,listeners,unregister,
-  emit:message=>listeners.get('createChatMessage')(message,{},message.author?.id),
+  emit:message=>{game.messages.set(message.id,message);return listeners.get('createChatMessage')(message,{},message.author?.id);},
   effects:token=>[...token.actor.items.values()].filter(item=>item.type==='effect'),
   state:id=>game.messages.get(id).flags[MODULE_ID]?.thrallCharge};
 }
@@ -47,7 +55,7 @@ function fixture({castRank=2,casting=true,actualCast=true,spellSource=THRALL_CHA
 test("the author's one targeted thrall is used without asking which thrall",async()=>{
  const f=fixture(),a=f.addThrall('a'),b=f.addThrall('b');f.player.targets.add({document:b});
  await f.emit(f.castMessage());
- assert.deepEqual(f.prompts.map(p=>[p.userId,p.actorUuid,p.title]),[['player','Actor.necro','奴仆冲锋：是否在这次打击中摧毁奴仆']]);
+ assert.deepEqual(f.prompts.map(p=>[p.userId,p.actorUuid,p.title,p.prompt]),[['player','Actor.necro','奴仆冲锋','是否在这次打击中摧毁奴仆']]);
  assert.equal(f.effects(a).length,0);assert.equal(f.effects(b).length,1);assert.deepEqual(f.errors,[]);
 });
 
@@ -59,13 +67,28 @@ test('a single candidate is used without asking which thrall',async()=>{
  assert.equal(f.state('cast').status,'applied');
 });
 
-test('several candidates without one targeted thrall ask the author',async()=>{
- const f=fixture({answers:[payload=>payload.choices[1].value]}),a=f.addThrall('a'),b=f.addThrall('b',{distance:25});
+test('the author chooses the thrall and destruction together after casting',async()=>{
+ const f=fixture({answers:[()=>{assert.equal(f.effects(a).length+f.effects(b).length,0);assert.deepEqual(f.deleted,[]);return {thrall:'1',destroy:true};}]}),a=f.addThrall('a'),b=f.addThrall('b',{distance:25});
  f.player.targets.add({document:a});f.player.targets.add({document:b});
  await f.emit(f.castMessage());
- assert.equal(f.prompts.length,2);assert.equal(f.prompts[0].userId,'player');
- assert.deepEqual(f.prompts[0].choices,[{value:a.uuid,label:'Thrall a · 10尺'},{value:b.uuid,label:'Thrall b · 25尺'}]);
- assert.equal(f.effects(a).length,0);assert.equal(f.effects(b).length,1);
+ assert.equal(f.prompts.length,1);assert.equal(f.prompts[0].userId,'player');
+ assert.match(f.prompts[0].content,/Thrall a · 10 尺/);assert.match(f.prompts[0].content,/Thrall b · 25 尺/);
+ assert.equal(f.effects(a).length,0);assert.equal(f.effects(b).length,1);assert.equal(f.state('cast').destroy,true);
+ assert.equal(b.actor.system.attributes.hp.value,1);assert.deepEqual(f.deleted,[]);
+});
+
+test('closing, cancelling or returning invalid combined choices never applies an effect',async()=>{
+ for(const [answer,status] of [[null,'cancelled'],['cancel','cancelled'],[{thrall:'9',destroy:true},'failed'],[{thrall:'0',destroy:'no'},'failed']]){
+  const f=fixture({answers:[answer]}),a=f.addThrall('a'),b=f.addThrall('b');
+  await f.emit(f.castMessage());assert.equal(f.state('cast').status,status);assert.deepEqual(f.deleted,[]);
+  assert.equal(f.effects(a).length+f.effects(b).length,0);
+ }
+});
+
+test('a thrall moving out of range during the combined prompt keeps its current effects and HP',async()=>{
+ const f=fixture({answers:[()=>{b.object.distance=40;return {thrall:'1',destroy:true};}]}),a=f.addThrall('a'),b=f.addThrall('b');
+ await f.emit(f.castMessage());assert.equal(f.state('cast').status,'failed');
+ assert.equal(f.effects(a).length+f.effects(b).length,0);assert.equal(b.actor.system.attributes.hp.value,1);assert.deepEqual(f.deleted,[]);
 });
 
 test('no thrall within 30 feet reports a Chinese error and records the failure',async()=>{
@@ -160,8 +183,36 @@ for(const [answer,destroyed] of [['keep',[]],['destroy',['a']]])for(const outcom
  await f.emit(attack);
  const [effect]=f.effects(token);
  assert.deepEqual(effect.flags[MODULE_ID].thrallCharge.attack,{messageId:attack.id,outcome});assert.deepEqual(f.deleted,[]);
- await f.emit(f.strikeMessage(token,'damage',outcome));
+ const later=f.strikeMessage(token,'attack','failure');await f.emit(later);
+ for(const options of [[],[`${MODULE_ID}:bear-attack:${later.id}`],[`${MODULE_ID}:bear-attack:${later.id}`,`${MODULE_ID}:thrall-charge:cast`]]){
+  await f.emit(f.strikeMessage(token,'damage',outcome,options));assert.equal(f.effects(token).length,1);
+ }
+ let params;
+ const strike={item:attack.item,damage(input){params=input;}};
+ token.actor.system.actions=[strike];
+ f.listeners.get('renderChatMessageHTML')(attack,{addEventListener(){}});
+ strike.damage({checkContext:later.flags.pf2e.context});assert.equal(params.options,undefined);
+ strike.damage({checkContext:attack.flags.pf2e.context});assert.ok(params.options.has(`${MODULE_ID}:thrall-charge:cast`));
+ await f.emit(f.strikeMessage(token,'damage',outcome,[...params.options]));
  assert.equal(f.effects(token).length,0);assert.deepEqual(f.deleted,destroyed);assert.deepEqual(f.errors,[]);
+});
+
+test('a first strike with unknown outcome stays bound even if a later strike misses',async()=>{
+ const f=fixture({answers:['destroy']}),token=f.addThrall('a'),cast=f.castMessage();
+ await f.emit(cast);const attack=f.strikeMessage(token,'attack',null);await f.emit(attack);await f.emit(f.strikeMessage(token,'attack','failure'));
+ assert.deepEqual(f.effects(token)[0].flags[MODULE_ID].thrallCharge.attack,{messageId:attack.id,outcome:null});
+ assert.deepEqual(f.deleted,[]);
+});
+
+test('the original cast allows manual settlement once when damage has no attack link',async t=>{
+ const f=fixture({answers:['destroy']}),token=f.addThrall('a'),cast=f.castMessage();
+ await f.emit(cast);await f.emit(f.strikeMessage(token,'attack','success'));await f.emit(f.strikeMessage(token,'damage','success'));
+ assert.equal(f.deleted.length,0);
+ const previous=globalThis.foundry;globalThis.foundry={applications:{api:{DialogV2:{confirm:async()=>true}}}};t.after(()=>{globalThis.foundry=previous;});
+ const buttons=[],root={ownerDocument:{createElement:tag=>({tag,addEventListener(_kind,cb){this.click=cb;}})},querySelector:()=>null,append:b=>{if(b.tag==='button')buttons.push(b);}};
+ f.listeners.get('renderChatMessageHTML')(cast,root);assert.equal(buttons.length,1);
+ await Promise.all([buttons[0].click(),buttons[0].click()]);
+ assert.deepEqual(f.deleted,['a']);assert.equal(f.state('cast').status,'done');assert.deepEqual(f.errors,[]);
 });
 
 test('other tokens, non-strike rolls and thralls without the effect leave it alone',async()=>{

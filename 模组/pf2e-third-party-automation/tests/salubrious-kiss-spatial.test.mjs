@@ -11,10 +11,10 @@ function withPrivacy(f,mode){
  return f;
 }
 
-function provider(f,{afterChoice=()=>{},afterRoll=()=>{}}={}){
+function provider(f,{afterChoice=()=>{},afterRoll=()=>{},patient}={}){
  const choices=[],checks=[],applications=[];
  const api=createSalubriousKiss({game:f.game,fromUuid:f.fromUuid,validateRefocusNote:({proof})=>proof.noteId===f.proof.noteId&&f.game.messages.has(proof.noteId),choose:async question=>{
-  choices.push(question);if(question.kind==='patient'){afterChoice();return f.target.uuid;}return '3';
+  choices.push(question);if(question.kind==='patient'){afterChoice();return patient?patient():f.target.uuid;}return '3';
  },executor:{async roll(claim){checks.push(structuredClone(claim));afterRoll();return {degree:2,checkId:'native-check',damageId:'native-healing'};},async apply(claim,result){applications.push({claim,result});return {messageId:'native-application',targetUuid:claim.targetUuid,kind:'healing'};}}});
  return {choices,checks,applications,invoke:()=>api.onRefocus({actor:f.actor,user:f.user,proof:f.proof})};
 }
@@ -44,6 +44,13 @@ test('Salubrious Kiss settles the saved native result after the patient moves du
  const f=fixture(),p=provider(f,{afterRoll:()=>{f.token.object.distanceTo=()=>60;}});
  assert.equal((await p.invoke()).state,'done');assert.equal(p.applications.length,1);assert.equal(f.effects.length,1);
  await p.invoke();assert.equal(p.checks.length,1);assert.equal(p.applications.length,1);
+});
+
+test('closing the patient choice keeps only the refocus',async()=>{
+ const f=fixture(),p=provider(f,{patient:()=>null});
+ assert.equal((await p.invoke()).state,'declined');
+ assert.deepEqual([p.choices[0].title,p.choices[0].prompt,p.choices[0].cancel],['仙露三吻','重新聚能时同时医疗','only-refocus']);
+ assert.equal(p.checks.length,0);assert.equal(f.effects.length,0);assert.equal(f.actor.system.resources.focus.value,3);
 });
 
 test('Salubrious Kiss excludes initially hidden patients from the owner selector',async()=>{
@@ -78,4 +85,14 @@ for(const [name,change] of [
 test('Salubrious Kiss still declines a patient who gains treatment immunity during selection',async()=>{
  const f=fixture(),p=provider(f,{afterChoice:()=>f.patient.items.set('immune',{type:'effect',sourceId:f.pack.uuid,isExpired:false})});
  assert.equal((await p.invoke()).state,'declined');assert.equal(p.checks.length,0);assert.equal(f.effects.length,0);assert.equal(f.actor.system.resources.focus.value,3);
+});
+
+test('manual medical feats cannot bypass or replace an existing Treat Wounds immunity',async()=>{
+ const f=fixture();f.actor.items.set('dedication',{type:'feat',slug:'medic-dedication'});
+ const immunity={type:'effect',sourceId:f.pack.uuid,remainingDuration:{expired:false}};
+ f.patient.items.set('existing',immunity);const p=provider(f);
+ assert.equal((await p.invoke()).state,'declined');
+ assert.equal(p.choices[0].choices.some(choice=>choice.value===f.target.uuid),false);
+ assert.equal(p.choices.some(question=>question.kind==='manual-treatment'),false);
+ assert.equal(f.patient.items.get('existing'),immunity);assert.equal(p.checks.length,0);assert.equal(f.effects.length,0);
 });

@@ -3,7 +3,9 @@ export const glimpseMarker=nonce=>`${MODULE_ID}:glimpse:${nonce}`;
 // Relentless Reaction (level 9) and Exalted Reaction (level 11) change this
 // reaction and are not supported; below them only the resistance scales with level.
 export const glimpseLevelSupported=level=>Number.isInteger(level)&&level>=1&&level<9;
-export function validGlimpseTemplate(template){const r=template?.system?.rules;return template?.type==='effect'&&r?.length===1&&Object.keys(r[0]).sort().join(',')==='key,type,value'&&r[0].key==='Resistance'&&r[0].type==='all-damage'&&r[0].value==='@item.origin.level+2'}
+// PF2e may add rules to the effect or rewrite its formula; the compiled value
+// is still checked against the champion's level below.
+export function validGlimpseTemplate(template){const r=template?.system?.rules;return template?.type==='effect'&&Array.isArray(r)&&r.some(rule=>rule?.key==='Resistance'&&rule.type==='all-damage')}
 /** Prepare the published rule through PF2e; the rule-element predicate itself
  * is not retained by the resulting Resistance, so guard the native instance. */
 export function compileGlimpseResistance({actor,template,champion,ability,nonce,options=[]}){

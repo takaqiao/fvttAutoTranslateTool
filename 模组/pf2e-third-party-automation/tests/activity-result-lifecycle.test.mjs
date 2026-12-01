@@ -78,7 +78,7 @@ test('damage waiting for a reaction rechecks its source immediately before nativ
 });
 test('a deleted damage source releases only its obsolete local invalidation record',async()=>{
  const f=fixture();f.game.messages.delete(f.attack.id);f.game.messages.set(f.reroll.id,f.reroll);await f.callbacks.get('createChatMessage')(f.reroll);
- assert.throws(()=>f.provider.beforeDamage({}, {damage:{}}),/重掷/);
+ assert.throws(()=>f.provider.beforeDamage({}, {damage:{}}),/重骰/);
  f.game.messages.delete(f.damage.id);f.callbacks.get('deleteChatMessage')(f.damage);
  assert.doesNotThrow(()=>f.provider.beforeDamage({}, {damage:{}}));
 });

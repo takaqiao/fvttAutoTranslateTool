@@ -2,6 +2,7 @@ import {ELECTRICITY_MODULE_ID as ID,electricityBasicAction,electricityBasicSettl
 import {isActualUseMessage} from './usage-events.mjs';
 import {ensureNativeUseControls} from './metapower/entrances.mjs';
 import {showNativeChoice} from './native-context.mjs';
+import {UserFacingError} from './errors.mjs';
 
 const values=c=>Array.from(c?.values?.()??c??[]);
 const random=()=>globalThis.foundry.utils.randomID(24);
@@ -19,11 +20,11 @@ export function createEldamonBasicSettlement({game,apply,basicUse,fromUuid=globa
   const candidates=[];for(const message of attacks.get(context.actor.uuid)??[]){if(game.messages.get(message.id)!==message||message.isContentVisible===false||message.timestamp<shield.createdAt||`Scene.${message.speaker?.scene}.Token.${message.speaker?.token}`!==target.uuid)continue;
    if(electricityShieldAttack(message,{actor:context.actor,sourceTokenUuid:shield.sourceTokenUuid,item:message.item??await fromUuid(message.flags?.pf2e?.origin?.uuid)}))candidates.push(message);}
   if(candidates.length<2)return candidates[0]??null;
-  const choice=await selectChoice({title:'选择本次实际触发护盾的近战攻击',choices:candidates.map(message=>({value:message.id,label:`近战未命中 · ${new Date(message.timestamp).toLocaleString()}`}))});
+  const choice=await selectChoice({title:'元素护盾',prompt:'选择本次实际触发护盾的近战攻击',choices:candidates.map(message=>({value:message.id,label:`近战未命中 · ${new Date(message.timestamp).toLocaleString()}`}))});
   return choice===null||choice===undefined?false:candidates.find(message=>message.id===choice)??false;
  }
  function cardContext(message){
-  if(!enabled(game)||!message?.id||game.messages.get(message.id)!==message||!electricityBasicCardType(message)||!isActualUseMessage(message))return null;
+  if(!enabled(game)||message?.isContentVisible===false||!message?.id||game.messages.get(message.id)!==message||!electricityBasicCardType(message)||!isActualUseMessage(message))return null;
   const pf=message.flags?.pf2e,type=pf?.context?.type;
   const speaker=message.speaker,actor=game.scenes?.get(speaker?.scene)?.tokens?.get(speaker?.token)?.actor??game.actors.get(speaker?.actor);
   if(!actor?.testUserPermission?.(game.user,'OWNER'))return null;
@@ -38,13 +39,13 @@ export function createEldamonBasicSettlement({game,apply,basicUse,fromUuid=globa
   return basicUse({actorUuid:actor.uuid,itemUuid:item.uuid,messageUuid:message.uuid},user);
  }
  async function declareShieldTrigger(actor,{message=null}={}){
-  if(!enabled(game)||!actor?.testUserPermission(game.user,'OWNER'))throw Error('需要当前角色的拥有者权限。');
+  if(!enabled(game)||!actor?.testUserPermission(game.user,'OWNER'))throw new UserFacingError('需要当前角色的拥有者权限。');
   const shield=electricityShieldActivity(actor,game),card=shield?.messageUuid?await fromUuid(shield.messageUuid):null;
-  if(!shield||!cardContext(card))throw Error('没有当前可触发的原元素护盾。');
-  if(message&&!electricityShieldAttack(message,{actor,sourceTokenUuid:shield.sourceTokenUuid,item:message.item??await fromUuid(message.flags?.pf2e?.origin?.uuid)}))throw Error('需要以本角色为目标的实际近战未命中卡。');
+  if(!shield||!cardContext(card))throw new UserFacingError('没有当前可触发的原元素护盾。');
+  if(message&&!electricityShieldAttack(message,{actor,sourceTokenUuid:shield.sourceTokenUuid,item:message.item??await fromUuid(message.flags?.pf2e?.origin?.uuid)}))throw new UserFacingError('需要以本角色为目标的实际近战未命中卡。');
   return settleFromCard(card,{triggerMessage:message});
  }
- async function settleFromCard(message,{triggerMessage=null}={}){
+ async function settleFromCard(message,{triggerMessage=null,mode='shock'}={}){
   const context=cardContext(message);if(!context||pending.has(message.id))return null;
   pending.add(message.id);
   try{
@@ -53,14 +54,16 @@ export function createEldamonBasicSettlement({game,apply,basicUse,fromUuid=globa
   if(!attempt){
    const targets=triggerMessage?[await fromUuid(`Scene.${triggerMessage.speaker.scene}.Token.${triggerMessage.speaker.token}`)]:context.kind==='manipulation'?
     await Promise.all((message.flags?.[ID]?.usageInput?.targetUuids??[]).map(fromUuid)):values(game.user.targets).map(t=>t.document??t);
-   if(targets.length!==1||!targets[0]?.actor||!targets[0]?.uuid)throw Error('请先用 T 锁定一个实际触发护盾的敌人，再结算。');
+   if(mode!=='general'&&(targets.length!==1||!targets[0]?.actor||!targets[0]?.uuid))throw new UserFacingError('本次动作需要用 T 锁定一个实际触发目标。');
    const target=targets[0];if(context.kind==='shield'&&!triggerMessage){triggerMessage=await recordedAttack(context,target);if(triggerMessage===false)return null;}
-   attempt={payload:{actorUuid:context.actor.uuid,itemUuid:context.item.uuid,messageUuid:message.uuid,targetUuid:target.uuid,nonce:nonce(),confirmed:true,...(triggerMessage?{triggerMessageUuid:triggerMessage.uuid}:{})}};
+   attempt={payload:{actorUuid:context.actor.uuid,itemUuid:context.item.uuid,messageUuid:message.uuid,targetUuid:target?.uuid??null,...(context.kind==='manipulation'?{mode}:{}),nonce:nonce(),confirmed:true,...(triggerMessage?{triggerMessageUuid:triggerMessage.uuid}:{})}};
   }
    unresolved.set(message.id,attempt);
    const result=await apply(attempt.payload);
    unresolved.delete(message.id);
-   notify(retry||result?.replayed?'已确认上次结算结果，未重复施加带电。':result?.manualExpiry?'已施加带电；当前没有明确的战斗回合，请在护盾规定的到期时点手动移除。':'已施加带电，并记录持续时间。');
+   if(context.kind==='manipulation'&&result?.result)notify(result.result);
+   else if(retry||result?.replayed)notify('已确认上次结算结果，未重复施加带电。');
+   else if(result?.manualExpiry)notify('已施加带电；当前没有明确的战斗回合，请在护盾规定的到期时点手动移除。');
    return result;
   }catch(error){if(error?.electricityNotApplied===true)unresolved.delete(message.id);throw error}
   finally{pending.delete(message.id)}
@@ -68,6 +71,17 @@ export function createEldamonBasicSettlement({game,apply,basicUse,fromUuid=globa
  function render(message,html){
   const context=cardContext(message);if(!context)return;
   const root=html?.[0]??html;if(!root?.querySelector||root.querySelector('[data-eldamon-basic-settlement]'))return;
+  if(context.kind==='manipulation'){
+   const record=context.actor.flags?.[ID]?.electricity?.basicActions?.[`use-${message.id}`];
+   if(record?.status==='done')return;
+   const row=root.ownerDocument.createElement('div');row.dataset.eldamonBasicSettlement='manipulation';
+   const modes=(message.flags?.[ID]?.usageInput?.targetUuids?.length===1?[['shock','使原锁定的相邻生物带电两轮']]:[]).concat([['general','其他电流操控（GM 裁定）']]);
+   for(const [mode,label] of modes){
+    const control=root.ownerDocument.createElement('button');control.type='button';control.textContent=label;
+    control.addEventListener('click',async event=>{event.preventDefault();try{if(await settleFromCard(message,{mode}))row.remove();}catch(error){onError(error)}});row.append(control);
+   }
+   (root.querySelector('.message-content')??root).append(row);return;
+  }
   const button=document.createElement('button');button.type='button';button.dataset.eldamonBasicSettlement=context.kind;
   if(context.kind!=='shield'||!electricityShieldActivity(context.actor,game))return;
   button.textContent='护盾令敌方近战攻击未命中：施加带电';

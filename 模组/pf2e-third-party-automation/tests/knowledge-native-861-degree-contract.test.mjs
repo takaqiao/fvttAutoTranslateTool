@@ -2,8 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {createHash} from 'node:crypto';
-import {recallDegree, finalizeWorkbenchRecall} from '../scripts/knowledge-workbench.mjs';
-import {MODULE_ID} from '../scripts/rules.mjs';
 import * as native860 from './knowledge-pf2e-860-fixture.mjs';
 import {fixture, Predicate, extract, degree} from './knowledge-pf2e-861-fixture.mjs';
 
@@ -19,7 +17,6 @@ const adjustment = (predicate, options, amount = -1) => ({predicate: new Predica
 function compare(entries, expected, rollOptions = ['self:level:5', 'action:recall-knowledge']) {
   const input = {total: 21, die: 12, dc: 20, rollOptions, dosAdjustments: entries};
   assert.equal(degree(input), expected, 'expectation matches the actual 8.6.1 functions');
-  assert.equal(recallDegree({...input, domains: ['society'], actor: {synthetics: {degreeOfSuccessAdjustments: {society: entries}}}, Predicate}), expected);
 }
 
 test('an opposing adjustment uses its own perspective with native 8.6.1 total and natural options', () => {
@@ -45,28 +42,6 @@ const opposing = predicateOf => {
 };
 test('native 8.6.1 opposing entries preserve their order and override earlier self adjustments', () => {
   compare(extract(opposing(statements => new Predicate(statements))), 1, ['self:level:5', 'check:type:skill-check']);
-});
-
-function savedRecall(entries) {
-  const gm = {id: 'gm', isGM: true}, owner = {id: 'owner'};
-  const actor = {uuid: 'Actor.hero', testUserPermission: user => user === owner, synthetics: {degreeOfSuccessAdjustments: {society: [adjustment([], undefined, 1)]}}};
-  const candidate = {statistic: 'society', modifier: 9, total: 21, dc: 20, degree: 3, targetUuid: null, domains: ['society'], rollOptions: ['self:level:5'], dosAdjustments: entries};
-  const state = JSON.parse(JSON.stringify({schema: 1, actorUuid: actor.uuid, userId: owner.id, status: 'pending', probeUse: {status: 'done'}, die: 12, assurance: false, candidates: [candidate], targetUuids: [], targetActors: [], primary: {statistic: 'society', targetUuid: null}}));
-  let updates = 0;
-  const message = {id: 'saved', actor, author: owner, blind: true, rolls: [{total: 12, dice: [{results: [{result: 12, active: true}]}]}], flags: {pf2e: {context: {type: 'skill-check', options: ['action:recall-knowledge']}}, [MODULE_ID]: {workbenchRecall: state}}, update: async () => {updates++;}};
-  return {game: {user: gm, users: new Map([[gm.id, gm], [owner.id, owner]]), messages: new Map([[message.id, message]]), pf2e: {Predicate}}, message, updates: () => updates};
-}
-
-test('GM DC changes use serialized native 8.6.1 predicates and entry options after the original effect is gone', async () => {
-  const entries = [{predicate: ['self:level:8', {gte: ['check:total:delta', 0]}, 'check:total:natural:12'], options: ['self:level:8'], adjustments: {all: {amount: -1, label: 'consumed effect'}}}];
-  const f = savedRecall(entries);
-  const result = await finalizeWorkbenchRecall({...f, dc: 21});
-  assert.equal(degree({total: 21, die: 12, dc: 21, dosAdjustments: entries}), 1);
-  assert.equal(result.degree, 1);
-  assert.equal(result.total, 21);
-  assert.equal(result.die, 12);
-  assert.equal(f.message.rolls[0].total, 12);
-  assert.equal(f.updates(), 1);
 });
 
 // Other suites use the 8.6.0 excerpts as their native oracle. 8.6.1 renames the

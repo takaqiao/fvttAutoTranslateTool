@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {createHash} from 'node:crypto';
 const {SOURCES,MODULE_ID:ID}=await import('../scripts/rules.mjs');
 const {getCycleTrigger,resolveCycleDamageMessage}=await import('../scripts/cycle-automation.mjs');
 const {createCycleCoordinator}=await import('../scripts/cycle-coordinator.mjs');
@@ -9,8 +8,8 @@ const {createReactionChecks,REACTION_CHECK_SOURCES}=await import('../scripts/rea
 const {createRoaringEffects}=await import('../scripts/roaring-effects.mjs');
 const {createRoaringSource}=await import('../scripts/roaring-lifecycle.mjs');
 const {createCycleAutomation}=await import('../scripts/cycle-automation.mjs');
-assert.ok(process.env.PF2E_NATIVE_BUNDLE,'PF2E_NATIVE_BUNDLE must identify the pinned primary source');
-const primary=await readFile(process.env.PF2E_NATIVE_BUNDLE,'utf8');assert.equal(createHash('sha256').update(primary).digest('hex'),'d63da8312831b84905e6866b1dd3f9d93e95c1012955b0177ad2ce8ccf246157');
+assert.ok(process.env.PF2E_NATIVE_BUNDLE,'PF2E_NATIVE_BUNDLE must name the PF2e system bundle');
+const primary=await readFile(process.env.PF2E_NATIVE_BUNDLE,'utf8');
 const definition=primary.match(/function suppressFeats\(e\) \{[\s\S]*?\n\}/)?.[0];assert.ok(definition);const suppressFeats=Function(definition+';return suppressFeats')();
 function fixture(){
  const gm={id:'gm',isGM:true,active:true},next={id:'next',isGM:true,active:true},owner={id:'owner',active:true},users=new Map([[gm.id,gm],[next.id,next],[owner.id,owner]]);users.activeGM=gm;
@@ -30,6 +29,13 @@ test('active exact Cycle and Attunement admit the matching damage trait',()=>{co
 for(const key of ['cycle','attunement'])test(`native suppressed ${key} cannot admit Cycle resistance`,()=>{const f=fixture();suppressFeats([f[key]]);const trigger=getCycleTrigger(f.actor,{damage:f.damage,item:f.item});assert.equal(trigger,null);});
 function pending(f){f.game.combat=f.combat;f.actor.flags[ID]={cyclePending:{...f.context,status:'armed',reactionId:'reaction-original',nonce:'0123456789abcdef0123456789abcdef',timing:{combatId:'combat',combatantId:'turn-a',endRound:2}}};}
 test('unchanged Cycle claim consumes its one armed nonce and a repeated claim cannot claim again',async()=>{const f=fixture();pending(f);const c=createCycleCoordinator({game:f.game,fromUuid:async()=>f.actor});assert.equal((await c.claim(f.context,f.owner)).status,'claimed');assert.equal(await c.claim(f.context,f.owner),null);assert.equal(f.writes.length,1);});
+test('closing the Cycle energy choice reports a cancellation without a claim or write',async()=>{
+ const f=fixture(),usage={id:'usage'},asked=[];f.game.messages.set(usage.id,usage);
+ const context={status:'choice-required',choices:['void','vitality'],messageId:f.message.id,rollIndex:0};
+ const c=createCycleCoordinator({game:f.game,fromUuid:async()=>f.actor,resolveMessage:()=>context,chooseTrait:async(_actor,_user,choices)=>{asked.push(choices);return null;}});
+ assert.deepEqual(await c.use(f.actor,usage,f.owner),{status:'cancelled',result:'已取消循环能量。'});
+ assert.deepEqual(asked,[['void','vitality']]);assert.deepEqual(f.writes,[]);assert.equal(f.actor.flags[ID]?.cyclePending,undefined);
+});
 for(const [label,change]of [['GM',f=>f.game.users.activeGM=f.next],['OWNER',f=>f.setOwned(false)],['Actor',f=>f.game.actors.set(f.actor.id,{...f.actor})]])test(`Cycle actor lookup await loses current ${label}: must not claim or write`,async()=>{
  const f=fixture();pending(f);const c=createCycleCoordinator({game:f.game,fromUuid:async()=>{change(f);return f.actor;}});let error,result;try{result=await c.claim(f.context,f.owner);}catch(e){error=e.message;}assert.equal(f.writes.length,0);assert.equal(result,undefined);
 });
@@ -154,7 +160,7 @@ function squawkFixture(){
 }
 for(const alias of ['suppressed','isSuppressed','system.suppressed'])test(`Squawk excludes ${alias} but retains another active owned exact copy`,async()=>{
  const f=squawkFixture();if(alias==='system.suppressed')f.squawk.system.suppressed=true;else f.squawk[alias]=true;
- const api=createReactionChecks({game:f.game,fromUuid:f.resolve,choose:async()=> 'squawk'});assert.equal(await api.decideCheckReaction(f.payload,f.owner),null);assert.deepEqual(f.writes,[]);
+ const api=createReactionChecks({game:f.game,fromUuid:f.resolve,choose:async({choices})=>choices.some(c=>c.value==='squawk')?'squawk':'visible'});assert.equal(await api.decideCheckReaction(f.payload,f.owner),null);assert.deepEqual(f.writes,[]);
  const active={...f.squawk,id:'squawk-active',uuid:f.actor.uuid+'.Item.squawk-active',suppressed:false,isSuppressed:false,system:{}};f.actor.items.set(active.id,active);
  assert.equal(await api.decideCheckReaction(f.payload,f.owner),'squawk');assert.equal(f.writes.filter(w=>w.kind==='immunity').length,1);assert.equal(f.clock.system.frequency.value,1);assert.equal(await api.decideCheckReaction(f.payload,f.owner),null);
 });
@@ -163,6 +169,6 @@ test('Squawk loses its originally selected feature after choice: no claim or imm
 });
 test('Squawk witness update loses its original Token: claimed reaction cannot write or consume again',async()=>{
  const f=squawkFixture(),original=f.target.actor.createEmbeddedDocuments;f.target.actor.createEmbeddedDocuments=async(...args)=>{const result=await original(...args);f.target.parent.tokens.set(f.target.id,{...f.target});return result};
- const api=createReactionChecks({game:f.game,fromUuid:f.resolve,choose:async()=> 'squawk'});await assert.rejects(api.decideCheckReaction(f.payload,f.owner));assert.equal(f.actor.flags[ID].reactionChecks.reactions[0].state,'claimed');assert.equal(f.writes.filter(w=>w.kind==='immunity').length,1);assert.equal(f.writes.filter(w=>w.kind==='card').length,0);
+ const api=createReactionChecks({game:f.game,fromUuid:f.resolve,choose:async({choices})=>choices.some(c=>c.value==='squawk')?'squawk':'visible'});await assert.rejects(api.decideCheckReaction(f.payload,f.owner));assert.equal(f.actor.flags[ID].reactionChecks.reactions[0].state,'claimed');assert.equal(f.writes.filter(w=>w.kind==='immunity').length,1);assert.equal(f.writes.filter(w=>w.kind==='card').length,0);
  f.target.parent.tokens.set(f.target.id,f.target);assert.equal(await api.decideCheckReaction(f.payload,f.owner),null);assert.equal(f.writes.filter(w=>w.kind==='immunity').length,1);
 });

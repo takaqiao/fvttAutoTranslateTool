@@ -1,9 +1,12 @@
 import {ELECTRICITY_MODULE_ID as ID,ELECTRICITY_SOURCES as S,ELECTRICITY_APPLY_PREFIX as APPLY,ELECTRICITY_SOURCE_PREFIX as SOURCE,
- classifyElectricityDamage,createElectricityLedger,electricityState,electricityEffects,hasElectricitySource,hasActiveElectricity,receiptMatches} from './eldamon-electricity.mjs';
+ classifyElectricityDamage,createElectricityLedger,electricityState,electricityEffects,electricityActorMembership,activeElectricityEffect,shockedAttackNote,receiptMatches,electricityEncounter,electricityPowerCheck} from './eldamon-electricity.mjs';
 import {sourceUuid} from './metapower/rules.mjs';
 import {showNativeChoice,publicTargetName} from './native-context.mjs';
-import {createActorStateIndex} from './actor-state-index.mjs';
+import {watchActorDocuments} from './actor-state-index.mjs';
 import {createElectricityReceiptIndex} from './eldamon-electricity-receipts.mjs';
+import {showChatMessage} from './card-markup.mjs';
+import {UserFacingError,failedReply,replyError} from './errors.mjs';
+import {ELECTRICITY_SETTLEMENT_WORLDS,worldFeatureEnabled} from './world-gates.mjs';
 const values=c=>Array.from(c?.values?.()??c??[]),random=()=>globalThis.foundry?.utils?.randomID?.(24)??globalThis.crypto.randomUUID();
 const tokenUuid=s=>s?.scene&&s?.token?`Scene.${s.scene}.Token.${s.token}`:null;
 const currentToken=t=>t?.actor&&t.parent?.tokens?.get(t.id)===t;
@@ -15,7 +18,7 @@ export function preserveElectricityOnAlter(original,result){
 
 /** Small adapter around native publication and application. It never rolls or
  * applies replacement damage, and never treats a rolled total as damage taken. */
-export function createEldamonElectricityProvider({game,reactionRestriction,fromUuid,onError=console.error,selectChoice=showNativeChoice,useOwnedAction,refreshOutsideEncounter=async()=>{}}={}){
+export function createEldamonElectricityProvider({game,reactionRestriction,fromUuid,nativeBridgeAvailable=()=>false,onError=console.error,selectChoice=showNativeChoice,useOwnedAction,notify=message=>globalThis.ui?.notifications?.warn(message),refreshOutsideEncounter=async()=>{}}={}){
  const receipts=createElectricityReceiptIndex({game,prefix:APPLY}),ledger=createElectricityLedger({game,reactionRestriction,fromUuid,receiptMessages:receipts.values}),scopes=new Map(),sourceKeys=new WeakMap(),chainScopes=new Map();let socket,sourceCards;
  function forgetSource(message){
   const key=sourceKeys.get(message),bucket=sourceCards?.get(key);if(!bucket)return;
@@ -29,27 +32,53 @@ export function createEldamonElectricityProvider({game,reactionRestriction,fromU
   if(!sourceCards){sourceCards=new Map();for(const message of values(game.messages))rememberSource(message)}
   return [...sourceCards.get(nonce)??[]].filter(message=>game.messages.get(message.id)===message&&message.flags?.[ID]?.electricitySource?.nonce===nonce);
  }
- const activeActors=createActorStateIndex({game,matches:hasActiveElectricity});
- // Most worlds roll electricity damage with no electricity element in play. With
- // no source on any actor, a stamped card or an application record settles nothing.
- const sourceActors=createActorStateIndex({game,matches:hasElectricitySource}),tracked=()=>sourceActors.values().length>0;
- const active=()=>game.user?.id===game.users.activeGM?.id;
+ const activeActors=new Map(),sourceActors=new Set();
+ const actorDocuments=watchActorDocuments({game,memberships:[activeActors,sourceActors],remember(actor){
+  if(!actor?.uuid)return;
+  const {cleanup,sourceAvailable}=electricityActorMembership(actor);
+  if(cleanup)activeActors.set(actor.uuid,actor);else activeActors.delete(actor.uuid);
+  if(sourceAvailable)sourceActors.add(actor.uuid);else sourceActors.delete(actor.uuid);
+ }});
+ let actorsSeeded=false;
+ function seedActors(){activeActors.clear();sourceActors.clear();actorDocuments.scan();actorsSeeded=true}
+ function hasSourceActors(){if(!actorsSeeded)seedActors();return sourceActors.size>0}
+ function cleanupActors(){if(!actorsSeeded)seedActors();return [...activeActors.values()]}
+ function needsRecord(actor,target,source){
+  if(electricityEffects(actor,S.shocked).some(activeElectricityEffect)||electricityEffects(actor,S.charged).some(item=>activeElectricityEffect(item)&&item.system.badge?.value>0))return true;
+  if(source?.shockAfterCheck&&(source.targetMode==='area'||source.targetUuids?.includes(target.uuid)))return true;
+  if(Object.values(actor.flags?.[ID]?.electricity?.pendingShocks??{}).some(p=>p.effectKey===source?.effectKey&&p.context?.target?.token===target.uuid))return true;
+  const combat=electricityEncounter(game,actor.uuid,target.uuid);
+  return !!combat&&values(combat.combatants??combat.turns).some(c=>{
+   const chain=values(c.actor?.items).find(item=>sourceUuid(item)===S.chain&&activeElectricityEffect(item)&&(!item.system?.frequency||item.system.frequency.value>0));
+   return !!chain&&(!c.actor.getRollOptions||c.actor.getRollOptions(['all']).some(option=>/^active-power-reactive(?:-two)?:/.test(option)&&option.endsWith(':reactive-chain')));
+  });
+ }
+ const active=()=>!!game.users.activeGM&&game.user?.id===game.users.activeGM.id;
+ async function dispatch(method,payload,user){
+  const result=await ledger[method](payload,user);
+  if(['finishDamage','confirmMixed','confirmShell'].includes(method)&&result?.receiptUuid){
+   const m=await fromUuid(result.receiptUuid),status=result.shellReview&&!result.lifecycleDone?'shell-review':result.lifecycleDone?'done':result.status;
+   if(m?.flags?.[ID]?.electricityReview!==status)await m?.update?.({[`flags.${ID}.electricityReview`]:status});
+  }
+  return result;
+ }
  async function rpc(method,payload){
-  if(active())return ledger[method](payload,game.user);
-  if(!socket||!game.users.activeGM)throw Error('电元素结算需要当前主 GM 在线。');
+  if(active())return dispatch(method,payload,game.user);
+  if(!socket||!game.users.activeGM)throw new UserFacingError('电击元素结算需要当前主 GM 在线。');
   const result=await socket.executeAsUser(`electricity:${method}`,game.users.activeGM.id,payload);
-  if(!result?.ok){const error=Error(result?.error??'主 GM 尚未返回电元素结算结果，请核对原操作，勿重复使用。');if(method==='confirmedAction'&&result?.electricityNotApplied===true)error.electricityNotApplied=true;throw error}return result.value;
+  if(!result?.ok){const error=replyError(result,'主 GM 尚未返回电元素结算结果，请核对原操作，勿重复使用。');if(method==='confirmedAction'&&result?.electricityNotApplied===true)error.electricityNotApplied=true;throw error}return result.value;
  }
  async function interceptDamageMessage(roll,data={},options={},native){
-  if(classifyElectricityDamage(roll)==='none'||!tracked())return native(data,options);
+  if(classifyElectricityDamage(roll)==='none')return native(data,options);
   const opts=data.flags?.pf2e?.context?.options??[],markers=opts.filter(o=>o.startsWith(`${ID}:metapower:`));
+  if(!markers.length&&!hasSourceActors())return native(data,options);
   const nonce=random(),nativeTargets=data.flags?.['pf2e-toolbelt']?.targetHelper?.targets;
-  let effectKey=`damage:${nonce}`,targetUuids=Array.isArray(nativeTargets)?nativeTargets:values(game.user.targets).map(t=>(t.document??t).uuid),channel=false,area=false;
+  let effectKey=`damage:${nonce}`,targetUuids=Array.isArray(nativeTargets)?nativeTargets:values(game.user.targets).map(t=>(t.document??t).uuid),channel=false,area=false,shockAfterCheck=false;
   if(markers.length===1){
    const [cardId,channelNonce]=markers[0].slice(`${ID}:metapower:`.length).split(':'),card=game.messages.get(cardId),actor=await fromUuid(card?.flags?.[ID]?.metapowerUse?.actorUuid);
    const receipt=actor?.flags?.[ID]?.metapower?.receipts?.[channelNonce];
    if(receipt?.status==='committed'&&receipt.messageUuid===card?.uuid&&receipt.itemUuid===data.flags?.pf2e?.origin?.uuid){
-    effectKey=`channel:${actor.uuid}:${channelNonce}`;channel=true;area=!!receipt.snapshot?.area;
+    effectKey=`channel:${actor.uuid}:${channelNonce}`;channel=true;area=!!receipt.snapshot?.area;shockAfterCheck=!receipt.snapshot?.siphon?.applies&&[S.static,S.anvil,S.retributive].includes(receipt.sourceUuid);
     // Area recipients are selected by the native template after Use. Single
     // target powers retain their admitted recipient across the damage click.
     if(!receipt.snapshot?.area)targetUuids=receipt.selection?.targetUuids??targetUuids;
@@ -59,21 +88,27 @@ export function createEldamonElectricityProvider({game,reactionRestriction,fromU
     }
    }
   }
-  const source={nonce,effectKey,targetUuids:[...new Set(targetUuids)],...(channel?{targetMode:area?'area':'single'}:{})};
+  const source={nonce,effectKey,targetUuids:[...new Set(targetUuids)],...(channel?{targetMode:area?'area':'single',shockAfterCheck}:{})};
   roll.options??={};roll.options[ID]={...roll.options[ID],electricitySource:{nonce}};
   const next={...data,flags:{...data.flags,[ID]:{...data.flags?.[ID],electricitySource:source},pf2e:{...data.flags?.pf2e,context:{...data.flags?.pf2e?.context,options:[...opts.filter(o=>!o.startsWith(SOURCE)),SOURCE+nonce]}}}};
   if(channel)next.flags['pf2e-toolbelt']={...data.flags?.['pf2e-toolbelt'],targetHelper:{...data.flags?.['pf2e-toolbelt']?.targetHelper,targets:source.targetUuids}};
   return native(next,options);
  }
  async function beforeDamage(actor,params){
-  const kind=classifyElectricityDamage(params.damage);if(kind==='none'||params.final||!tracked())return null;
+  const kind=classifyElectricityDamage(params.damage);if(kind==='none'||params.final)return null;
   const target=params.token?.document??params.token;if(!currentToken(target)||target.actor.uuid!==actor.uuid||!target.actor.testUserPermission?.(game.user,'OWNER'))return null;
-  const sourceNonce=params.damage?.options?.[ID]?.electricitySource?.nonce;if(!sourceNonce)return null;
-  const matches=sourceMessages(sourceNonce);if(matches.length!==1)return null;
-  const message=matches[0],rollIndex=message.rolls?.findIndex(r=>r.options?.[ID]?.electricitySource?.nonce===sourceNonce)??-1;
-  if(rollIndex<0||classifyElectricityDamage(message.rolls[rollIndex])!==kind)return null;
-  const source=message.flags[ID].electricitySource,record=await rpc('beginDamage',{nonce:random(),actorUuid:actor.uuid,tokenUuid:target.uuid,sourceMessageUuid:message.uuid,sourceNonce,rollIndex,
-   sourceItemUuid:params.item?.uuid??null,effectKey:source.effectKey,kind});
+  const sourceNonce=params.damage?.options?.[ID]?.electricitySource?.nonce,matches=sourceNonce?sourceMessages(sourceNonce):[];
+  if(!sourceNonce&&!hasSourceActors()&&!Object.keys(actor.flags?.[ID]?.electricity?.pendingShocks??{}).length)return null;
+  const message=matches.length===1?matches[0]:null,source=message?.flags?.[ID]?.electricitySource;
+  if(!needsRecord(actor,target,source))return null;
+  const rollIndex=message?.rolls?.findIndex(r=>r.options?.[ID]?.electricitySource?.nonce===sourceNonce)??-1;
+  if(!source||rollIndex<0||classifyElectricityDamage(message.rolls[rollIndex])!==kind||!active()&&(!socket||!game.users.activeGM)){
+   notify('本次伤害按 PF2e 原样结算。非持续电击实伤、已有的带电或蓄电、新带电和反应电链目标请手动处理。');return null;
+  }
+  let record;
+  try{record=await rpc('beginDamage',{nonce:random(),actorUuid:actor.uuid,tokenUuid:target.uuid,sourceMessageUuid:message.uuid,sourceNonce,rollIndex,
+   sourceItemUuid:params.item?.uuid??null,effectKey:source.effectKey,kind});}
+  catch(error){notify(`伤害照常结算；本次电击实伤和状态请手动处理。记录未确认：${error.message}`);return null;}
   scopes.set(record.nonce,{record,actor,amount:null,messageId:null});
   return {params:{...params,rollOptions:new Set([...params.rollOptions??[],APPLY+record.nonce])},receipt:{actorUuid:actor.uuid,nonce:record.nonce}};
  }
@@ -81,9 +116,12 @@ export function createEldamonElectricityProvider({game,reactionRestriction,fromU
  // shield hardness and actor hardness. The existing adapter's decision is
  // awaited by main before observing; a suppressed application is exactly zero.
  function observeNativeIWR(actor,params,_iwr,options,context,handled){
+  if(!scopes.size)return;
   const tags=values(options).filter(o=>typeof o==='string'&&o.startsWith(APPLY));if(tags.length!==1)return;
   const scope=scopes.get(tags[0].slice(APPLY.length));
   if(!scope||actor.uuid!==scope.record.actorUuid||params.token?.uuid!==scope.record.tokenUuid||classifyElectricityDamage(params.damage)!==scope.record.kind)return;
+  scope.amount=null;
+  if(nativeBridgeAvailable()!==true)return;
   const amount=handled===true?0:context?.actorDamage;
   if(Number.isFinite(amount)&&amount>=0&&actor.hitPoints?.max>0)scope.amount=amount;
  }
@@ -130,34 +168,34 @@ export function createEldamonElectricityProvider({game,reactionRestriction,fromU
  }
  async function beforeChannel({item,selection,kind}){
   if(sourceUuid(item)!==S.chain)return selection;
-  if(selection.targetUuids?.length!==1)throw Error('先选定一个反应电链目标，再使用威能。');
+  if(selection.targetUuids?.length!==1)throw new UserFacingError('先选定一个反应电链目标，再使用威能。');
   const tokens=values(globalThis.canvas?.tokens?.controlled).map(t=>t.document).filter(t=>t.actor?.uuid===item.actor.uuid);
   const source=tokens.length===1?tokens[0]:item.actor.getActiveTokens?.(true,true)?.[0];
-  if(!currentToken(source))throw Error('反应电链需要场景中的施法者图标。');
+  if(!currentToken(source))throw new UserFacingError('反应电链需要场景中的施法者图标。');
   const receiptUuid=chainScopes.get(item.uuid)?.receiptUuid;
   const candidates=await rpc('candidates',{actorUuid:item.actor.uuid,sourceTokenUuid:source.uuid,selection,kind,...(receiptUuid?{receiptUuid}:{})});
-  if(!candidates.length)throw Error('没有当前、可核验的电伤来源满足目标与反应条件。混合伤害需 GM 先在原伤害回执确认电击分量。');
-  const choice=candidates.length===1?'0':await selectChoice({title:'选择反应电链的实际电伤来源',choices:candidates.map((c,i)=>({value:String(i),label:c.label}))});
+  if(!candidates.length)throw new UserFacingError('反应电链需要本回合受伤者扣除抗免与硬度后的实际电伤，以及 30 尺内未被同一效果电伤的敌人。旧卡缺少来源时请 GM 手动结算；混合伤害由主 GM 在伤害结果上确认电击分量。');
+  const choice=candidates.length===1?'0':await selectChoice({title:'反应电链',prompt:'选择实际电伤来源',choices:candidates.map((c,i)=>({value:String(i),label:c.label}))});
   if(choice===null||choice===undefined)return null;
   const chosen=candidates[Number(choice)];
   if(!chosen)return null;
   return {...selection,triggerConfirmed:true,eligibleTargetConfirmed:true,triggerDamage:chosen.amount,electricityEvidence:chosen.evidence};
  }
  async function continueChain({message,actor,event}={}){
-  if(!actor?.testUserPermission(game.user,'OWNER'))throw Error('需要当前反应电链角色的拥有者权限。');
+  if(!actor?.testUserPermission(game.user,'OWNER'))throw new UserFacingError('需要当前反应电链角色的拥有者权限。');
   const item=values(actor.items).find(i=>sourceUuid(i)===S.chain);
-  if(!item||item.flags?.['pf2e-toolbelt']?.actionable?.linked)throw Error('需要角色拥有的原反应电链威能。');
+  if(!item||item.flags?.['pf2e-toolbelt']?.actionable?.linked)throw new UserFacingError('需要角色拥有的原反应电链威能。');
   if(chainScopes.has(item.uuid))return null;
   const tags=(message?.flags?.pf2e?.context?.options??[]).filter(o=>typeof o==='string'&&o.startsWith(APPLY));
   if(game.messages.get(message?.id)!==message||message.isContentVisible===false||message.flags?.pf2e?.context?.type!=='damage-taken'||tags.length!==1)throw Error('需要当前可查看的实际伤害应用回执。');
-  if(typeof useOwnedAction!=='function')throw Error('原生威能使用入口尚未就绪，请从角色动作使用反应电链。');
+  if(typeof useOwnedAction!=='function')throw new UserFacingError('威能的使用按钮还没准备好，请从角色动作页使用反应电链。');
   const scope={receiptUuid:message.uuid};chainScopes.set(item.uuid,scope);
   try{return await useOwnedAction(item,event)}finally{if(chainScopes.get(item.uuid)===scope)chainScopes.delete(item.uuid)}
  }
  async function interceptCheck(native,check,context={},...args){
   if(context.type!=='attack-roll'||!Number.isFinite(context.dc?.value))return native(check,context,...args);
   const target=context.target?.actor,item=context.item;
-  if(!target||!electricityEffects(target,S.shocked).length)return native(check,context,...args);
+  if(!target||!electricityEffects(target,S.shocked).some(activeElectricityEffect))return native(check,context,...args);
   let electric=item?.type==='weapon'&&item.system?.damage?.damageType==='electricity';
   if(item?.type==='weapon'&&item.system?.runes?.property?.some(r=>['shock','greaterShock'].includes(r)))electric=true;
   const markers=values(context.options).filter(o=>o.startsWith(`${ID}:metapower:`));
@@ -184,33 +222,91 @@ export function createEldamonElectricityProvider({game,reactionRestriction,fromU
  async function encounterEnded(combat){
   if(!active())return;
   const participants=[...new Map(values(combat.combatants).map(c=>c.actor).filter(Boolean).map(a=>[a.uuid,a])).values()];
-  await ledger.expire({combat,ended:true,actors:activeActors.values()});
+  await ledger.expire({combat,ended:true,actors:cleanupActors()});
   for(const actor of participants){
    if(!values(actor.items).some(i=>sourceUuid(i)==='Compendium.battlezoo-eldamon-pf2e.eldamon-features.Item.naawsnBug9EOpzfN'))continue;
    await refreshOutsideEncounter({actor,nonce:`encounter:${combat.id}`});
   }
   await discardSpentRecords();
  }
- function renderReceipt(message,html){
-  if(message.isContentVisible===false||message.flags?.pf2e?.context?.type!=='damage-taken')return;
-  const root=html?.[0]??html;if(!root?.querySelector||root.querySelector('[data-electricity-receipt]'))return;
-  const proof=message.flags?.[ID]?.electricityApplied,tags=(message.flags?.pf2e?.context?.options??[]).filter(o=>o.startsWith(APPLY));if(tags.length!==1)return;
-  const block=document.createElement('div');block.dataset.electricityReceipt=tags[0].slice(APPLY.length);
-  block.textContent=proof?'已记录原生伤害应用；反应电链将核验实际电击分量与目标。':'缺少原生免疫、抗力、弱点应用回执；不会用掷骰总数触发电链。';
-  const controlled=values(globalThis.canvas?.tokens?.controlled).map(t=>t.actor??t.document?.actor),assigned=game.user.character;
-  const actors=[...new Map([...controlled,assigned].filter(a=>a?.testUserPermission(game.user,'OWNER')&&values(a.items).some(i=>sourceUuid(i)===S.chain)).map(a=>[a.uuid,a])).values()];
-  if(proof)for(const actor of actors){const button=root.ownerDocument.createElement('button');button.type='button';button.textContent=actors.length===1?'以此伤害来源使用反应电链':`${actor.name??'当前角色'}：使用反应电链`;
-   button.addEventListener('click',event=>{event.preventDefault();button.disabled=true;continueChain({message,actor,event}).catch(onError).finally(()=>{button.disabled=false})});block.append(button);}
-  if(game.user.isGM){
-   const button=document.createElement('button');button.type='button';button.textContent='确认混合伤害中的实际电击分量';
-   button.addEventListener('click',async()=>{try{
-    const target=await fromUuid(tokenUuid(message.speaker)),record=electricityState(target?.actor).damage[block.dataset.electricityReceipt];
-    if(record?.kind!=='mixed'||record.status!=='needs-attribution')throw Error('此回执不需要混合伤害分量确认。');
-    const amount=await globalThis.foundry.applications.api.DialogV2.wait({window:{title:'原伤害回执：实际电击分量'},content:'<p>输入已应用的非持续电击伤害；须按本次免疫、抗力、弱点与硬度后的实际结果确认。</p><input name="amount" type="number" min="0" step="1">',buttons:[{action:'confirm',label:'确认此回执的电击分量',callback:(_event,b)=>Number(new FormData(b.form).get('amount'))},{action:'cancel',label:'取消',callback:()=>null}],rejectClose:false});
-    if(amount!==null)await rpc('confirmMixed',{actorUuid:target.actor.uuid,nonce:record.nonce,receiptUuid:message.uuid,amount,confirmed:true});
-   }catch(error){onError(error)}});block.append(button);
+ function addButton(container,label,execute){
+  const button=container.ownerDocument.createElement('button');button.type='button';button.textContent=label;
+  button.addEventListener('click',async event=>{event.preventDefault();button.disabled=true;try{await execute(event)}catch(error){onError(error)}finally{button.disabled=false}});
+  container.append(button);
+ }
+ async function renderPowerCheck(message,root){
+  if(!message?.isCheckRoll||message.isContentVisible===false||!root?.querySelector||root.querySelector('[data-electricity-check]'))return;
+  const check=await electricityPowerCheck(game,message,fromUuid);if(!check||check.card.isContentVisible===false||check.r.sourceUuid===S.anvil)return;
+  const {target,outcome,r,key,effectKey}=check,state=target.actor.flags?.[ID]?.electricity,div=root.ownerDocument.createElement('div');
+  div.dataset.electricityCheck='';
+  if(r.sourceUuid===S.retributive){
+   if(!['success','failure','criticalFailure'].includes(outcome))return;
+   const text=outcome==='success'?'带电至施放者下回合结束（无伤害）':'带电一分钟（先结算本次伤害）';
+   div.textContent=text;
+   if(state?.operations?.[`shock:${key}`]?.status==='done')div.append('。已结算；如果豁免重骰了，请手动调整带电效果。');
+   else if(target.actor.testUserPermission(game.user,'OWNER')){
+    if(state?.pendingShocks?.[key])div.append('。已登记，等伤害应用后结算。');
+    else addButton(div,'按保留的豁免施加带电',async()=>{
+     const note=await rpc('applyRetributive',{checkUuid:message.uuid,outcome});if(note)globalThis.ui?.notifications?.info(note);
+    });
+    if(active())addButton(div,'GM 已手工结算带电',async()=>{
+     const note=await rpc('applyRetributive',{checkUuid:message.uuid,outcome,manual:true});if(note)globalThis.ui?.notifications?.info(note);
+    });
+   }
+  }else{
+   if(!game.user.isGM||!message.flags.pf2e.context.isReroll||!message.flags.pf2e.context.options?.includes('check:reroll'))return;
+   const damage=Object.values(state?.damage??{}).filter(d=>d.effectKey===effectKey&&d.tokenUuid===target.uuid&&d.receiptUuid);
+   const op=state?.operations?.[`shock:${key}`],effect=electricityEffects(target.actor,S.shocked).find(i=>i.flags?.[ID]?.electricityShock?.key===key);
+   if(!damage.length&&!op)return;
+   const rounds=op?.rounds??effect?.flags?.[ID]?.electricityShock?.rounds;
+   div.textContent=`静电冲击重骰 · ${publicTargetName(target,{game})}。之前的带电${op?(rounds?` ${rounds} 轮`:'已施加，时长请看带电效果'):'未记录为已施加'}；保留结果应为${outcome==='criticalFailure'?'无伤且不带电':outcome==='criticalSuccess'?'双倍伤害并带电两轮':'按攻击档位结算并带电至来源下回合结束'}。请看下面的伤害结果，需要时撤销旧伤害并更正效果。`;
+   for(const d of damage){const receipt=game.messages.get(d.receiptUuid.split('.').at(-1));if(receipt&&receipt.isContentVisible!==false)addButton(div,`查看旧伤害（实际电击 ${d.electricityAmount??'待 GM 确认'}）`,()=>showChatMessage(receipt.id,{game,warn:notify}));}
+   if(effect)addButton(div,'查看带电效果',()=>effect.sheet?.render(true));
   }
-  (root.querySelector('.message-content')??root).append(block);
+  if(!root.querySelector('[data-electricity-check]'))(root.querySelector('.message-content')??root).append(div);
+ }
+ async function renderReceipt(message,html){
+  const root=html?.[0]??html;if(!root?.querySelector||message.isContentVisible===false)return;
+  if(message.flags?.pf2e?.context?.type!=='damage-taken')return renderPowerCheck(message,root);
+  if(root.querySelector('[data-electricity-receipt]'))return;
+  const tags=(message.flags.pf2e.context.options??[]).filter(o=>typeof o==='string'&&o.startsWith(APPLY));
+  const assigned=game.user.character,controlled=values(globalThis.canvas?.tokens?.controlled).map(t=>t.actor??t.document?.actor);
+  const actors=[...new Map([...controlled,assigned].filter(a=>a?.testUserPermission(game.user,'OWNER')&&values(a.items).some(i=>sourceUuid(i)===S.chain)).map(a=>[a.uuid,a])).values()];
+  if(tags.length!==1){
+   const electric=message.flags.pf2e.context.options?.some(o=>typeof o==='string'&&o.includes('electricity'));
+   if(!actors.length||!electric)return;
+  }
+  const proof=message.flags?.[ID]?.electricityApplied,nonce=tags[0]?.slice(APPLY.length);
+  const target=nonce?await fromUuid(tokenUuid(message.speaker)):null;
+  const record=target?.actor?.flags?.[ID]?.electricity?.damage?.[nonce],bound=!!record&&record.receiptUuid===message.uuid&&receiptMatches(message,record);
+  const block=root.ownerDocument.createElement('div');block.dataset.electricityReceipt=nonce??'manual';
+  if(actors.length&&bound&&proof&&record.electricityAmount>0&&record.status==='confirmed'){
+   for(const actor of actors)addButton(block,actors.length===1?'以此实伤使用反应电链':`${actor.name??'当前角色'}：使用反应电链`,event=>continueChain({message,actor,event}));
+  }else if(actors.length&&(!bound||!proof)){
+   block.textContent='反应电链请手动结算：按受伤者扣除抗免和硬度后的非持续电伤的一半，对一个未被同一效果电伤的敌人造成伤害。';
+  }
+  if(active()&&bound&&proof?.nonce===nonce){
+   if(record.kind==='mixed'&&record.status==='needs-attribution')addButton(block,'确认混合伤害中的实际电击分量',async()=>{
+    const total=proof.amount;
+    const amount=await globalThis.foundry.applications.api.DialogV2.wait({
+     window:{title:'伤害结果 · 实际电击分量'},content:`<p>抗免及硬度后的总伤害为 ${Number(total)}。输入其中非持续电击的实际伤害。</p><input name="amount" required type="number" min="0" max="${Number(total)}" step="1">`,
+     buttons:[
+      {action:'confirm',label:'确认电击分量',callback:(_event,button)=>button.form.elements.namedItem('amount').valueAsNumber},
+      {action:'cancel',label:'取消',type:'button',callback:()=>false}
+     ],rejectClose:false
+    });
+    if(Number.isInteger(amount)&&amount>=0&&amount<=total)await rpc('confirmMixed',{actorUuid:target.actor.uuid,nonce,receiptUuid:message.uuid,amount,confirmed:true});
+   });
+   if(record.shellReview&&!record.lifecycleDone&&!record.shellDecision){
+    const {total,ownCount}=record.shellReview;
+    addButton(block,`确认甲壳蓄电（共 ${total} 层，已确认自身威能 ${ownCount} 层）`,async()=>{
+     const value=await selectChoice({title:'甲壳蓄电',prompt:'此次电击消除几层蓄电？',choices:[{value:'0',label:'保留蓄电，清除独立带电'},{value:'1',label:'消除一层非自身威能蓄电'}]});
+     if(value==='0'||value==='1')await rpc('confirmShell',{actorUuid:target.actor.uuid,nonce,receiptUuid:message.uuid,loss:Number(value)});
+    });
+   }
+  }
+  if(bound&&!proof)block.textContent='读不到扣除抗免和硬度后的实际伤害。电击实伤、目标之前的状态和本次新增带电请手动处理。';
+  if((block.childElementCount||block.textContent)&&!root.querySelector('[data-electricity-receipt]'))(root.querySelector('.message-content')??root).append(block);
  }
  // On GM world entry and after each encounter ends. A token's source data is read first: asking an
  // unlinked token for its actor builds a synthetic one, which is only wanted
@@ -222,13 +318,23 @@ export function createEldamonElectricityProvider({game,reactionRestriction,fromU
   for(const actor of actors)if(actor)await ledger.prune(actor).catch(onError);
  }
  function register({Hooks,socket:api}={}){
-  socket=api;activeActors.register(Hooks);sourceActors.register(Hooks);receipts.seed();
-  for(const method of ['channel','beginDamage','finishDamage','confirmMixed','candidates','interact','confirmedAction','basicUse'])socket?.register(`electricity:${method}`,async function(payload){try{return {ok:true,value:await ledger[method](payload,game.users.get(this.socketdata.userId))}}catch(error){return {ok:false,error:error.message,...(method==='confirmedAction'&&error.electricityNotApplied===true?{electricityNotApplied:true}:{})}}});
+  // Building the index creates every unlinked Token's Actor, so only the active GM of a world with basic
+  // settlement builds it at ready; elsewhere the first electricity damage or GM turn change does.
+  // An index read before these hooks existed may be stale.
+  socket=api;actorsSeeded=false;actorDocuments.register(Hooks,active()&&worldFeatureEnabled(game,ELECTRICITY_SETTLEMENT_WORLDS)?seedActors:null);receipts.seed();
+  for(const method of ['channel','beginDamage','finishDamage','confirmMixed','confirmShell','applyRetributive','candidates','interact','confirmedAction','basicUse'])socket?.register(`electricity:${method}`,async function(payload){try{return {ok:true,value:await dispatch(method,payload,game.users.get(this.socketdata.userId))}}catch(error){return {...failedReply(error),...(method==='confirmedAction'&&error.electricityNotApplied===true?{electricityNotApplied:true}:{})}}});
   Hooks.on('preCreateChatMessage',decorateReceipt);
   Hooks.on('createChatMessage',(message,options,userId)=>{receipts.remember(message);rememberSource(message);capture(message,options,userId);if(active())ledger.check(message).catch(onError)});
   Hooks.on('updateChatMessage',message=>{receipts.remember(message);rememberSource(message)});Hooks.on('deleteChatMessage',message=>{receipts.forget(message);forgetSource(message)});
-  Hooks.on('renderChatMessageHTML',renderReceipt);
-  for(const phase of ['start','end'])Hooks.on(`pf2e.${phase}Turn`,(combatant,combat)=>{if(active())return ledger.expire({combat,combatant,phase,actors:activeActors.values()}).catch(onError)});
+  Hooks.on('renderChatMessageHTML',(m,html)=>renderReceipt(m,html).catch(onError));
+  for(const hook of ['renderItemSheetPF2e','renderEffectSheetPF2e','renderItemSheetV2'])Hooks.on(hook,(app,html)=>{
+   const item=app.item??app.document,root=html?.[0]??html;
+   if(sourceUuid(item)?.replace('.conditions.Item.','.conditions.')!==S.shocked.replace('.conditions.Item.','.conditions.')||!root?.querySelector||root.querySelector('[data-electricity-shocked]'))return;
+   if(item.system?.description?.value?.includes(shockedAttackNote))return;
+   const note=root.ownerDocument.createElement('p');note.dataset.electricityShocked='';note.textContent=shockedAttackNote;
+   (root.querySelector('[data-tab="description"] .editor, [data-tab="description"]')??root).append(note);
+  });
+  for(const phase of ['start','end'])Hooks.on(`pf2e.${phase}Turn`,(combatant,combat)=>{if(active())return ledger.expire({combat,combatant,phase,actors:cleanupActors()}).catch(onError)});
   Hooks.on('deleteCombat',combat=>encounterEnded(combat).catch(onError));
   Hooks.on('updateCombat',(combat,changes)=>{if((changes.round===0||changes.round===null)&&!combat.started)encounterEnded(combat).catch(onError)});
   if(active())discardSpentRecords().catch(onError);

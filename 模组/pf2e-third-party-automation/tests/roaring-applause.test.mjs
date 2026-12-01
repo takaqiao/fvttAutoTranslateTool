@@ -125,11 +125,14 @@ function fixture({version='8.5.1',immunity={spell:false,slowed:false,fascinated:
   saveState:async({actor,nonce,state,expectedRevision})=>{const r=records.get(nonce);assert.equal(r.revision,expectedRevision);r.state=copy(state);r.revision++;operations.push('save');return copy(r)},
   materialize:async({nonce})=>{operations.push('materialize');records.get(nonce).effects.status=records.get(nonce).context.immunity.spell?'immune':'created';},end:async({nonce})=>{operations.push('end');records.get(nonce).effects.status='ended';},endFascination:async()=>operations.push('end-fascination'),renew:async()=>operations.push('renew'),restoreFinite:async()=>operations.push('finite')};
  for(const uid of ['gm','player']){
-  const game={world:{id:'ujx5r8oipw7ercdr'},system:{id:'pf2e',version},user:users.get(uid),users,actors:new Map([[caster.id,caster],[targetActor.id,targetActor]]),scenes:new Map([[scene.id,scene]]),combats:new Map([[combat.id,combat]]),messages,time:{worldTime:100},settings:{get:()=> 'public'},pf2e:{settings:{iwr},ConditionManager:{conditions:new Map(['slowed','fascinated'].map(slug=>[slug,{type:'condition',uuid:slug==='slowed'?'Compendium.pf2e.conditionitems.Item.xYTAsEpcJE1Ccni3':'Compendium.pf2e.conditionitems.Item.AdPVz7rbaVSRxHFg',system:{slug}}]))}}};game.scenes.current=scene;
+  const game={modules:new Map([['pf2e-toolbelt',{active:true}]]),world:{id:'ujx5r8oipw7ercdr'},system:{id:'pf2e',version},user:users.get(uid),users,actors:new Map([[caster.id,caster],[targetActor.id,targetActor]]),scenes:new Map([[scene.id,scene]]),combats:new Map([[combat.id,combat]]),messages,time:{worldTime:100},settings:{get:()=> 'public'},pf2e:{settings:{iwr},ConditionManager:{conditions:new Map(['slowed','fascinated'].map(slug=>[slug,{type:'condition',uuid:slug==='slowed'?'Compendium.pf2e.conditionitems.Item.xYTAsEpcJE1Ccni3':'Compendium.pf2e.conditionitems.Item.AdPVz7rbaVSRxHFg',system:{slug}}]))}}};game.scenes.current=scene;
   if(realEffects&&uid==='gm')Object.assign(effects,createRoaringEffects({game,fromUuid:async u=>docs.get(u),randomId:()=>`op${++serial}`}));
   const handlers=new Map(),hookMap=new Map(),adapters=new Map();
   const socket={register:(n,fn)=>handlers.set(n,fn),executeAsUser:async(n,to,p)=>clients[to].handlers.get(n).call({socketdata:{userId:uid}},copy(p)),executeForEveryone:async(n,p)=>Promise.all(Object.values(clients).map(c=>c.handlers.get(n).call({socketdata:{userId:uid}},copy(p))))};
-  const Hooks={on:(n,fn)=>{hookMap.set(n,fn);return n},off:n=>hookMap.delete(n)};
+  const subscriptions=new Map(),Hooks={
+   on(name,fn){const group=subscriptions.get(name)??new Set();group.add(fn);subscriptions.set(name,group);hookMap.set(name,(...args)=>Promise.all([...group].map(cb=>cb(...args))));return fn;},
+   off(name,fn){subscriptions.get(name)?.delete(fn);}
+  };
   const nativeCasts={addInvocationAdapter:(k,v)=>adapters.set(k,v)};
   const saveEvidence={inspectResultContinuity:()=>({status:'current',reason:null}),register:()=>{},track:m=>{tracked.push([uid,m.uuid]);return true},cleanup:()=>{}};
   const provider=createRoaringApplause({game,fromUuid:async u=>docs.get(u),nativeCasts,effects,saveEvidence,onError:e=>errors.push(e),onManual:e=>manual.push(e),onClap:e=>claps.push(e),randomId:()=>`nonce${++serial}`});provider.register({Hooks,socket});clients[uid]={provider,game,handlers,hookMap,adapters,Hooks,socket,saveEvidence};
@@ -240,7 +243,7 @@ for(const boundary of ['target-actor','card-target','duplicate-payment'])test(`t
 test('unrelated spell keeps original continuation and no enrollment',async()=>{const f=fixture();f.item.sourceId='other';assert.equal(await f.run(),'passthrough');assert.equal(f.records.size,0);});
 for(const mode of ['veto','missing-time','wrong-payment','turn-changed','gm-changed'])test(`${mode} never creates a managed source or retries`,async()=>{const f=fixture({mode});await assert.rejects(f.run());assert.equal(f.counts(),1);assert.equal(f.records.size,0);});
 test('disrupted native cast creates no source',async()=>{const f=fixture({mode:'disrupted'});await f.run();assert.equal(f.counts(),1);assert.equal(f.records.size,0);});
-test('unknown IWR does not mistake native false for no immunity',async()=>{const f=fixture({iwr:false});await assert.rejects(f.run());assert.equal(f.records.size,0);assert.equal(f.entry.system.slots.slot3.value,2);});
+test('unknown IWR does not mistake native false for no immunity',async()=>{const f=fixture({iwr:false});assert.equal(await f.run(),'passthrough');assert.equal(f.records.size,0);assert.equal(f.entry.system.slots.slot3.value,2);});
 test('whole spell immunity is a proven fact, not a fabricated save',async()=>{const f=fixture({immunity:{spell:true,slowed:false,fascinated:false}});await f.run();assert.equal([...f.records.values()][0].context.immunity.spell,true);assert.equal([...f.records.values()][0].state.result,null);});
 test('claim veto stops without card marker/retry',async()=>{const f=fixture({mode:'claim-veto'});await assert.rejects(f.run());assert.equal(f.counts(),1);assert.equal(f.records.size,0);});
 test('card marker write veto never announces or tracks',async()=>{const f=fixture({mode:'card-veto'});await assert.rejects(f.run());assert.equal(f.tracked.length,0);assert.equal(f.counts(),1);assert.ok([...f.records.values()][0].state.manualReview);});
@@ -248,7 +251,7 @@ test('verified save materializes once; unverified revision stays manual',async()
 test('caster next end expires when another combat is viewed',async()=>{const f=fixture();await f.run();f.game.combat={id:'unrelated'};f.combat.turn=1;f.combatant.flags.pf2e.roundOfLastTurnEnd=4;await f.clients.gm.provider.reconcile();assert.equal(f.operations.filter(o=>o==='end').length,0);f.combat.round=5;f.combatant.flags.pf2e.roundOfLastTurnEnd=5;await f.clients.gm.provider.reconcile();await f.clients.gm.provider.reconcile();assert.equal(f.operations.filter(o=>o==='end').length,1);});
 test('caster death preserves known deadline while clock cap still ends',async()=>{const f=fixture();await f.run();f.caster.canAct=false;f.caster.isDead=true;await f.clients.gm.provider.reconcile();assert.equal(f.operations.includes('end'),false);f.game.time.worldTime=700;await f.clients.gm.provider.reconcile();assert.equal(f.operations.filter(o=>o==='end').length,1);});
 
-test('second same-target source cannot spend a slot',async()=>{const f=fixture();await f.run();await assert.rejects(f.run());assert.equal(f.entry.system.slots.slot3.value,1);assert.equal(f.records.size,1);});
+test('a second source on a managed target uses native Cast for manual stacking',async()=>{const f=fixture();await f.run();assert.equal(await f.run(),'passthrough');assert.equal(f.entry.system.slots.slot3.value,1);assert.equal(f.records.size,1);});
 test('after-native source incapacitation does not invalidate already completed casting',async()=>{const f=fixture();const original=f.next.withOutcome;f.next.withOutcome=async data=>{const out=await original(data);f.caster.canAct=false;return out};await f.run();assert.equal(f.records.size,1);});
 test('forged source notice from player cannot enroll old card',async()=>{const f=fixture();await f.run();const fn=f.clients.gm.handlers.get('roaring-applause:notice');const before=f.tracked.length;const response=await fn.call({socketdata:{userId:'player'}},{messageUuid:[...f.messages.values()][0].uuid});assert.equal(response.ok,false);assert.equal(f.tracked.length,before);});
 test('source receipt rollback before claiming prevents creation',async()=>{const f=fixture();const original=f.next.withOutcome;f.next.withOutcome=async data=>{const out=await original(data);f.caster.flags[ID].nativeCasts=[];return out};await assert.rejects(f.run());assert.equal(f.records.size,0);assert.equal(f.counts(),1);});
@@ -320,3 +323,40 @@ test('an unrelated combatant update cannot consume a start while reconciliation 
 });
 
 for(const version of ['8.6.0','9.0.0'])test('Roaring Applause captures the running PF2e version '+version,async()=>{const f=await activeReactionSource({version,realEffects:true});const r=f.effects.list(f.targetActor)[0];assert.equal(r.context.immunity.systemVersion,version);assert.equal(r.effects.status,'created');for(const c of Object.values(f.clients))assert.equal(c.provider.reactionRestriction(f.targetActor).status,'restricted');f.game.system.version='changed';assert.equal(f.clients.gm.provider.reactionRestriction(f.targetActor).status,'manual')});
+
+test('heightened, private, multiple-target and out-of-turn casts continue at the original entry once',async()=>{
+ for(const change of [(f,o)=>o.rank=6,(f,o)=>o.messageMode='blind',(f,o)=>o.rollMode='gmroll',f=>f.clients.player.game.user.targets.clear(),f=>f.clients.player.game.user.targets.add({document:f.token}),f=>f.combat.turn=1,f=>f.clients.player.game.modules.clear()]){
+  const f=fixture(),options={rank:3};change(f,options);
+  assert.equal(await f.clients.player.provider.interceptCast({item:f.item,entry:f.entry,options},f.next),'passthrough');
+  assert.equal(f.counts(),1);assert.equal(f.records.size,0);
+ }
+});
+
+test('turn hooks reread only pending owners and resolve the original caster without enumerating other scenes',async t=>{
+ const f=await activeReactionSource(),c=f.clients.gm,records=[...f.records.values()];
+ const imported={id:'archive',uuid:'Actor.archive'},terminal=copy(records[0]);
+ terminal.state.sourceNonce='archived';terminal.state.source.targetActorUuid=imported.uuid;
+ terminal.state.status='ended';terminal.effects.status='ended';
+ f.records.set('archived',terminal);f.game.actors.set(imported.id,imported);await c.hookMap.get('createActor')(imported);
+ const reads=[],list=f.effects.list;f.effects.list=a=>{reads.push(a.uuid);return list(a)};
+ const noWalk=()=>assert.fail('turn enumerated unrelated world or scene documents');
+ f.game.actors.values=noWalk;f.game.scenes.values=noWalk;f.target.parent.tokens.values=noWalk;
+ for(const [name,args] of [['updateCombat',[f.combat,{turn:0}]],['pf2e.endTurn',[]],['pf2e.startTurn',[]],['updateCombatant',[f.enemy,{initiative:20},{},'gm']]]){
+  reads.length=0;await c.hookMap.get(name)(...args);
+  assert.deepEqual(reads,[f.targetActor.uuid],name);t.diagnostic(JSON.stringify({event:name,world:0,tokens:0,effectOwners:reads.length}));
+ }
+ assert.equal(c.provider.listSources({message:{uuid:terminal.state.source.originalMessageUuid}}).length,2);
+});
+
+test('scene import, delta, rebind and delete update hidden synthetic lifecycle membership and retain cleanup-only sources',async()=>{
+ const f=await activeReactionSource(),c=f.clients.gm,model=copy([...f.records.values()][0]);
+ const scene={id:'hidden',tokens:new Map()},token={id:'t',uuid:'Scene.hidden.Token.t',parent:scene,hidden:true,actorLink:false};scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);
+ const bind=id=>{const actor={id,uuid:token.uuid+'.Actor.'+id,isToken:true,token};token.actor=actor;return actor;};
+ const add=(actor,nonce)=>{const rec=copy(model);rec.state.sourceNonce=nonce;rec.state.source.targetActorUuid=actor.uuid;rec.state.source.targetTokenUuid=token.uuid;rec.state.status='ended';rec.effects.status='created';f.records.set(nonce,rec);return rec;};
+ const first=bind('base'),a=add(first,'first');await c.hookMap.get('createScene')(scene);await c.provider.reconcile();assert.equal(a.effects.status,'ended');
+ f.records.delete('first');await c.hookMap.get('updateActor')(first,{flags:{[ID]:{'-=roaringApplause':null}}});
+ const b=add(first,'delta');await c.hookMap.get('updateToken')(token,{['delta.flags.'+ID+'.roaringApplause.sources.delta']:b});await c.provider.reconcile();assert.equal(b.effects.status,'ended');
+ const second=bind('new'),d=add(second,'rebound');await c.hookMap.get('updateToken')(token,{actorId:second.id});await c.provider.reconcile();assert.equal(d.effects.status,'ended');
+ const third=bind('imported'),e=add(third,'scene-import');await c.hookMap.get('updateScene')(scene,{tokens:[{_id:token.id,actorId:third.id}]});await c.provider.reconcile();assert.equal(e.effects.status,'ended');
+ scene.tokens.delete(token.id);await c.hookMap.get('deleteToken')(token);e.effects.status='created';await c.provider.reconcile();assert.equal(e.effects.status,'created');
+});

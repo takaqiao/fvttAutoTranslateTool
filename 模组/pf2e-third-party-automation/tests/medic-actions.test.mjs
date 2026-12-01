@@ -22,10 +22,10 @@ function fixture({degree=2,branch='treat-condition',rollMutation=()=>{},facts={d
  const entities=new Map([actor,patient,healer,target,treat,visit,condition].map(x=>[x.uuid,x]));
  const deps={game,fromUuid:async uuid=>entities.get(uuid),choose:async({choices})=>choices.find(c=>c.value===branch)?.value??choices[0]?.value,requestFacts:async()=>facts,distance:()=>5,commitActivity:async x=>records.commits.push(x.cost),delegateTreatment:async x=>{
   records.delegated.push([x.branch,x.actor.uuid,x.target.uuid,x.user.id]);
-  const proof={nonce:x.continuation.nonce,cardId:x.message.id,actorUuid:actor.uuid,targetUuid:target.uuid,branch:x.branch,checkKind:'statistic',checkId:'delegated-check'};
-  const check=doc({id:'delegated-check',author:owner,speaker:{actor:actor.id},rolls:[{total:25,options:{degreeOfSuccess:2}}],flags:{pf2e:{context:{type:'skill-check',outcome:'success',options:[`${M}:medic-${x.branch==='battle-medicine'?'workbench':'native'}:${proof.nonce}`],target:{actor:patient.uuid,token:target.uuid}}},[M]:{[x.branch==='battle-medicine'?'medicWorkbench':'medicNative']:proof}}});game.messages.set(check.id,check);
-  const result=doc({id:'delegated-result',author:owner,speaker:{actor:actor.id},flags:{treat_wounds_battle_medicine:{id:target.id,healerId:actor.id,dos:2,healing:8},[M]:{medicWorkbench:proof}}});game.messages.set(result.id,result);
-  return {status:'delegated',checkId:check.id,...x.branch==='battle-medicine'?{resultId:result.id}:{}};
+  if(x.branch==='battle-medicine')return {status:'handoff'};
+  const proof={nonce:x.continuation.nonce,cardId:x.message.id,actorUuid:actor.uuid,targetUuid:target.uuid,branch:x.branch};
+  const check=doc({id:'delegated-check',author:owner,speaker:{actor:actor.id},rolls:[{total:25,options:{degreeOfSuccess:2}}],flags:{pf2e:{context:{type:'skill-check',outcome:'success',options:[`${M}:medic-native:${proof.nonce}`],target:{actor:patient.uuid,token:target.uuid}}},[M]:{medicNative:proof}}});game.messages.set(check.id,check);
+  return {status:'delegated',checkId:check.id};
  },rollCheck:async({nonce,dc})=>{
   records.rolls++;await rollMutation({condition,game,actor,target});
   const roll={total:25,options:{degreeOfSuccess:degree}};
@@ -50,10 +50,10 @@ test('condition changed during native dialog is not overwritten',async()=>{const
 test('a condition granted by a source during the native roll is not detached or reduced',async()=>{const f=fixture({rollMutation:({condition})=>{condition.flags={pf2e:{grantedBy:{id:'source-effect'}}};}});await assert.rejects(()=>f.api.executeUsage(f.context()));assert.equal(f.condition.system.value.value,2);assert.deepEqual(f.condition.flags.pf2e.grantedBy,{id:'source-effect'});assert.equal(f.patient.items.get('condition'),f.condition);});
 test('rerolled native receipt is rejected',async()=>{const f=fixture();const original=f.deps.rollCheck;f.deps.rollCheck=async a=>{const r=await original(a);r.message.flags.pf2e.context.isReroll=true;return r;};await assert.rejects(()=>f.create().executeUsage(f.context()));assert.equal(f.condition.system.value.value,2);});
 for(const [name,change]of [['non-owner',f=>f.owner.active=false],['draft/send',f=>f.ctx.message.flags[M].usageInput.actualUse=false],['foreign actor',f=>f.ctx.message.speaker.actor='other'],['inactive GM',f=>f.game.users.activeGM={id:'elsewhere'}]])test(`rejects ${name} before rolling`,async()=>{const f=fixture();f.ctx=f.context();change(f);await assert.rejects(()=>f.api.executeUsage(f.ctx));assert.equal(f.records.rolls,0);});
-for(const [branch,cost]of [['battle-medicine',1],['treat-poison',1],['administer-first-aid',2],['treat-condition',2]])test(`Visitation ${branch} commits ${cost} actions once and opens its owner's native treatment without movement confirmation`,async()=>{const f=fixture({branch});const m=f.message(f.visit);await f.api.executeUsage(f.context(m,f.visit));assert.deepEqual(f.records.commits,[cost]);assert.equal(m.flags[M].medic.status,'done');assert.equal(m.flags[M].medic.movementConfirmation,undefined);await f.api.continueUsage(m,f.owner);await f.api.executeUsage(f.context(m,f.visit));assert.equal(f.records.rolls,branch==='treat-condition'?1:0);assert.equal(f.records.delegated.length,branch==='treat-condition'?0:1);if(branch!=='treat-condition')assert.deepEqual(f.records.delegated[0],[branch,'Actor.healer','Scene.scene.Token.t','owner']);});
+for(const [branch,cost]of [['treat-poison',1],['administer-first-aid',2],['treat-condition',2]])test(`Visitation ${branch} commits ${cost} actions once and opens its owner's native treatment without movement confirmation`,async()=>{const f=fixture({branch});const m=f.message(f.visit);await f.api.executeUsage(f.context(m,f.visit));assert.deepEqual(f.records.commits,[cost]);assert.equal(m.flags[M].medic.status,'done');assert.equal(m.flags[M].medic.movementConfirmation,undefined);await f.api.continueUsage(m,f.owner);await f.api.executeUsage(f.context(m,f.visit));assert.equal(f.records.rolls,branch==='treat-condition'?1:0);assert.equal(f.records.delegated.length,branch==='treat-condition'?0:1);if(branch!=='treat-condition')assert.deepEqual(f.records.delegated[0],[branch,'Actor.healer','Scene.scene.Token.t','owner']);});
 test('cancelled native treatment keeps the committed flourish and reports cancellation',async()=>{const f=fixture();f.deps.requestFacts=async()=>null;const api=f.create(),m=f.message(f.visit),result=await api.executeUsage(f.context(m,f.visit));assert.equal(result.status,'cancelled');await assert.rejects(()=>api.executeUsage(f.context(f.message(f.visit,'second'),f.visit)));assert.equal(f.records.rolls,0);assert.deepEqual(f.records.commits,[2]);});
 test('Visitation validates current tools before opening native treatment',async()=>{const f=fixture(),m=f.message(f.visit);f.actor.handsFree=0;await assert.rejects(()=>f.api.executeUsage(f.context(m,f.visit)));assert.equal(f.records.rolls,0);assert.equal(f.records.delegated.length,0);});
-for(const branch of ['battle-medicine','treat-poison','administer-first-aid','treat-condition'])test(`Visitation ${branch} settles for its original patient without measuring the GM-adjudicated movement`,async()=>{
+for(const branch of ['treat-poison','administer-first-aid','treat-condition'])test(`Visitation ${branch} settles for its original patient without measuring the GM-adjudicated movement`,async()=>{
  const f=fixture({branch}),m=f.message(f.visit);let measurements=0;delete f.deps.distance;
  f.healer.object={distanceTo(){measurements++;return 60;}};f.target.object={document:f.target};
  const api=f.create();await api.executeUsage(f.context(m,f.visit));await api.continueUsage(m,f.owner,{movementConfirmed:true});
@@ -100,9 +100,9 @@ test('a check reconstructed by native ChatMessage creation retains its valid res
 test('inconsistent native outcome and roll degree never apply a condition',async()=>{const f=fixture();const original=f.deps.rollCheck;f.deps.rollCheck=async args=>{const r=await original(args);r.message.flags.pf2e.context.outcome='criticalFailure';return r;};await assert.rejects(()=>f.create().executeUsage(f.context()));assert.equal(f.condition.system.value.value,2);});
 test('another native flourish in this turn blocks Visitation',async()=>{const f=fixture();const prior=f.message(f.treat,'prior');prior.flags[M].medicObservedFlourishTurn='fight:1:0';prior.flags.pf2e.origin.rollOptions=['origin:action:slug:use-action','origin:item:trait:flourish'];await assert.rejects(()=>f.api.executeUsage(f.context(f.message(f.visit),f.visit)));assert.deepEqual(f.records.commits,[]);});
 test('copying a completed card cannot steal its original continuation',async()=>{const f=fixture();const m=f.message(f.visit);await f.api.executeUsage(f.context(m,f.visit));const copied=f.message(f.visit,'copy','use');copied.flags[M].medic=structuredClone(m.flags[M].medic);await assert.rejects(()=>f.api.continueUsage(copied,f.owner));assert.equal(f.records.rolls,1);});
-for(const branch of ['battle-medicine','treat-poison','administer-first-aid','treat-condition'])test(`Visitation ${branch} runs native UI on its author client and returns the exact result to the GM`,async()=>{const f=fixture({branch}),m=f.message(f.visit);f.game.user.targets=new Set([{uuid:'Scene.scene.Token.wrong'}]);f.owner.targets=new Set();await f.api.executeUsage(f.context(m,f.visit));await f.api.continueUsage(m,f.owner,{movementConfirmed:true});assert.deepEqual(f.records.nativeClients,['owner']);assert.equal(f.records.requests[0].name,'medic:execute');assert.equal(f.records.requests[0].userId,'owner');assert.equal(m.flags[M].medic.status,'done');assert.equal(m.flags[M].medicExecution.status,'done');assert.equal(m.flags[M].medicExecution.result.checkId,branch==='treat-condition'?'check1':'delegated-check');});
+for(const branch of ['treat-poison','administer-first-aid','treat-condition'])test(`Visitation ${branch} runs native UI on its author client and returns the exact result to the GM`,async()=>{const f=fixture({branch}),m=f.message(f.visit);f.game.user.targets=new Set([{uuid:'Scene.scene.Token.wrong'}]);f.owner.targets=new Set();await f.api.executeUsage(f.context(m,f.visit));await f.api.continueUsage(m,f.owner,{movementConfirmed:true});assert.deepEqual(f.records.nativeClients,['owner']);assert.equal(f.records.requests[0].name,'medic:execute');assert.equal(f.records.requests[0].userId,'owner');assert.equal(m.flags[M].medic.status,'done');assert.equal(m.flags[M].medicExecution.status,'done');assert.equal(m.flags[M].medicExecution.result.checkId,branch==='treat-condition'?'check1':'delegated-check');});
 test('direct Treat Condition leaves source facts on GM and runs the native check on its original owner',async()=>{const f=fixture(),m=f.message();await f.api.executeUsage(f.context(m));assert.deepEqual(f.records.nativeClients,['owner']);assert.equal(f.condition.system.value.value,1);assert.equal(f.game.messages.get('check1').author.id,'owner');assert.equal(m.flags[M].medic.dc,undefined);});
-test('a medical owner execution request from another player cannot replay an already completed treatment',async()=>{const f=fixture({branch:'battle-medicine'}),m=f.message(f.visit);await f.api.executeUsage(f.context(m,f.visit));const response=await f.callOwner({messageId:m.id,nonce:'use'},f.owner);assert.equal(response.ok,false);assert.equal(f.records.nativeClients.length,1);assert.equal(f.records.rolls,0);});
+test('a medical owner execution request from another player cannot replay an already completed treatment',async()=>{const f=fixture({branch:'treat-poison'}),m=f.message(f.visit);await f.api.executeUsage(f.context(m,f.visit));const response=await f.callOwner({messageId:m.id,nonce:'use'},f.owner);assert.equal(response.ok,false);assert.equal(f.records.nativeClients.length,1);assert.equal(f.records.rolls,0);});
 test('missing owner connection fails without running a GM substitute or replaying a committed treatment',async()=>{const f=fixture(),m=f.message();await assert.rejects(()=>createMedicActions(f.deps).executeUsage(f.context(m)));assert.equal(f.records.rolls,0);await f.api.executeUsage(f.context(m));assert.equal(f.records.rolls,0);});
 test('a foreign-author check returned by the native owner executor cannot apply a condition',async()=>{const f=fixture(),original=f.deps.rollCheck;f.deps.rollCheck=async args=>{const result=await original(args);result.message.author=f.gm;return result;};await assert.rejects(()=>f.create().executeUsage(f.context()));assert.equal(f.condition.system.value.value,2);});
 test('a native callback with a different saved roll is rejected before the GM changes a condition',async()=>{const f=fixture(),original=f.deps.rollCheck;f.deps.rollCheck=async args=>{const result=await original(args);result.message.rolls=[{total:27,options:{degreeOfSuccess:3}}];result.message.flags.pf2e.context.outcome='criticalSuccess';return result;};await assert.rejects(()=>f.create().executeUsage(f.context()));assert.equal(f.condition.system.value.value,2);});
@@ -114,7 +114,41 @@ for(const branch of ['treat-poison','administer-first-aid'])test(`delegated nati
  const api=f.create();await api.executeUsage(f.context(m,f.visit));await api.continueUsage(m,f.owner,{movementConfirmed:true});assert.equal(m.flags[M].medic.status,'done');
  assert.equal(f.game.messages.get('delegated-check').flags.pf2e.context.outcome,undefined);
 });
-for(const field of ['nonce','targetUuid','checkId'])test(`a mismatched Workbench result ${field} cannot complete the activity`,async()=>{const f=fixture({branch:'battle-medicine'}),original=f.deps.delegateTreatment,m=f.message(f.visit);f.deps.delegateTreatment=async args=>{const result=await original(args);f.game.messages.get(result.resultId).flags[M].medicWorkbench={...f.game.messages.get(result.resultId).flags[M].medicWorkbench,[field]:'wrong'};return result;};const api=f.create();await assert.rejects(()=>api.executeUsage(f.context(m,f.visit)));assert.notEqual(m.flags[M].medic.status,'done');});
+test('Visitation records battle medicine once and waits for its author to open Workbench for the original patient',async()=>{
+ const f=fixture({branch:'battle-medicine'}),m=f.message(f.visit);
+ const result=await f.api.executeUsage(f.context(m,f.visit));
+ assert.equal(result.status,'waiting');assert.match(result.result,/1 动作与华丽/);
+ assert.deepEqual(f.records.commits,[1]);assert.deepEqual(f.records.nativeClients,[]);
+ await assert.rejects(()=>f.api.continueUsage(m,f.gm,{openWorkbench:true}),/原使用者/);
+ await Promise.all([f.api.continueUsage(m,f.owner,{openWorkbench:true}),f.create().continueUsage(m,f.owner,{openWorkbench:true})]);
+ assert.equal(m.flags[M].medic.status,'manual');assert.equal(m.flags[M].medicExecution.result.checkId,undefined);
+ assert.deepEqual(f.records.delegated,[['battle-medicine',f.actor.uuid,f.target.uuid,f.owner.id]]);assert.deepEqual(f.records.commits,[1]);
+ await f.create().executeUsage(f.context(m,f.visit));assert.equal(f.records.nativeClients.length,1);
+});
+for(const [label,change] of Object.entries({
+ 'turn ended':f=>f.game.combat.round++,
+ 'patient changed':f=>f.target.actor={uuid:'Actor.other'},
+ 'healer removed':f=>f.healer.parent.tokens.delete(f.healer.id)
+}))test(`a battle medicine handoff preserves the committed flourish when the ${label}`,async()=>{
+ const f=fixture({branch:'battle-medicine'}),m=f.message(f.visit);await f.api.executeUsage(f.context(m,f.visit));change(f);
+ await assert.rejects(()=>f.api.continueUsage(m,f.owner,{openWorkbench:true}));
+ assert.deepEqual(f.records.commits,[1]);assert.deepEqual(f.records.nativeClients,[]);
+});
+for(const [label,change] of Object.entries({
+ 'no adjustable condition':f=>f.patient.items.clear(),
+ 'GM cancels':f=>f.deps.requestFacts=async()=>null,
+ 'ongoing cause':f=>f.deps.requestFacts=async()=>({dc:33,restricted:false,continuous:true}),
+ 'condition changes during GM review':f=>f.deps.requestFacts=async()=>{f.condition.system.value.value=3;return {dc:20,restricted:false,continuous:false}}
+}))test(`standalone Treat Condition records no actions when ${label}`,async()=>{
+ const f=fixture(),m=f.message();change(f);
+ const result=await f.create().executeUsage(f.context(m));assert.equal(result.status,'cancelled');assert.match(result.result,/未记录动作/);
+ assert.equal(m.flags[M].medic.cost,0);assert.equal(f.records.rolls,0);assert.deepEqual(f.records.commits,[]);
+ await f.create().executeUsage(f.context(m));assert.deepEqual(f.records.commits,[]);assert.equal(f.records.rolls,0);
+});
+test('standalone Treat Condition keeps two committed actions when the author closes the native check',async()=>{
+ const f=fixture(),m=f.message();f.deps.rollCheck=async()=>null;
+ const result=await f.create().executeUsage(f.context(m));assert.equal(result.status,'cancelled');assert.match(result.result,/已记录 2 动作/);assert.deepEqual(f.records.commits,[2]);
+});
 test('default native Medicine clone preserves its check pipeline, pins target and avoids generic Counteract state',async()=>{const f=fixture({degree:3});const check=f.deps.rollCheck;f.actor.getStatistic=()=>({clone(data){assert.deepEqual(data.check.domains,['counteract-check']);return {check:{roll:async args=>{context=args;const receipt=await check({nonce:'use',dc:args.dc.value});await args.callback(receipt.roll,'criticalSuccess',receipt.message);}}};}});f.deps.rollCheck=undefined;let context;
  await f.create().executeUsage(f.context());assert.equal(context.token,f.healer);assert.deepEqual(context.target.getActiveTokens(true,true),[f.target]);assert.equal(context.target.uuid,f.patient.uuid);assert.equal(context.messageMode,'blind');assert.equal(context.dc.visible,false);assert.equal(context.dc.slug,'medicine');assert.equal(context.extraRollOptions.includes('counteract'),false);assert.equal(context.skipDialog,false);assert.equal(f.patient.items.has('condition'),false);
 });
@@ -135,4 +169,34 @@ test('installed StatisticCheck applies Medicine-check modifiers, degree adjustme
  const NativeCheck=new Function(...Object.keys(env),`return (${classCode});`)(...Object.values(env));
  const statistic=domains=>{const parent={actor:f.actor,slug:'medicine',label:'Medicine',domains:['medicine','skill-check'],modifiers:[modifier(8)],createRollOptions:()=>new Set()};parent.check=new NativeCheck(parent,{domains:parent.domains,check:{type:'skill-check',domains}});parent.clone=({check})=>statistic([...domains,...check.domains]);return parent;};
  f.actor.getStatistic=()=>statistic(['medicine-check']);await f.create().executeUsage(f.context());assert.equal(observed.before,1);assert.equal(observed.after,1);assert.equal(observed.context.target.token,f.target);assert.equal(observed.context.domains.includes('counteract-check'),true);assert.equal(f.patient.items.has('condition'),false);
+});
+
+test('an uncommitted Visitation choice leaves the flourish available to the following use',async()=>{
+ const f=fixture(),handlers=new Map(),api=createMedicActions({...f.deps,choose:async()=>null});
+ api.register({Hooks:{on(name,fn){handlers.set(name,fn);return name},off(){}}});
+ const cancelled=f.message(f.visit,'cancelled');
+ cancelled.flags.pf2e.origin.rollOptions=['origin:action:slug:use-action','origin:item:trait:flourish'];
+ cancelled.updateSource=patch=>{cancelled.flags[M].medicObservedFlourishTurn=patch[`flags.${M}.medicObservedFlourishTurn`]};
+ handlers.get('preCreateChatMessage')(cancelled);
+ assert.equal((await api.executeUsage(f.context(cancelled,f.visit))).status,'cancelled');
+ await f.api.executeUsage(f.context(f.message(f.visit,'next'),f.visit));
+ assert.deepEqual(f.records.commits,[2]);assert.equal(f.records.rolls,1);
+});
+
+test('the original card opens battle medicine only when its author controls the healer and targets the original patient',async t=>{
+ const f=fixture({branch:'battle-medicine'}),m=f.message(f.visit);
+ await f.api.executeUsage(f.context(m,f.visit));f.game.modules.set('xdy-pf2e-workbench',{active:true});
+ const requests=[],errors=[],parts=[];
+ const node=()=>({append(...children){parts.push(...children)},addEventListener(_event,fn){this.click=fn}});
+ const canvas={tokens:{controlled:[{document:f.healer}]}},originalCanvas=globalThis.canvas,originalDocument=globalThis.document;
+ globalThis.canvas=canvas;globalThis.document={createElement:node};
+ t.after(()=>{globalThis.canvas=originalCanvas;globalThis.document=originalDocument});
+ const owner=createMedicActions({...f.deps,game:f.ownerGame,onError:error=>errors.push(error.message)});
+ owner.register({Hooks:{on(_event,fn){return fn},off(){}},socket:{register(){},executeAsUser(...args){requests.push(args)}}});
+ owner.renderChatMessage(m,{...node(),querySelector:()=>null});
+ const button=parts.find(part=>part.click);assert.ok(button);
+ f.owner.targets=new Set([{document:f.healer}]);await button.click();assert.match(errors[0],/原患者/);assert.equal(requests.length,0);
+ f.owner.targets=new Set([{document:f.target}]);await button.click();
+ assert.deepEqual(requests,[['continueMedic',f.gm.id,{messageId:m.id,nonce:'use',openWorkbench:true}]]);
+ parts.length=0;m.isContentVisible=false;owner.renderChatMessage(m,{...node(),querySelector:()=>null});assert.equal(parts.length,0);
 });

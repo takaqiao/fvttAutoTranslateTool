@@ -8,19 +8,22 @@ import {GLIMPSE_SOURCES as S,glimpseSourceId,glimpseEncounter,glimpseCandidates,
 import {compileGlimpseResistance,withGlimpseResistance,repentParams,glimpseMarker,glimpseLevelSupported} from './glimpse-native.mjs';
 import {glimpseWorld} from './glimpse-compat.mjs';
 import {glimpseExpiryFor} from './glimpse-expiry.mjs';
+import {createGlimpseStatus} from './glimpse-status.mjs';
+import {UserFacingError,failedReply,replyError} from './errors.mjs';
 const values=c=>Array.from(c?.values?.()??c??[]),author=m=>m?.author?.id??m?.user?.id??m?.user,random=()=>globalThis.foundry?.utils?.randomID?.(24)??crypto.randomUUID(),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b),brand=Symbol('native-glimpse-scope');
 const keyOf=s=>`${s.damageMessageId}:${s.rollIndex}:${s.tokenUuid}`;
 /** Awaitable, source-bound reaction. All resource mutation is elected-GM work;
  * only a private live source-client scope may enter the original native call. */
-export function createGlimpseProvider({game,reactionRestriction,fromUuid=globalThis.fromUuid,getRollContext,compat,choose,publishUse,reactionResources=createShieldReactionResources({game,reactionRestriction}),show=showNativeChoice,onError=console.error,onUnsupported=()=>globalThis.ui?.notifications?.warn?.('本次伤害按原生流程结算；救赎瞥视未自动触发，也未消耗反应。如适用，请手动处理。')}={}){
+export function createGlimpseProvider({game,reactionRestriction,fromUuid=globalThis.fromUuid,getRollContext,compat,choose,publishUse,reactionResources=createShieldReactionResources({game,reactionRestriction}),show=showNativeChoice,onError=console.error,onUnsupported=()=>globalThis.ui?.notifications?.warn?.('本次伤害照常结算；救赎瞥视未自动触发，也未消耗反应。如适用，请手动处理。')}={}){
  const live=new Map(),plans=new WeakSet(),queue=new SerialActions(),pendingUses=new Map();let socket,installation;
  const ready=()=>glimpseWorld(game)&&compat?.ready()&&!game.modules?.get('pf2e-auto-action-tracker')?.active&&game.pf2e?.settings?.iwr!==false;
- const handlesActor=actor=>ready()&&actor?.type==='character'&&glimpseLevelSupported(actor.level)&&[S.glimpse,S.aura].every(source=>values(actor.items).some(i=>glimpseSourceId(i)===source))&&!values(actor.items).some(i=>glimpseSourceId(i)===S.weight);
+ const hasGlimpse=actor=>actor?.type==='character'&&[S.glimpse,S.aura].every(source=>values(actor.items).some(i=>glimpseSourceId(i)===source));
+ const handlesActor=actor=>ready()&&hasGlimpse(actor)&&glimpseLevelSupported(actor.level)&&!values(actor.items).some(i=>glimpseSourceId(i)===S.weight);
+ const status=createGlimpseStatus({game,manualNote,onError});
  const owner=(actor,user)=>!!user?.active&&actor?.testUserPermission?.(user,'OWNER')===true;
  const gm=()=>{if(!isActiveGM(game)||!ready())throw Error('救赎瞥视主GM、世界或已验证兼容层已改变。');};
  const preferred=actor=>{const users=values(game.users).filter(u=>owner(actor,u));return users.find(u=>!u.isGM&&(u.character?.uuid===actor.uuid||u.character?.id===actor.id))??users.find(u=>!u.isGM)??users.find(u=>u.id===game.users.activeGM?.id)};
  const boundedGame=combat=>({combat,modules:game.modules,messages:game.messages,users:game.users});
- const allClaims=()=>values(game.combats).flatMap(c=>values(c.turns).flatMap(t=>glimpseClaims(t)));
  async function verified(snapshot){const c=await validateGlimpseSource({game,fromUuid,snapshot});if(!c.verified)throw Error(`救赎瞥视来源已改变：${c.unsupportedReason}`);return c}
  function scopeProof(payload,user){
   const p=live.get(payload?.scopeId);if(!p||p.userId!==user?.id||p.leader!==game.users.activeGM?.id||!same(p.snapshot,payload.snapshot)||!owner(p.actor,user)||JSON.stringify(p.damage.toJSON())!==p.damageEvidence)throw Error('没有这个拥有者等待中的原生救赎瞥视调用，或待处理伤害已改变。');
@@ -35,14 +38,14 @@ export function createGlimpseProvider({game,reactionRestriction,fromUuid=globalT
  }
  function currentOption(context,expected){
   const option=glimpseCandidates(context,game).find(o=>o.token.uuid===expected.tokenUuid&&o.actor.uuid===expected.actorUuid&&o.ability.uuid===expected.itemUuid);
-  if(!option||option.combat.id!==expected.combatId||option.combatant.id!==expected.combatantId||option.epoch!==expected.epoch||option.combat.round!==expected.round||option.combat.turn!==expected.turn||!owner(option.actor,game.users.get(expected.userId)))throw Error('救赎瞥视灵光、拥有者、来源或实际回合已改变。');return option;
+  if(!option||option.combat.id!==expected.combatId||option.combatant.id!==expected.combatantId||option.epoch!==expected.epoch||option.combat.round!==expected.round||option.combat.turn!==expected.turn||!owner(option.actor,game.users.get(expected.userId)))throw new UserFacingError('救赎瞥视灵光、拥有者、来源或实际回合已改变。');return option;
  }
  async function choice(context){
-  gm();if(!owner(context.actor,context.user))throw Error('能力选择者不再拥有实际角色。');
+  gm();if(!owner(context.actor,context.user))throw new UserFacingError('能力选择者不再拥有实际角色。');
   let selected;
   if(choose)selected=await choose(context);
   else if(context.user.id===game.user.id)selected=await show(context);
-  else{const r=await socket?.executeAsUser('glimpse:choice',context.user.id,{actorUuid:context.actor.uuid,title:context.title,choices:context.choices});if(!r?.ok)throw Error(r?.error??'敌方拥有者选择未完成。');selected=r.value}
+  else{const r=await socket?.executeAsUser('glimpse:choice',context.user.id,{actorUuid:context.actor.uuid,title:context.title,prompt:context.prompt,cancel:context.cancel,choices:context.choices});if(!r?.ok)throw replyError(r,'敌方拥有者选择未完成。');selected=r.value}
   gm();if(selected!=null&&!context.choices.some(c=>c.value===selected))throw Error('收到未经证明的救赎瞥视选择。');return selected;
  }
  async function updateClaim(nonce,change){
@@ -63,7 +66,7 @@ export function createGlimpseProvider({game,reactionRestriction,fromUuid=globalT
   if(!message){
    if(publishUse)message=await publishUse({...option,claim});
    else if(claim.userId===game.user.id)message=await publishLocal({...option,claim});
-   else{const result=await socket?.executeAsUser('glimpse:card',claim.userId,{nonce:claim.nonce});if(!result?.ok)throw Error(result?.error??'原生反应卡的结果不确定。');message=await exactMessage(result.value)}
+   else{const result=await socket?.executeAsUser('glimpse:card',claim.userId,{nonce:claim.nonce});if(!result?.ok)throw replyError(result,'原生反应卡的结果不确定。');message=await exactMessage(result.value)}
   }
   gm();const origin=message?.flags?.pf2e?.origin;
   if(game.messages.get(message?.id)!==message||author(message)!==claim.userId||message.rolls?.length||message.speaker?.actor!==option.actor.id||origin?.actor!==option.actor.uuid||origin.uuid!==option.ability.uuid||`Scene.${message.speaker?.scene}.Token.${message.speaker?.token}`!==option.token.uuid)throw Error('原生救赎瞥视卡不属于本次付款。');
@@ -73,37 +76,51 @@ export function createGlimpseProvider({game,reactionRestriction,fromUuid=globalT
   const initial=await authenticate(payload,user);
   return queue.run(initial.token.uuid,async()=>{
    let context=await authenticate(payload,user);const key=keyOf(context.snapshot);
-   if(allClaims().some(c=>c.sourceKey===key&&c.status!=='refunded'))throw Error('本次原伤害已处理或不确定，不能重复执行。');
+   if(status.hasClaim(context.snapshot))throw new UserFacingError('本次原伤害已处理或不确定，不能重复执行。');
    for(const initialOption of glimpseCandidates(context,game)){
-    const decisionUser=preferred(initialOption.actor);if(!decisionUser)throw Error('神卫没有在线拥有者。');
+    const decisionUser=preferred(initialOption.actor);if(!decisionUser)throw new UserFacingError('神卫没有在线拥有者。');
     const expected={actorUuid:initialOption.actor.uuid,tokenUuid:initialOption.token.uuid,itemUuid:initialOption.ability.uuid,userId:decisionUser.id,combatId:initialOption.combat.id,combatantId:initialOption.combatant.id,epoch:initialOption.epoch,round:initialOption.combat.round,turn:initialOption.combat.turn};
     if(!genericReactionAvailable(initialOption.actor,boundedGame(initialOption.combat),{reactionRestriction}))continue;
     let resolveUse;const manual=new Promise(resolve=>resolveUse=resolve),pending={expected,payload,user,resolve:resolveUse};pendingUses.set(payload.scopeId,pending);
-    let answer;try{answer=await Promise.race([choice({actor:initialOption.actor,user:decisionUser,title:'救赎瞥视：是否为本次盟友伤害使用反应？',choices:[{value:'use',label:'使用救赎瞥视'},{value:'decline',label:'不使用'}]}).then(value=>({value})),manual])}finally{pendingUses.delete(payload.scopeId)}
-    if(answer.value==null||answer.value==='decline')continue;
-    context=await authenticate(payload,user);let option=currentOption(context,expected);
-    const enemyUser=preferred(context.attacker.actor);if(!enemyUser)throw Error('敌方没有在线拥有者，不能决定忏悔或抗拒。');
-    const mindless=new Set(context.attacker.actor.system?.traits?.value??[]).has('mindless');
-    const decision=mindless?'resist':await choice({actor:context.attacker.actor,user:enemyUser,title:'救赎瞥视：敌方选择本次结果',choices:[{value:'repent',label:'忏悔：盟友不受本次伤害'},{value:'resist',label:'抗拒：盟友获得抗力，之后自身衰弱 2'}]});
-    if(!['repent','resist'].includes(decision))throw Error('敌方尚未完成忏悔／抗拒选择，伤害未应用。');
-    context=await authenticate(payload,user);option=currentOption(context,expected);
-    const nowMindless=new Set(context.attacker.actor.system?.traits?.value??[]).has('mindless');
-    if(!owner(context.attacker.actor,enemyUser)||mindless&&!nowMindless||!mindless&&nowMindless&&decision==='repent')throw Error('敌方决定的资格已改变。');
-    const nonce=random(),claim={...expected,nonce,claimKey:`glimpse:${nonce}`,decision,enemyUserId:enemyUser.id,mindless,sourceKey:key,source:context.snapshot,sourceUserId:user.id,scopeId:payload.scopeId,status:'paid'};
-    await withReactionReservation(option.actor,game,async()=>{
-     gm();const current=await authenticate(payload,user);option=currentOption(current,expected);
-     requireReactionPermitted(option.actor,reactionRestriction);
-     if(!genericReactionAvailable(option.actor,boundedGame(option.combat),{reactionRestriction}))throw Error('本次通用反应已消耗。');
-     const snapshot=await reactionResources.snapshot(option.combatant);gm();const actual=await authenticate(payload,user);currentOption(actual,expected);claim.expiry=glimpseExpiryFor(actual.attacker,game);
-     requireReactionPermitted(option.actor,reactionRestriction);
-     if(!reactionResources.available(snapshot,'generic'))throw Error('Reaction Checker 通用反应已消耗。');
-     const resource=reactionResources.reserve(snapshot,'generic');claim.resource=resource.proof;
-     const previous=option.combatant.flags?.[M]?.reactionBudget,entries=previous?.epoch===claim.epoch?[...previous.entries??[]]:[];
-     entries.push({type:'reaction',cost:1,slug:'glimpse-of-redemption',claimKey:claim.claimKey});
-     await option.combatant.update({[`flags.${M}.reactionBudget`]:{epoch:claim.epoch,entries},[`flags.${M}.glimpseClaims`]:[...structuredClone(glimpseClaims(option.combatant)),claim],...resource.changes});gm();
-    });
-    try{currentOption(await authenticate(payload,user),expected);await card(option,claim,answer.message);currentOption(await authenticate(payload,user),expected)}catch(error){await updateClaim(nonce,{status:'uncertain'}).catch(onError);throw error}
-    return {status:'paid',nonce};
+    const recipients=new Set([user.id,decisionUser.id,...values(game.users).filter(u=>owner(context.actor,u)).map(u=>u.id)]);
+    let stage;
+    const announce=(next,who)=>{stage=next;status.announce(context.snapshot,payload.scopeId,next,who,recipients,socket)};
+    announce('champion',decisionUser);
+    let answer;
+    try{answer=await Promise.race([choice({actor:initialOption.actor,user:decisionUser,title:'救赎瞥视',prompt:'是否为本次盟友伤害使用反应？',cancel:'decline',choices:[{value:'use',label:'使用救赎瞥视'},{value:'decline',label:'不使用'}]}).then(value=>({value})),manual])}
+    catch(error){announce('stopped');throw error}
+    finally{pendingUses.delete(payload.scopeId)}
+    if(answer.value==null||answer.value==='decline'){announce('declined');continue}
+    try{
+     context=await authenticate(payload,user);let option=currentOption(context,expected);
+     const enemyUser=preferred(context.attacker.actor);if(!enemyUser)throw new UserFacingError('敌方没有在线拥有者，不能决定忏悔或抗拒。');
+     const mindless=new Set(context.attacker.actor.system?.traits?.value??[]).has('mindless');
+     recipients.add(enemyUser.id);
+     if(!mindless)announce('enemy',enemyUser);
+     const decision=mindless?'resist':await choice({actor:context.attacker.actor,user:enemyUser,title:'救赎瞥视',prompt:'敌方选择本次结果',choices:[{value:'repent',label:'忏悔：盟友不受本次伤害'},{value:'resist',label:'抗拒：盟友获得抗力，之后自身力竭 2'}]});
+     if(!['repent','resist'].includes(decision)){
+      announce('canceled');
+      throw new UserFacingError('敌方尚未完成忏悔／抗拒选择，伤害未应用。');
+     }
+     context=await authenticate(payload,user);option=currentOption(context,expected);
+     const nowMindless=new Set(context.attacker.actor.system?.traits?.value??[]).has('mindless');
+     if(!owner(context.attacker.actor,enemyUser)||mindless&&!nowMindless||!mindless&&nowMindless&&decision==='repent')throw new UserFacingError('敌方决定的资格已改变。');
+     const nonce=random(),claim={...expected,nonce,claimKey:`glimpse:${nonce}`,decision,enemyUserId:enemyUser.id,mindless,sourceKey:key,source:context.snapshot,sourceUserId:user.id,scopeId:payload.scopeId,status:'paid'};
+     await withReactionReservation(option.actor,game,async()=>{
+      gm();const current=await authenticate(payload,user);option=currentOption(current,expected);
+      requireReactionPermitted(option.actor,reactionRestriction);
+      if(!genericReactionAvailable(option.actor,boundedGame(option.combat),{reactionRestriction}))throw new UserFacingError('本次通用反应已消耗。');
+      const snapshot=await reactionResources.snapshot(option.combatant);gm();const actual=await authenticate(payload,user);currentOption(actual,expected);claim.expiry=glimpseExpiryFor(actual.attacker,game);
+      requireReactionPermitted(option.actor,reactionRestriction);
+      if(!reactionResources.available(snapshot,'generic'))throw new UserFacingError('Reaction Checker 通用反应已消耗。');
+      const resource=reactionResources.reserve(snapshot,'generic');claim.resource=resource.proof;
+      const previous=option.combatant.flags?.[M]?.reactionBudget,entries=previous?.epoch===claim.epoch?[...previous.entries??[]]:[];
+      entries.push({type:'reaction',cost:1,slug:'glimpse-of-redemption',claimKey:claim.claimKey});
+      await option.combatant.update({[`flags.${M}.reactionBudget`]:{epoch:claim.epoch,entries},[`flags.${M}.glimpseClaims`]:[...structuredClone(glimpseClaims(option.combatant)),claim],...resource.changes});gm();
+     });
+     try{currentOption(await authenticate(payload,user),expected);await card(option,claim,answer.message);currentOption(await authenticate(payload,user),expected)}catch(error){await updateClaim(nonce,{status:'uncertain'}).catch(onError);throw error}
+     return {status:'paid',nonce};
+    }catch(error){if(stage!=='canceled')announce('stopped');throw error}
    }
    return {status:'passed'};
   });
@@ -157,23 +174,63 @@ export function createGlimpseProvider({game,reactionRestriction,fromUuid=globalT
  }
  async function rpc(method,payload){
   if(isActiveGM(game))return ({request,complete,native:beginNative})[method](payload,game.user);
-  const leader=game.users.activeGM?.id;if(!socket||!leader)throw Error('救赎瞥视需要在线主GM。');const r=await socket.executeAsUser(`glimpse:${method}`,leader,payload);
-  if(game.users.activeGM?.id!==leader||!r?.ok)throw Error(r?.error??'救赎瞥视结算不确定。');return r.value;
+  const leader=game.users.activeGM?.id;if(!socket||!leader)throw new UserFacingError('救赎瞥视需要在线主GM。');const r=await socket.executeAsUser(`glimpse:${method}`,leader,payload);
+  if(game.users.activeGM?.id!==leader||!r?.ok)throw replyError(r,'救赎瞥视结算不确定。');return r.value;
  }
- function potential(params){const token=params.token?.document??params.token;let combat;try{combat=glimpseEncounter(token,game).combat}catch{return false}return combat.turns.some(c=>{const t=c.token;return t?.parent===token.parent&&t.actor?.uuid!==token.actor?.uuid&&handlesActor(t.actor)&&t.auras?.get('champions-aura')?.containsToken?.(token)===true})}
+ function nearbyChampions(token){
+  let combat;try{combat=glimpseEncounter(token,game).combat}catch{return []}
+  return combat.turns.map(c=>c.token).filter(t=>t?.parent===token.parent&&t.actor?.uuid!==token.actor?.uuid&&hasGlimpse(t.actor)&&t.auras?.get('champions-aura')?.containsToken?.(token)===true);
+ }
+ function manualNote(message){
+  if(!glimpseWorld(game))return;
+  const pf=message.flags?.pf2e,ids=new Set([pf?.context?.target?.token,pf?.target?.token,...message.flags?.['pf2e-toolbelt']?.targetHelper?.targets??[]]);
+  const enemy=game.scenes?.get(message.speaker?.scene)?.tokens?.get(message.speaker?.token);
+  for(const id of ids){
+   if(typeof id!=='string')continue;
+   const [,scene,,targetId]=id.split('.'),target=game.scenes?.get(scene)?.tokens?.get(targetId);
+   if(!target?.object||target.uuid!==id||!enemy?.object||enemy.parent!==target.parent)continue;
+   for(const t of nearbyChampions(target)){
+    if(!game.user.isGM&&!owner(t.actor,game.user))continue;
+    if(t.actor.isAllyOf?.(target.actor)!==true||t.actor.isEnemyOf?.(enemy.actor)!==true||!t.auras.get('champions-aura').containsToken(enemy))continue;
+    if(message.flags?.['pf2e-toolbelt']?.betterChat?.mergeDamage)return '救赎瞥视：合并多击由 GM 按各次伤害裁定。';
+    if(!glimpseLevelSupported(t.actor.level)||values(t.actor.items).some(i=>glimpseSourceId(i)===S.weight))return '救赎瞥视：仅自动处理 1–8 级基础反应。9 级及以上或拥有负罪之重的神卫由 GM 处理。';
+    if(!ready())return '救赎瞥视：本次由 GM 按反应规则手动处理。抗免和触发图设置待 GM 确认；手动启用触发图后可重载客户端。';
+   }
+  }
+ }
+ function canOffer(params){
+  if(!ready()||params.final||params.skipIWR||typeof params.damage==='number'&&params.damage<=0||params.damage?.total<=0)return false;
+  return nearbyChampions(params.token?.document??params.token).some(t=>handlesActor(t.actor));
+ }
+ function applicationSource(origin,params){
+  const token=params.token?.document??params.token;
+  if(typeof origin?.messageId==='string'&&Number.isInteger(origin.rollIndex)&&token?.uuid)return {damageMessageId:origin.messageId,rollIndex:origin.rollIndex,tokenUuid:token.uuid};
+  return null;
+ }
+ function existingApplication(source){
+  if(!source)return false;
+  if(status.hasClaim(source)||status.awaitingChoice(source))return true;
+  const key=keyOf(source);
+  for(const pending of live.values())if(keyOf(pending.snapshot)===key)return true;
+  return false;
+ }
+ function assertSourceOpen(source){
+  if(existingApplication(source))throw markUnappliedDamageError(new UserFacingError('本次原伤害已有等待中、已处理或不确定的救赎瞥视记录，不能重复执行。'));
+ }
+ function assertDamageOpen(_actor,params){assertSourceOpen(applicationSource(getRollContext?.(params.damage),params))}
+ function needsDamage(_actor,params){return existingApplication(applicationSource(getRollContext?.(params.damage),params))||canOffer(params)}
  async function beforeDamage(actor,params){
-  if(!ready()||!potential(params)||params.final||params.skipIWR||typeof params.damage==='number'&&params.damage<=0||params.damage?.total<=0)return {params};
-  const source=getRollContext?.(params.damage),binding=await resolveGlimpseSource({game,fromUuid,actor,params,source});
+  const origin=getRollContext?.(params.damage),source=applicationSource(origin,params);
+  assertSourceOpen(source);
+  if(!canOffer(params))return {params};
+  const binding=await resolveGlimpseSource({game,fromUuid,actor,params,source:origin});
+  assertSourceOpen(source);
   // Source proof authorizes this optional reaction, not ordinary damage.
   // Unsupported inline/macro/combined rolls keep the untouched native path.
   // A changed card must still not bypass an existing live or paid operation.
   if(!binding.verified){
-   const token=params.token?.document??params.token;
-   const sourceKey=typeof source?.messageId==='string'&&Number.isInteger(source.rollIndex)&&token?.uuid
-    ?keyOf({damageMessageId:source.messageId,rollIndex:source.rollIndex,tokenUuid:token.uuid}):null;
-   if(sourceKey&&(allClaims().some(c=>c.sourceKey===sourceKey&&c.status!=='refunded')||[...live.values()].some(p=>keyOf(p.snapshot)===sourceKey)))
-    throw markUnappliedDamageError(Error('本次原伤害已有等待中、已处理或不确定的救赎瞥视记录，不能重复执行。'));
    // A diagnostic failure must never become a second damage veto.
+   if(source)status.receive({messageId:source.damageMessageId,targetUuid:source.tokenUuid,stage:binding.unsupportedReason==='combined-attacks-unsupported'?'combined':'unsupported'});
    try{Promise.resolve(onUnsupported(binding)).catch(()=>{});}catch{}
    return {params};
   }
@@ -210,17 +267,21 @@ export function createGlimpseProvider({game,reactionRestriction,fromUuid=globalT
  async function executeUsage({actor,item,message,user}){
   gm();if(!resolveAction(item)||item.actor!==actor||!owner(actor,user)||game.messages.get(message?.id)!==message||author(message)!==user.id||message.flags?.[M]?.usageInput?.actualUse!==true||message.flags?.pf2e?.origin?.uuid!==item.uuid||message.rolls?.length)throw Error('需要确切原生救赎瞥视 Use 卡。');
   const matches=[...pendingUses.values()].filter(p=>p.expected.actorUuid===actor.uuid&&p.expected.userId===user.id&&p.expected.itemUuid===item.uuid);
-  if(matches.length!==1)throw Error('没有唯一等待中的原伤害；请在该伤害应用时使用救赎瞥视。');
-  const p=matches[0];currentOption(await authenticate(p.payload,p.user),p.expected);if(pendingUses.get(p.payload.scopeId)!==p)throw Error('该原伤害的选择范围已关闭。');p.resolve({value:'use',message});return '已关联本次原伤害，正在等待敌方选择。';
+  if(matches.length!==1)throw new UserFacingError('没有唯一等待中的原伤害；请在该伤害应用时使用救赎瞥视。');
+  const p=matches[0];currentOption(await authenticate(p.payload,p.user),p.expected);if(pendingUses.get(p.payload.scopeId)!==p)throw new UserFacingError('该原伤害的选择范围已关闭。');p.resolve({value:'use',message});return '已关联本次原伤害，正在等待敌方选择。';
  }
  function register({Hooks,socket:api}={}){
-  if(installation)return;socket=api;const ids=[['preCreateChatMessage',Hooks.on('preCreateChatMessage',decorate)],['createChatMessage',Hooks.on('createChatMessage',capture)]];installation={Hooks,ids};
-  const handle=(name,fn)=>socket?.register(`glimpse:${name}`,async function(payload){try{return {ok:true,value:await fn(payload,game.users.get(this.socketdata.userId))}}catch(error){return {ok:false,error:error.message}}});
+  if(installation)return;socket=api;
+  status.register();
+  const ids=[['preCreateChatMessage',decorate],['createChatMessage',capture],['renderChatMessageHTML',status.render],['updateCombatant',status.claimsChanged],['deleteChatMessage',m=>status.forget(m.id)]].map(([name,fn])=>[name,Hooks.on(name,fn)]);
+  installation={Hooks,ids};
+  const handle=(name,fn)=>socket?.register(`glimpse:${name}`,async function(payload){try{return {ok:true,value:await fn(payload,game.users.get(this.socketdata.userId))}}catch(error){return failedReply(error)}});
   for(const [name,fn]of [['request',request],['native',beginNative],['complete',complete]])handle(name,fn);
+  handle('status',(note,user)=>{if(user?.id===game.users.activeGM?.id)status.receive(note)});
   handle('scope',(payload,user)=>{if(user?.id!==game.users.activeGM?.id)throw Error('只有主GM可验证真实原生范围。');return scopeProof(payload,game.user)});
-  handle('choice',async(payload,user)=>{const actor=await fromUuid(payload.actorUuid);if(user?.id!==game.users.activeGM?.id||!owner(actor,game.user))throw Error('选择请求者或实际角色拥有者无效。');return show({title:payload.title,choices:validateNativeChoices(payload.choices)})});
+  handle('choice',async(payload,user)=>{const actor=await fromUuid(payload.actorUuid);if(user?.id!==game.users.activeGM?.id||!owner(actor,game.user))throw Error('选择请求者或实际角色拥有者无效。');return show({title:payload.title,prompt:payload.prompt,cancel:payload.cancel,choices:validateNativeChoices(payload.choices)})});
   handle('card',async(payload,user)=>{if(user?.id!==game.users.activeGM?.id)throw Error('仅当前主GM可请求原卡。');const claim=await exactClaim(payload.nonce);if(claim?.status!=='paid'||claim.userId!==game.user.id)throw Error('原始反应卡缺少本次付款。');const token=await fromUuid(claim.tokenUuid),ability=await fromUuid(claim.itemUuid);return (await publishLocal({claim,token,ability})).id});
  }
- function unregister(){if(installation)for(const [name,id]of installation.ids)installation.Hooks.off(name,id);installation=null;live.clear();pendingUses.clear()}
- return {ready,handlesActor,beforeDamage,afterDamage,wrapNativeDamage,register,unregister,resolveAction,requiresActualUse:item=>!!resolveAction(item),executeUsage};
+ function unregister(){if(installation)for(const [name,id]of installation.ids)installation.Hooks.off(name,id);installation=null;live.clear();pendingUses.clear();status.clear()}
+ return {ready,handlesActor,assertDamageOpen,needsDamage,beforeDamage,afterDamage,wrapNativeDamage,register,unregister,resolveAction,requiresActualUse:item=>!!resolveAction(item),executeUsage};
 }

@@ -2,14 +2,16 @@ import {MODULE_ID as M} from './rules.mjs';
 import {isActiveGM} from './native-context.mjs';
 import {SerialActions} from './runtime.mjs';
 import {glimpseEncounter} from './glimpse-source.mjs';
+import {UserFacingError} from './errors.mjs';
+import {reportError} from './usage-events.mjs';
 const values=c=>Array.from(c?.values?.()??c??[]),slug=nonce=>`tpa-glimpse-${nonce.toLowerCase()}`;
 const order=combat=>combat.turns.map(c=>({id:c.id,initiative:Number.isFinite(c.initiative)?c.initiative:null}));
-export function glimpseExpiryFor(enemy,game){const {combat,combatant}=glimpseEncounter(enemy,game),index=combat.turns.indexOf(combatant),baselineEnded=combatant.flags?.pf2e?.roundOfLastTurnEnd??null;if(Number.isInteger(baselineEnded)&&(baselineEnded>combat.round||index>combat.turn&&baselineEnded>=combat.round))throw Error('敌人本轮已结束后又被重排，无法证明下一次结束；请先核对实际轮次。');return {schema:1,combatId:combat.id,combatantId:combatant.id,actorUuid:enemy.actor.uuid,tokenUuid:enemy.uuid,startRound:combat.round,startTurn:combat.turn,endRound:combat.round+(index>combat.turn?0:1),baselineEnded,order:order(combat)}}
+export function glimpseExpiryFor(enemy,game){const {combat,combatant}=glimpseEncounter(enemy,game),index=combat.turns.indexOf(combatant),baselineEnded=combatant.flags?.pf2e?.roundOfLastTurnEnd??null;if(Number.isInteger(baselineEnded)&&(baselineEnded>combat.round||index>combat.turn&&baselineEnded>=combat.round))throw new UserFacingError('敌人本轮已结束后又被重排，无法确定下一次结束；实际轮次待 GM 确认。');return {schema:1,combatId:combat.id,combatantId:combatant.id,actorUuid:enemy.actor.uuid,tokenUuid:enemy.uuid,startRound:combat.round,startTurn:combat.turn,endRound:combat.round+(index>combat.turn?0:1),baselineEnded,order:order(combat)}}
 const valid=r=>r?.schema===1&&['combatId','combatantId','actorUuid','tokenUuid'].every(k=>typeof r[k]==='string'&&r[k])&&Number.isInteger(r.startRound)&&r.startRound>0&&Number.isInteger(r.startTurn)&&r.startTurn>=0&&[r.startRound,r.startRound+1].includes(r.endRound)&&(r.baselineEnded===null||Number.isInteger(r.baselineEnded))&&Array.isArray(r.order)&&r.order.some(c=>c.id===r.combatantId);
 /** Native round durations compare initiative numbers and the viewed combat.
  * Keep the engine's exact GrantItem, but expire our effect against the enemy's
  * actual PF2e end-turn receipt instead, including reload and source deletion. */
-export function createGlimpseExpiry({game,onError=error=>{console.error(M,error);globalThis.ui?.notifications?.warn?.(error.message)}}={}){
+export function createGlimpseExpiry({game,onError=reportError}={}){
  const queue=new SerialActions(),effects=new Map();let installed=false,indexed=false;
  const present=effect=>effect.actor?.items?.get?.(effect.id)===effect;
  const effectKey=effect=>effect?.uuid??(effect?.actor?.uuid&&effect.id?`${effect.actor.uuid}.Item.${effect.id}`:null);
@@ -19,7 +21,7 @@ export function createGlimpseExpiry({game,onError=error=>{console.error(M,error)
  function recoverIndex(){if(indexed)return;indexed=true;for(const actor of values(game.actors))rememberActor(actor);for(const scene of values(game.scenes))rememberScene(scene)}
  function exact(effect,record){const rules=effect?.system?.rules,condition=game.pf2e?.ConditionManager?.conditions?.get('enfeebled')?.uuid;return valid(record)&&/^[A-Za-z0-9-]{1,80}$/.test(record.nonce??'')&&record.effectId===effect.id&&effect.type==='effect'&&effect.actor?.uuid===record.actorUuid&&effect.system.slug===slug(record.nonce)&&effect.system.context?.origin?.actor===record.actorUuid&&effect.system.context?.origin?.token===record.tokenUuid&&rules?.length===1&&rules[0].key==='GrantItem'&&rules[0].uuid===condition&&rules[0].inMemoryOnly===true&&rules[0].alterations?.some(a=>a.mode==='override'&&a.property==='badge-value'&&a.value===2)}
  function scope(record){const combat=game.combats?.get?.(record.combatId),combatant=combat?.turns?.find(c=>c.id===record.combatantId),parts=record.tokenUuid?.split('.'),token=parts?.length===4&&parts[0]==='Scene'&&parts[2]==='Token'?game.scenes?.get?.(parts[1])?.tokens?.get?.(parts[3]):null;return {combat,combatant,token}}
- async function finite(effect,record,reason){if(!isActiveGM(game)||!present(effect))return;const {combatant}=scope(record);await effect.update({'system.duration':{value:1,unit:'rounds',expiry:'turn-end',sustained:false},'system.start':{value:game.time.worldTime,initiative:combatant?.initiative??null},[`flags.${M}.glimpseExpiry`]:{...record,status:'fallback',reason}});onError(Error(`救赎瞥视的原遭遇或目标已改变（${reason}）；这份衰弱已恢复原生 1 轮有限到期，请核对剩余时长。`))}
+ async function finite(effect,record,reason){if(!isActiveGM(game)||!present(effect))return;const {combatant}=scope(record);await effect.update({'system.duration':{value:1,unit:'rounds',expiry:'turn-end',sustained:false},'system.start':{value:game.time.worldTime,initiative:combatant?.initiative??null},[`flags.${M}.glimpseExpiry`]:{...record,status:'fallback',reason}});onError(new UserFacingError(`救赎瞥视的遭遇或目标已改变（${reason}）；这份力竭已恢复为 1 轮后到期，剩余时长待 GM 确认。`))}
  async function settle(effect){return queue.run(effect.uuid??`${effect.actor?.uuid}.${effect.id}`,async()=>{
   const record=effect.flags?.[M]?.glimpseExpiry;if(!isActiveGM(game)||!present(effect)||record?.status!=='armed'||!exact(effect,record))return;
   const {combat,combatant,token}=scope(record);
@@ -47,5 +49,5 @@ export function createGlimpseExpiry({game,onError=error=>{console.error(M,error)
   Hooks.on('deleteToken',token=>{forget(a=>a?.uuid?.startsWith(`${token.uuid}.Actor.`));return changed()});
   Hooks.on('deleteScene',scene=>{forget(a=>a?.uuid?.startsWith(`Scene.${scene.id}.Token.`));return changed()});
   for(const name of ['pf2e.endTurn','updateCombat','createCombatant','deleteCombat','deleteCombatant'])Hooks.on(name,changed);Hooks.on('updateCombatant',(_doc,changes)=>{if(changes.flags?.pf2e?.roundOfLastTurnEnd!==undefined||Object.hasOwn(changes,'flags.pf2e.roundOfLastTurnEnd')||Object.hasOwn(changes,'initiative')||changes.flags?.pf2e?.overridePriority!==undefined)changed()})}
- return {arm,reconcile,register};
+ return {arm,reconcile,register,hasArmedEffects(){recoverIndex();return effects.size>0}};
 }

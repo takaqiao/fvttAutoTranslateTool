@@ -1,6 +1,7 @@
 import {MODULE_ID} from './rules.mjs';
 import {SerialActions,requireOwner} from './runtime.mjs';
 import {getCycleContext,resolveCycleDamageMessage} from './cycle-automation.mjs';
+import {UserFacingError} from './errors.mjs';
 
 const identity=['actorUuid','tokenUuid','messageId','rollIndex'];
 const same=(a,b)=>identity.every(key=>(a?.[key]??null)===(b?.[key]??null));
@@ -8,7 +9,8 @@ export function createCycleCoordinator({game,fromUuid=globalThis.fromUuid,getCon
  resolveMessage=resolveCycleDamageMessage,randomID=()=>foundry.utils.randomID(32),onEffect,chooseTrait}={}){
  const queue=new SerialActions(),messageQueue=new SerialActions();
  const demand=(ok)=>{if(!ok)throw Error('循环能量的当前主GM、所有者或原始来源已改变；已有认领与伤害不会回滚或重试。');};
- const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+ const equal=(a,b)=>a===b||!!a&&!!b&&typeof a==='object'&&typeof b==='object'&&Object.keys(a).length===Object.keys(b).length
+  &&Object.keys(a).every(key=>Object.hasOwn(b,key)&&equal(a[key],b[key]));
  function actorProof(actor){
   if(!actor?.isToken)return {actor,uuid:actor?.uuid};
   const token=actor.token;return {actor,uuid:actor.uuid,token,scene:token?.parent,baseActor:token?.baseActor,actorId:token?.actorId};
@@ -44,8 +46,11 @@ export function createCycleCoordinator({game,fromUuid=globalThis.fromUuid,getCon
   scope.token=token;guard(scope);return token;
  }
  async function save(scope,pending){
-  guard(scope);const result=await scope.actor.update({[`flags.${MODULE_ID}.cyclePending`]:pending},{render:false});
-  guard(scope,{pending:false});demand(result===scope.actor&&equal(scope.actor.flags?.[MODULE_ID]?.cyclePending,pending));scope.pending=structuredClone(pending);guard(scope);
+  guard(scope);const previous=scope.actor.flags?.[MODULE_ID]?.cyclePending??{};
+  const next=Object.fromEntries(Object.entries(pending).filter(([,value])=>value!==undefined)),changes={...next};
+  for(const key of Object.keys(previous))if(!Object.hasOwn(next,key))changes['-='+key]=null;
+  const result=await scope.actor.update({[`flags.${MODULE_ID}.cyclePending`]:changes},{render:false});
+  guard(scope,{pending:false});demand(result===scope.actor&&equal(scope.actor.flags?.[MODULE_ID]?.cyclePending,next));scope.pending=structuredClone(next);guard(scope);
  }
  const expired=pending=>{
   const combat=game.combat,timing=pending?.timing;
@@ -70,25 +75,26 @@ export function createCycleCoordinator({game,fromUuid=globalThis.fromUuid,getCon
     const token=explicit?.tokenUuid?await tokenFor(scope,{actorUuid:actor.uuid,tokenUuid:explicit.tokenUuid}):actor.getActiveTokens?.(true,true)?.[0]??null;
     if(token){scope.token=token.document??token;guard(scope);}
     let context=explicit?getContext(actor,game.messages.get(explicit.messageId),{token,rollIndex:explicit.rollIndex??0,trait:explicit.trait??null}):resolveMessage(actor,game.messages,{token});
-    if(!context)throw Error('没有找到以你为目标、符合调谐特征的待结算伤害。请从触发伤害卡使用循环能量。');
+    if(!context)throw new UserFacingError('没有找到以你为目标、符合调谐特征的待结算伤害。请从触发伤害卡使用循环能量。');
     scope.context=context;scope.message=game.messages.get(context.messageId);scope.roll=scope.message?.rolls?.[context.rollIndex];guard(scope);
     if(context.status==='choice-required'){
-     if(!chooseTrait)throw Error('此效果同时具有虚能和命能，请从伤害卡选择要循环的特征。');
+     if(!chooseTrait)throw new UserFacingError('此效果同时具有虚能和命能，请从伤害卡选择要循环的特征。');
      const trait=await chooseTrait(actor,user,context.choices);
      guard(scope);
-     if(!trait)throw Error('已取消循环能量。');
+     if(!trait)return {status:'cancelled',result:'已取消循环能量。'};
      context=getContext(actor,game.messages.get(context.messageId),{token,rollIndex:context.rollIndex,trait});
     }
-    if(context.status==='already-applied')throw Error('这次伤害已经结算。请先使用原伤害结果的撤销，再使用循环能量。');
-    if(context.status!=='ready')throw Error('该伤害不符合循环能量的触发条件，或你不是其目标。');
+    if(context.status==='already-applied')throw new UserFacingError('这次伤害已经结算。请先使用原伤害结果的撤销，再使用循环能量。');
+    if(context.status!=='ready')throw new UserFacingError('该伤害不符合循环能量的触发条件，或你不是其目标。');
     scope.qualification=Object.fromEntries(['trait','damageType','level'].map(key=>[key,context[key]]));guard(scope);
     const combat=game.combat,combatant=combat?.combatants.find(c=>c.actor?.uuid===actor.uuid);
-    if(!combat?.started||combatant?.initiative==null)throw Error('循环能量需要已掷先攻的遭遇，以追踪反应效果到期。');
+    if(!combat?.started||combatant?.initiative==null)throw new UserFacingError('循环能量需要已掷先攻的遭遇，以追踪反应效果到期。');
     const index=combat.turns.findIndex(c=>c.id===combatant.id),rounds=index>combat.turn?0:1;
     const previous=actor.flags?.[MODULE_ID]?.cyclePending;
-    if(previous?.status==='claimed')throw Error('上一次循环能量的伤害正在结算，请等待完成。');
+    if(previous?.status==='claimed')throw new UserFacingError('上一次循环能量的伤害正在结算，请等待完成。');
+    if(previous?.status==='settling'||previous?.incoming==='uncertain'&&same(previous,context))throw new UserFacingError('上次结算的伤害或打击加伤待 GM 确认。');
     if(previous?.status==='armed'&&!expired(previous)&&same(previous,context))return '这次伤害的循环能量已就绪，无需重复使用。';
-    const pending={...context,status:'armed',reactionId:randomID(),nonce:randomID(),armedAt:Date.now(),
+    const pending={...context,status:'armed',incoming:'pending',strike:'pending',reactionId:randomID(),nonce:randomID(),armedAt:Date.now(),
      timing:{combatId:combat.id,combatantId:combatant.id,endRound:combat.round+rounds,worldTime:game.time.worldTime,initiative:combatant.initiative,rounds}};
     await save(scope,pending);
     return `循环能量已就绪：本次伤害自动应用抗力${actor.level}，随后自动获得打击加伤。`;
@@ -105,7 +111,7 @@ export function createCycleCoordinator({game,fromUuid=globalThis.fromUuid,getCon
     const current=getContext(actor,scope.message,{token:await tokenFor(scope,context),rollIndex:context.rollIndex,trait:pending.trait});guard(scope);
     if(current.status!=='ready'||current.trait!==pending.trait||current.damageType!==pending.damageType)return null;
     scope.qualification=Object.fromEntries(['trait','damageType','level'].map(key=>[key,current[key]]));
-    const claim={...pending,status:'claimed',level:actor.level};await save(scope,claim);return claim;
+    const claim={...pending,status:'claimed',incoming:'claimed',strike:'pending',level:actor.level};await save(scope,claim);return claim;
    });
   },
   async complete({context,claim,applied,uncertain=false,error},user){
@@ -115,11 +121,22 @@ export function createCycleCoordinator({game,fromUuid=globalThis.fromUuid,getCon
     const pending=actor.flags?.[MODULE_ID]?.cyclePending;
     if(claim&&(!pending||pending.reactionId!==claim.reactionId||pending.nonce!==claim.nonce||pending.status!=='claimed'||!same(pending,context)))return;
     if(claim)scope.pending=structuredClone(pending);
-    if(applied)await record(scope,true);
-    if(!claim)return;
-    // Consume before effect creation: a failed multi-document update must never replay the reaction.
-    await save(scope,{...pending,status:applied?'done':'error',uncertain,error});
-    if(applied){guard(scope);await onEffect(actor,pending,user);guard(scope);}
+    if(!claim){if(applied)await record(scope,true);return;}
+    const paid={...pending,incoming:applied?'applied':uncertain?'uncertain':'not-applied',strike:'not-applied'};
+    if(!applied){await save(scope,{...paid,status:'error',uncertain,error});return;}
+    await save(scope,{...paid,status:'settling'});
+    await record(scope,true);
+    if(expired(pending)){await save(scope,{...paid,status:'done',strike:'expired'});return;}
+    await save(scope,{...paid,status:'settling',strike:'applying'});
+    try{
+     guard(scope);await onEffect(actor,pending,user);guard(scope);
+    }catch(cause){
+     guard(scope);
+     const exists=Array.from(actor.items?.values?.()??[]).some(item=>item.flags?.[MODULE_ID]?.kind==='cycle'&&item.flags[MODULE_ID].reactionId===pending.reactionId);
+     await save(scope,{...paid,status:'error',strike:exists?'applied':'uncertain',error:String(cause.message??cause)});
+     throw cause;
+    }
+    await save(scope,{...paid,status:'done',strike:'applied'});
    });
   },
   async undo(message,user){

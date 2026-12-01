@@ -12,5 +12,5 @@ test('a restricted source is distinct from an unproven query and neither mutates
 });
 for(const [name,query]of [['manual',()=>({status:'manual'})],['unknown',()=>({status:'unknown'})],['missing',()=>undefined],['throw',()=>{throw Error('query unavailable')}],['bad callback',true]])test(`${name} is manual review, not a proven rules prohibition`,()=>{
  assert.equal(reactionRestrictionStatus(actor,query),'manual');assert.equal(reactionPermitted(actor,query),false);
- assert.throws(()=>requireReactionPermitted(actor,query),error=>/待 GM 核对/.test(error.message)&&!/禁止/.test(error.message));
+ assert.throws(()=>requireReactionPermitted(actor,query),error=>/待 GM 确认/.test(error.message)&&!/禁止/.test(error.message));
 });

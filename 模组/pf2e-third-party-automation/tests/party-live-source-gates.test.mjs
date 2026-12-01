@@ -37,7 +37,39 @@ function nativeBindings(f,{syntheticSource=false,syntheticTarget=false}={}){
 }
 
 function patch(doc,changes){for(const[path,value]of Object.entries(changes)){const keys=path.split('.');let at=doc;for(const key of keys.slice(0,-1))at=at[key]??={};at[keys.at(-1)]=structuredClone(value);}}
-function fixture(t,{kind='clue',change,paid=false,nativeError=false}={}){
+
+for(const kind of ['anoint','guardian'])test(`${kind} preserves the previous recipient when the proposed one is distant or declines distance confirmation`,async t=>{
+ const selected=[];
+ const f=fixture(t,{kind,decide:({choices})=>{selected.push(choices);return null;}});
+ const old={id:'original-mark',type:'effect',flags:{[ID]:{party:{kind,sourceActor:f.actor.uuid}}}};
+ f.replacement.items.set(old.id,old);f.source.object.isAdjacentTo=()=>false;
+ await assert.rejects(f.run(),/相邻/);assert.equal(selected.length,0);
+ delete f.source.object.isAdjacentTo;assert.equal((await f.run()).status,'cancelled');
+ assert.equal(selected.length,1);assert.equal(f.replacement.items.get(old.id),old);assert.equal(f.counts.deletes,0);assert.equal(f.counts.effects,0);
+});
+test('a current GM can confirm the last Raise Shield after handoff, with native adjacent tokens',async t=>{
+ const decisions=[];const f=fixture(t,{kind:'guardian',decide:({choices})=>{decisions.push(choices.map(c=>c.label));return 'confirm';}});
+ f.source.object.isAdjacentTo=()=>true;
+ f.game.users.activeGM=f.nextGM;await Promise.all(f.handlers.get('updateUser').map(fn=>fn()));
+ f.game.users.activeGM=f.gm;await Promise.all(f.handlers.get('updateUser').map(fn=>fn()));
+ await f.run();assert.match(decisions[0][0],/上一个动作是举盾/);
+ const mark=f.recipient.items.get(f.message.flags[ID].guardian.effectId);assert.equal(mark.flags[ID].party.messageId,f.message.id);
+});
+test('Imperial asks only for defense when no ally bears the original blood mark',async t=>{
+ const asked=[];const f=fixture(t,{kind:'imperial',decide:({title,prompt})=>{asked.push([title,prompt]);return null;}});
+ f.recipient.items.delete(f.marked.id);assert.deepEqual(await f.run(),{status:'cancelled',result:'已取消血统奥秘。'});assert.deepEqual(asked,[['帝皇血统奥秘','选择防护']]);assert.equal(f.counts.paid,0);assert.equal(f.counts.effects,0);
+});
+for(const replaced of [false,true])test(`ending from a Guardian card ${replaced?'leaves a replacement guard intact':'removes just its own effect'}`,async t=>{
+ const f=fixture(t,{kind:'guardian'});f.source.object.isAdjacentTo=()=>true;
+ const methods=new Map(),socket={register:(method,fn)=>methods.set(method,fn)};
+ t.after(f.provider.register({Hooks:f.Hooks,socket}));await f.run();
+ const state=f.message.flags[ID].guardian,effect=f.recipient.items.get(state.effectId);
+ if(replaced)effect.flags[ID].party.messageId='new-use';
+ effect.delete=()=>f.recipient.items.delete(effect.id);
+ await methods.get('party-end-guardian').call({socketdata:{userId:f.user.id}},{id:f.message.id});
+ assert.equal(f.recipient.items.has(effect.id),replaced);assert.equal(state.ended,true);
+});
+function fixture(t,{kind='clue',change,decide,paid=false,nativeError=false}={}){
  const gm={id:'gm',isGM:true,active:true},nextGM={id:'next',isGM:true,active:true},user={id:'owner',active:true},users=Object.assign(new Map([gm,nextGM,user].map(u=>[u.id,u])),{activeGM:gm});
  const game={user:gm,users,actors:new Map(),messages:new Map(),scenes:new Map(),time:{worldTime:100}},docs=new Map(),counts={effects:0,updates:0,deletes:0,frequency:0,cooldown:0,paid:0};let owned=true,selectedRecipient;
  const makeActor=id=>({id,uuid:`Actor.${id}`,type:'character',name:id,flags:{},items:new Map(),level:5,attributes:{shield:{raised:true,broken:false,destroyed:false,itemId:'shield'}},testUserPermission:()=>owned,isAllyOf:()=>true,getRollOptions:()=>['blood-magic:imperial'],async update(changes){patch(this,changes);counts.cooldown++;await change?.('cooldown',f);return this;},async createEmbeddedDocuments(_kind,rows){counts.effects++;const result=rows.map((row,index)=>({...structuredClone(row),id:`effect-${index}`,actor:this,async update(changes){counts.updates++;patch(this,changes);await change?.('effect-update',f);return this;}}));for(const row of result)this.items.set(row.id,row);await change?.('effect',f);if(nativeError)throw Error('native effect response lost');return result;},async deleteEmbeddedDocuments(_kind,ids){counts.deletes++;for(const id of ids)this.items.delete(id);await change?.('effect-delete',f);return [];}});
@@ -50,7 +82,7 @@ function fixture(t,{kind='clue',change,paid=false,nativeError=false}={}){
  const message={id:'use',author:user,speaker:{actor:actor.id,scene:scene.id,token:source.id},flags:{pf2e:{origin:{actor:actor.uuid,uuid:item.uuid,type:item.type}},[ID]:{usageInput:{actualUse:true,targetUuids:[target.uuid],frequencyReceiptId:receipt?.id??null},...paid?{usage:{status:'pending',frequencyReceipt:receipt}}:{}}},async update(changes){patch(this,changes);return this;}};game.messages.set(message.id,message);
  const marked={id:'marked',type:'effect',actor:recipient,flags:{[ID]:{party:{kind:'anoint',sourceActor:actor.uuid,sourceToken:source.uuid,targetToken:target.uuid,expiresAt:160}}},isExpired:false};if(kind==='imperial')recipient.items.set(marked.id,marked);
  const handlers=new Map(),Hooks={on(name,fn){const list=handlers.get(name)??[];list.push(fn);handlers.set(name,list);return fn;},off(name,fn){handlers.set(name,(handlers.get(name)??[]).filter(v=>v!==fn));}};
- const provider=createPartyAutomation({game,fromUuid:async uuid=>{await change?.(`resolve:${uuid}`,f);if(docs.has(uuid))return docs.get(uuid);await change?.('template',f);return {toObject:()=>({type:'effect',name:'Native effect',system:{rules:[],duration:{}},flags:{}})};},choose:async({title,choices})=>{await change?.(title.includes('受益者')?'recipient-choice':'defense-choice',f);return title.includes('受益者')?selectedRecipient??recipient.uuid:choices[0].value;},castEvents:{addMatcher(){},async ensurePaid(){counts.paid++;await change?.('paid',f);}}});t.after(provider.register({Hooks}));
+ const provider=createPartyAutomation({game,fromUuid:async uuid=>{await change?.(`resolve:${uuid}`,f);if(docs.has(uuid))return docs.get(uuid);await change?.('template',f);return {toObject:()=>({type:'effect',name:'Native effect',system:{rules:[],duration:{}},flags:{}})};},choose:async({title,prompt,choices})=>{await change?.(prompt?.includes('受益者')?'recipient-choice':'defense-choice',f);if(decide)return decide({title,prompt,choices},f);return prompt?.includes('受益者')?selectedRecipient??recipient.uuid:choices[0].value;},castEvents:{addMatcher(){},async ensurePaid(){counts.paid++;await change?.('paid',f);}}});t.after(provider.register({Hooks}));
  const f={game,gm,nextGM,user,actor,recipient,replacement,source,target,scene,item,message,receipt,marked,counts,provider,docs,Hooks,handlers,revokeOwner(){owned=false},selectRecipient(uuid){selectedRecipient=uuid},raiseShield(){for(const fn of handlers.get('createChatMessage')??[])fn({actor,item:{slug:'raise-a-shield'},flags:{}});},run:()=>provider.executeUsage({actor,item,message,user,action:`party:${kind}`,frequencyReceipt:receipt})};
  f.raiseShield();
  return f;

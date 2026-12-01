@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {readDamageDicePreparation} from './support/pf2e-check-rules.mjs';
 import {createNextStrikeEffectFrame} from '../scripts/next-strike-effects.mjs';
 import {createAttackSequence} from '../scripts/activity-attack-sequence.mjs';
 import {createKnowledgeAutomation} from '../scripts/knowledge-automation.mjs';
@@ -160,24 +161,24 @@ test('a malformed saved card cannot spend or borrow the current weapon Surge',as
 test('concurrent native attacks are distinct calls and only the first captures the same Surge',async()=>{
  const f=fixture(),provider=api.createWeaponSurgeAutomation({game:{user:{targets:new Set()}}}),records=[];let calls=0,release;
  const firstDialog=new Promise(resolve=>{release=resolve});
- f.strike.variants[0].roll=async params=>{const index=++calls;if(index===1)await firstDialog;return provider.interceptCheck(async(_check,context,_event,callback)=>{records.push(context.weaponSurgeSnapshot);const card=clone(f.message);card.flags.pf2e.context={...card.flags.pf2e.context,...context,options:[...context.options]};await callback({},'success',card);return index}, {},{type:'attack-roll',origin:{actor:f.actor,item:f.strike.item},options:params.options},null,params.callback)};
- provider.wrapStrike(f.strike,f.actor);const first=f.strike.variants[0].roll(),second=f.strike.variants[0].roll();for(let i=0;i<5;i++)await Promise.resolve();assert.equal(calls,1);release();assert.deepEqual(await Promise.all([first,second]),[1,2]);assert.deepEqual(records.map(record=>record.effects.length),[1,0]);assert.deepEqual(f.writes,[['surge']]);
+ f.strike.variants[0].roll=async params=>{const index=++calls;if(index===1)await firstDialog;return provider.interceptCheck(async(_check,context,_event,callback)=>{records.push(context.weaponSurgeSnapshot);const card=clone(f.message);card.flags.pf2e.context={...card.flags.pf2e.context,...context,options:[...context.options??[]]};await callback?.({},'success',card);return index}, {},{type:'attack-roll',origin:{actor:f.actor,item:f.strike.item},options:params.options},null,params.callback)};
+ provider.wrapStrike(f.strike,f.actor);const first=f.strike.variants[0].roll(),second=f.strike.variants[0].roll();for(let i=0;i<5;i++)await Promise.resolve();assert.equal(calls,1);release();assert.deepEqual(await Promise.all([first,second]),[1,2]);assert.deepEqual(records.map(record=>record?.effects.length),[1,undefined]);assert.deepEqual(f.writes,[['surge']]);
 });
 test('the confirmed Strike releases its gate before an awaited callback starts another Strike',async()=>{
  const f=fixture(),provider=api.createWeaponSurgeAutomation({game:{user:{targets:new Set()}}}),records=[];
- f.strike.variants[0].roll=async params=>provider.interceptCheck(async(_check,context,_event,callback)=>{records.push(context.weaponSurgeSnapshot);const card=clone(f.message);card.flags.pf2e.context={...card.flags.pf2e.context,...context,options:[...context.options]};await callback({},'success',card);return 'native'}, {},{type:'attack-roll',origin:{actor:f.actor,item:f.strike.item},options:params.options},null,params.callback);
- provider.wrapStrike(f.strike,f.actor);await f.strike.variants[0].roll({callback:async()=>{await f.strike.variants[0].roll()}});assert.deepEqual(records.map(record=>record.effects.length),[1,0]);assert.deepEqual(f.writes,[['surge']]);
+ f.strike.variants[0].roll=async params=>provider.interceptCheck(async(_check,context,_event,callback)=>{records.push(context.weaponSurgeSnapshot);const card=clone(f.message);card.flags.pf2e.context={...card.flags.pf2e.context,...context,options:[...context.options??[]]};await callback?.({},'success',card);return 'native'}, {},{type:'attack-roll',origin:{actor:f.actor,item:f.strike.item},options:params.options},null,params.callback);
+ provider.wrapStrike(f.strike,f.actor);await f.strike.variants[0].roll({callback:async()=>{await f.strike.variants[0].roll()}});assert.deepEqual(records.map(record=>record?.effects.length),[1,undefined]);assert.deepEqual(f.writes,[['surge']]);
 });
 test('a queued Strike rebinds the current alternate usage and the exact native MAP variant',async()=>{
  const f=fixture(),provider=api.createWeaponSurgeAutomation({game:{user:{targets:new Set()}}}),calls=[];f.strike.item.altUsageType='thrown';f.strike.variants=[{roll:async()=>calls.push('old-0')},{roll:async()=>calls.push('old-1')}];provider.wrapStrike(f.strike,f.actor);
  const result=f.strike.variants[1].roll(),alternate={...f.strike,item:{...f.strike.item},variants:[{roll:async()=>calls.push('new-0')},{roll:async()=>calls.push('new-1')}]};
  f.actor.system.actions=[{...f.strike,item:{...f.strike.item,altUsageType:null},altUsages:[alternate]}];await result;assert.deepEqual(calls,['new-1']);assert.deepEqual(f.writes,[]);
 });
-for(const startsWithSurge of [true,false])test(`an actual evaluated native Strike without AC stores its original ${startsWithSurge?'Surge':'empty'} snapshot`,async()=>{
+for(const startsWithSurge of [true,false])test(`an actual evaluated native Strike without AC preserves its original ${startsWithSurge?'Surge':'empty'} snapshot`,async()=>{
  const f=fixture(),provider=api.createWeaponSurgeAutomation({game:{user:{targets:new Set()}}});if(!startsWithSurge){f.actor.items.delete('surge');f.actor._source.items=f.actor._source.items.filter(item=>item._id!=='surge')}
  f.message.flags.pf2e.context.outcome=null;
- f.strike.variants[0].roll=async params=>provider.interceptCheck(async(_check,context,_event,callback)=>{f.message.flags.pf2e.context={...f.message.flags.pf2e.context,...context,options:[...context.options]};const roll={_evaluated:true,total:24};await callback(roll,null,f.message);return roll}, {},{type:'attack-roll',origin:{actor:f.actor,item:f.strike.item},options:params.options},null,params.callback);
- provider.wrapStrike(f.strike,f.actor);const rolled=await f.strike.variants[0].roll();assert.equal(rolled.total,24);assert.deepEqual(f.writes,startsWithSurge?[['surge']]:[]);assert.equal(f.message.flags.pf2e.context.weaponSurgeSnapshot.effects.length,startsWithSurge?1:0);
+ f.strike.variants[0].roll=async params=>provider.interceptCheck(async(_check,context,_event,callback)=>{f.message.flags.pf2e.context={...f.message.flags.pf2e.context,...context,options:[...context.options??[]]};const roll={_evaluated:true,total:24};await callback?.(roll,null,f.message);return roll}, {},{type:'attack-roll',origin:{actor:f.actor,item:f.strike.item},options:params.options},null,params.callback);
+ provider.wrapStrike(f.strike,f.actor);const rolled=await f.strike.variants[0].roll();assert.equal(rolled.total,24);assert.deepEqual(f.writes,startsWithSurge?[['surge']]:[]);assert.equal(f.message.flags.pf2e.context.weaponSurgeSnapshot?.effects.length,startsWithSurge?1:undefined);
  f.add(surge('new',9));const result=await f.strike.damage({checkContext:f.message.flags.pf2e.context}),dice=result.items.filter(item=>item.system?.rules?.some(rule=>rule.key==='DamageDice'));
  assert.equal(dice.length,startsWithSurge?1:0);if(startsWithSurge)assert.equal(dice[0].system.level.value,1);assert.ok(f.actor.items.has('new'));
 });
@@ -202,12 +203,12 @@ test('outer damage handlers do not cause the same prepared Strike to receive a s
 });
 const nativePath=process.env.PF2E_NATIVE_BUNDLE??'';
 test('real PF2e DamageDice body prepares the frozen native spirit d6 at ranks 1, 5 and 9',{skip:!nativePath},()=>{
- assert.equal(typeof api.prepareWeaponSurgeDamageSnapshotItems,'function');const source=readFileSync(nativePath,'utf8'),classStart=source.indexOf('DamageDiceRuleElement = class'),start=source.indexOf('\tbeforePrepareData() {',classStart),end=source.indexOf('\n\t}\n',start)+4;assert.ok(classStart>=0&&start>classStart&&end>start);
- const body=source.slice(start,end).replace('beforePrepareData()', 'function()'),native=Function('CONFIG','objectHasKey','tupleHasValue','Jt','sluggify','extractDamageAlterations','hc','foundry',`return (${body})`)({PF2E:{damageTypes:{spirit:'Spirit'}}},(object,key)=>Object.hasOwn(object,key),(list,value)=>list.includes(value),['d6'],()=> 'weapon-surge',()=>[],class{constructor(data){Object.assign(this,data)}},{utils:{deepClone:clone}});
+ assert.equal(typeof api.prepareWeaponSurgeDamageSnapshotItems,'function');
+ const native=readDamageDicePreparation(readFileSync(nativePath,'utf8'));
  for(const [rank,dice]of [[1,1],[5,2],[9,3]]){
   const f=fixture();f.effect.system.level.value=rank;const frame=f.begin();frame.capture(f.message);const data=frame.damage(f.strike).item.actor._source.items.find(item=>item.system?.rules?.some(rule=>rule.key==='DamageDice')),rule=data.system.rules.find(rule=>rule.key==='DamageDice'),actor={synthetics:{damageDice:{},damageAlterations:{}},getRollOptions:()=>[]};
   const resolve=value=>Array.isArray(value)?value.map(resolve):typeof value==='string'?value.replace('{item|flags.system.rulesSelections.spellEffectWeaponSurge}',data.flags.system.rulesSelections.spellEffectWeaponSurge):value;
-  native.call({...rule,selector:[rule.selector],ignored:false,predicate:[],actor,parent:{name:data.name,getRollOptions:()=>[]},getReducedLabel:()=>data.name,resolveInjectedProperties:resolve,resolveValue:formula=>Function('gte','ternary',`return ${formula.replaceAll('@item.level',String(rank))}`)((a,b)=>a>=b,(condition,a,b)=>condition?a:b)});
+  native.call({...rule,item:{uuid:f.effect.uuid},selector:[rule.selector],ignored:false,predicate:[],actor,parent:{name:data.name,getRollOptions:()=>[]},getReducedLabel:()=>data.name,resolveInjectedProperties:resolve,resolveValue:formula=>Function('gte','ternary',`return ${formula.replaceAll('@item.level',String(rank))}`)((a,b)=>a>=b,(condition,a,b)=>condition?a:b)});
   const prepared=actor.synthetics.damageDice['sword-damage'][0]({selectors:['sword-damage']});assert.equal(prepared.diceNumber,dice);assert.equal(prepared.damageType,'spirit');assert.equal(prepared.dieSize,'d6');assert.equal(data.system.rules.find(rule=>rule.key==='FlatModifier').value,1);assert.equal(data.system.rules.find(rule=>rule.key==='AdjustStrike').value,'sanctified');
  }
 });

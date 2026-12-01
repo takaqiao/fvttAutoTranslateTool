@@ -7,7 +7,7 @@ const ids=value=>[...new Set(value??[])].sort();
 const equal=(a,b)=>JSON.stringify(ids(a))===JSON.stringify(ids(b));
 const invalid=reason=>{throw Error(`Invalid salubrious privacy: ${reason}`)};
 const normalize=mode=>mode==='ic'?'public':mode;
-const isSecret=(item,context)=>item?.system?.traits?.value?.includes('secret')||new Set(context?.options??[]).has('secret')||context?.traits?.some(t=>(t.name??t)==='secret');
+const isSecret=(item,context)=>item?.system?.traits?.value?.includes('secret')||context?.secret===true||new Set(context?.options??[]).has('secret')||context?.traits?.some(t=>(t.name??t)==='secret');
 const floor=(mode,user,restricted)=>!restricted?mode:user.isGM?(['blind','self'].includes(mode)?mode:'gm'):'blind';
 export function captureSalubriousPrivacy({game,user=game.user,token,item,requestedMode=game.settings?.get('core','messageMode')}){
  const requested=normalize(requestedMode);if(!modes.has(requested))invalid('unknown mode');

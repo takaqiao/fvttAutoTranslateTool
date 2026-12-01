@@ -1,19 +1,17 @@
 import {MODULE_ID,hasSource,levelDC} from './rules.mjs';
-import {SerialActions,requireOwner} from './runtime.mjs';
-import {isActiveGM,resolveMessageTargets,upsertOwnedEffect,publicTargetName} from './native-context.mjs';
+import {SerialActions,requireOwner,nativeRemovesExpired,safeDeleteEffects} from './runtime.mjs';
+import {isActiveGM,resolveMessageTargets,upsertOwnedEffect} from './native-context.mjs';
 import {withEatStrikeFrame,isEatFortuneProbe} from './eat-fortune.mjs';
-import {createWorkbenchRecallController} from './knowledge-entrypoints.mjs';
-import {AUTOMATIC_KNOWLEDGE_SOURCE,automaticKnowledgeChoices,automaticKnowledgeRound} from './knowledge-automatic.mjs';
-import {knowledgeNativeLabel} from './knowledge-display.mjs';
+import {DEVISE_EFFECT} from './athletic-strategist.mjs';
+import {createRecallCardReader,isRecallCard} from './recall-cards.mjs';
 import {getNativeOwnerTransientActor} from './native-owner-operations.mjs';
 import {createDirtyMaintenance,isUnrelatedMaintenanceUpdate,COSMETIC_UPDATE_FIELDS} from './maintenance-events.mjs';
+import {UserFacingError,failedReply,replyError} from './errors.mjs';
 
 export const KNOWLEDGE_SOURCES=Object.freeze({
- recall:'Compendium.pf2e.actionspf2e.Item.1OagaWtBpVXExToo',automatic:AUTOMATIC_KNOWLEDGE_SOURCE,
- monster:'Compendium.pf2e.feats-srd.Item.YTTJqRKH8QZl6al2',known:'Compendium.pf2e.feats-srd.Item.iWvpq3uDZcXvBJj8',stance:'Compendium.pf2e.feats-srd.Item.fJwsZM6WXwP8EStV',
+ known:'Compendium.pf2e.feats-srd.Item.iWvpq3uDZcXvBJj8',stance:'Compendium.pf2e.feats-srd.Item.fJwsZM6WXwP8EStV',
  hunt:'Compendium.pf2e.actionspf2e.Item.JYi4MnsdFu618hPm',devise:'Compendium.pf2e.actionspf2e.Item.m0f2B7G9eaaTmhFL',
- prey:'Compendium.pf2e-ranged-combat.effects.Item.rdLADYwOByj8AZ7r',monsterEffect:'Compendium.pf2e.feat-effects.Item.W2tWq0gdAcnoz2MO',knownEffect:'Compendium.pf2e.feat-effects.Item.DvyyA11a63FBwV7x',
- stanceEffect:'Compendium.pf2e.feat-effects.Item.z6oLNlBs724PCcR6',deviseEffect:'Compendium.pf2e.feat-effects.Item.XQpTyjXFYYNexyOk',
+ knownEffect:'Compendium.pf2e.feat-effects.Item.DvyyA11a63FBwV7x',stanceEffect:'Compendium.pf2e.feat-effects.Item.z6oLNlBs724PCcR6',deviseEffect:DEVISE_EFFECT,
 });
 const values=x=>Array.from(x?.values?.()??x?.contents??x??[]),own=x=>x?.flags?.[MODULE_ID]?.knowledge??{};
 const has=(a,k)=>values(a?.items).some(i=>hasSource(i,KNOWLEDGE_SOURCES[k])),feature=(a,k)=>values(a.items).find(i=>hasSource(i,KNOWLEDGE_SOURCES[k]));
@@ -32,7 +30,6 @@ export function buildKnowledgePatreonRepairs(original){
    if(!rule.predicate.some(p=>JSON.stringify(p)===JSON.stringify(exclusion))){const before=clone(rule.predicate);rule.predicate.push(exclusion);changes.push({path:`${id}.${list}.${index}.predicate`,before,after:clone(rule.predicate),reason:'精确Devise统一结算后不再自动建立第二份自效与d20'});}
    continue;
   }
-  if(group.source?.includes(KNOWLEDGE_SOURCES.monster)&&rule.triggerType==='skill-check'&&rule.value==='monsterHunter'&&rule.predicate.includes('feat:monster-hunter'))gate='feat:monster-hunter';
   if(group.source?.includes(KNOWLEDGE_SOURCES.known)&&rule.triggerType==='skill-check'&&rule.value===KNOWLEDGE_SOURCES.knownEffect&&rule.predicate.includes('feat:known-weaknesses'))gate='feat:known-weaknesses';
   if(group.source?.includes(KNOWLEDGE_SOURCES.known)&&rule.triggerType==='postInfo'&&rule.value==='knownWeaknesses'&&rule.predicate.includes('origin:item:known-weaknesses'))gate='origin:item:known-weaknesses';
   if(!gate||rule.predicate.some(p=>p?.not===gate))continue;const before=clone(rule.predicate);rule.predicate.push({not:gate});
@@ -42,7 +39,7 @@ export function buildKnowledgePatreonRepairs(original){
 }
 
 /** Patreon rules 212 also run huntPrey on postInfo cards. Ranged Combat intercepts
- * every Hunt Prey card and, at chat level 2 (TPA sets it for Monster Hunter), re-posts
+ * every Hunt Prey card and, at chat level 2, re-posts
  * it with toMessage after creating its own Hunted Prey effect; that card is postInfo. */
 export function buildHuntPreyPatreonRepairs(original,{game}={}){
  const rules=clone(original),changes=[],gate='origin:item:hunt-prey';
@@ -79,7 +76,7 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
  const queue=new SerialActions();let socket,registered=false;
  const attackFrameKey=Symbol('knowledgeNativeAttack'),attackFrames=new WeakMap();
  const strikeUsage=strike=>{const item=strike?.item;return [item?.id,item?.uuid,item?._source?.name??item?.name,item?.altUsageType??null,item?.isMelee,item?.isThrown];};
- const workbench=createWorkbenchRecallController({game,fromUuid,globals,onError,onResolved:message=>processRecall(message)});
+ const readRecall=createRecallCardReader({game});
  const gm=()=>{if(!isActiveGM(game))throw Error('知识联动必须由当前主GM结算。')};
  const actors=()=>[...new Map([...values(game.actors),...values(game.scenes).flatMap(s=>values(s.tokens).map(t=>t.actor))].filter(Boolean).map(a=>[a.uuid,a])).values()];
  const save=(doc,key,data)=>doc.update({[`flags.${MODULE_ID}.knowledge.${key}`]:data});
@@ -87,72 +84,92 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
  const states=actor=>own(actor).strategistStates??(own(actor).strategist?[own(actor).strategist]:[]);
  const saveStates=(actor,list)=>{gm();return actor.update({[`flags.${MODULE_ID}.knowledge.strategistStates`]:list,[`flags.${MODULE_ID}.knowledge.strategist`]:list.at(-1)??null});};
  const saveState=(actor,state)=>saveStates(actor,states(actor).map(s=>s.id===state.id?state:s));
- const pick=async(actor,user,title,choices)=>{const selected=choices.length===1?choices[0].value:await choose({actor,user,title,choices});if(selected!=null&&!choices.some(c=>c.value===selected))throw Error('无效的规则选择。');return selected};
+ const pick=async(actor,user,title,prompt,choices)=>{const selected=choices.length===1?choices[0].value:await choose({actor,user,title,prompt,choices});if(selected!=null&&!choices.some(c=>c.value===selected))throw Error('无效的规则选择。');return selected};
  const userFor=m=>m.author??game.users.get(m.user?.id??m.user);
  const sourceToken=(actor,message)=>{
   const ts=values(actor.getActiveTokens?.(true,true)).map(tokenDoc),id=message?.speaker?.token,scene=message?.speaker?.scene;
   return ts.find(t=>t.id===id&&t.parent?.id===scene)??(ts.length===1?ts[0]:null);
  };
  const load=async uuid=>{const item=await fromUuid(uuid);if(!item?.toObject)throw Error('知识联动的原生效果不可用。');const data=item.toObject();delete data._id;return data};
- const resolveAction=item=>hasSource(item,KNOWLEDGE_SOURCES.recall)?'knowledge:recall':hasSource(item,KNOWLEDGE_SOURCES.automatic)?'knowledge:automatic':hasSource(item,KNOWLEDGE_SOURCES.stance)?'knowledge:stance':hasSource(item,KNOWLEDGE_SOURCES.hunt)&&has(item.actor,'monster')?'knowledge:hunt':hasSource(item,KNOWLEDGE_SOURCES.devise)&&has(item.actor,'known')?'knowledge:devise':null;
- const prey=(actor,target)=>values(actor.items).some(i=>hasSource(i,KNOWLEDGE_SOURCES.prey)&&!i.isExpired&&i.system?.rules?.some(r=>r.key==='TokenMark'&&r.slug==='hunted-prey'&&r.uuid===target.uuid))
-  ||target.actor.getRollOptions?.(['all'])?.includes(`self:prey:${actor.signature}`);
+ const resolveAction=item=>hasSource(item,KNOWLEDGE_SOURCES.stance)?'knowledge:stance':hasSource(item,KNOWLEDGE_SOURCES.devise)&&has(item.actor,'known')?'knowledge:devise':null;
  function timing(actor){const c=game.combat,index=c?.turns?.findIndex(t=>t.actor?.uuid===actor.uuid)??-1;if(!c?.started||index<0)return null;return {combatId:c.id,combatantId:c.turns[index].id,round:c.round+(index<=c.turn?1:0),initiative:c.turns[index].initiative,rounds:index<=c.turn?1:0};}
  function expired(t){if(!t)return false;const c=game.combat,i=c?.turns?.findIndex(x=>x.id===t.combatantId)??-1;return !c?.started||c.id!==t.combatId||i<0||c.round>t.round||c.round===t.round&&c.turn>=i;}
+ // PF2e does not delete round effects when their encounter ends.
+ function encounterEnded(t){const c=game.combat;return !c?.started||c.id!==t.combatId;}
  function origin(data,actor,item,target,t=null){
   data.system.context={origin:{actor:actor.uuid,item:item?.uuid??null,token:sourceToken(actor)?.uuid??null,rollOptions:item?.getOriginData?.().rollOptions??[]},target:{actor:target.actor.uuid,token:target.uuid},roll:null};
   data.system.start={value:now(),initiative:t?.initiative??null};if(t)data.system.duration={value:t.rounds,unit:'rounds',expiry:'turn-start',sustained:false};return data;
  }
- async function recipients(actor,user,message){
-  const source=sourceToken(actor,message),result=[actor];if(!source)return result;
-  const candidates=values(source.parent?.tokens).filter(t=>t.actor&&t.actor.uuid!==actor.uuid&&t.actor.isAllyOf?.(actor)&&(!t.hidden||user.isGM));
-  const available=[...new Map(candidates.map(t=>[t.actor.uuid,t])).values()];
-  while(available.length){const selected=await pick(actor,user,'选择已告知信息的盟友',[...available.map(t=>({value:t.uuid,label:publicTargetName(t,{game,user})})),{value:'done',label:'完成，不再添加'}]);if(!selected||selected==='done')break;const index=available.findIndex(t=>t.uuid===selected);result.push(available.splice(index,1)[0].actor);}
-  return result;
+ // Known Weaknesses informs each ally: every friendly PC present on the scene.
+ function informedAllies(actor,message){
+  const tokens=values(sourceToken(actor,message)?.parent?.tokens).filter(t=>t.actor?.type==='character'&&t.actor.uuid!==actor.uuid&&!t.hidden&&t.actor.isAllyOf?.(actor));
+  return [...new Map(tokens.map(t=>[t.actor.uuid,t.actor])).values()];
  }
- async function benefit(kind,actor,recipient,target,message){
-  const t=kind==='known'?timing(actor):null;if(kind==='known'&&!t)return;
-  const days=own(recipient).days??[],creature=target.actor.uuid;
-  if(kind==='monster'&&days.some(r=>r.target===creature))return;
-  const data=origin(await load(KNOWLEDGE_SOURCES[`${kind}Effect`]),actor,feature(actor,kind),target,t),slug=kind==='known'?'known-weaknesses':'monster-hunter';
-  for(const rule of data.system.rules){if(rule.key==='TokenMark'){rule.slug=slug;rule.uuid=target.uuid;}if(rule.key==='FlatModifier'){rule.predicate=[`target:mark:${slug}`];rule.selector='attack-roll';}}
-  data.flags??={};data.flags[MODULE_ID]={...data.flags[MODULE_ID],knowledge:{kind,sourceActor:actor.uuid,targetUuid:target.uuid,sourceMessageId:message.id,timing:t}};
-  if(kind==='monster')await save(recipient,'days',[...days,{target:creature,day:own(recipient).dailyEpoch??0}]);
-  await upsertOwnedEffect(recipient,`knowledge:${kind}:${actor.uuid}:${target.uuid}`,data);
+ async function deliverKnown(actor,recipient,target,message){
+  const key=`known:${recipient.uuid}`,claims=own(message).grants??[];
+  if(claims.includes(key))return;
+  const t=own(message).benefitPlan?.timing??timing(actor);
+  if(!t||expired(t))return;
+  const data=origin(await load(KNOWLEDGE_SOURCES.knownEffect),actor,feature(actor,'known'),target,t);
+  for(const rule of data.system.rules){
+   if(rule.key==='TokenMark'){rule.uuid=target.uuid;rule.slug='known-weaknesses';}
+   if(rule.key==='FlatModifier'){rule.predicate=['target:mark:known-weaknesses'];rule.selector='attack-roll';}
+  }
+  data.flags??={};data.flags[MODULE_ID]={...data.flags[MODULE_ID],knowledge:{kind:'known',sourceActor:actor.uuid,targetUuid:target.uuid,sourceMessageId:message.id,timing:t}};
+  gm();await save(message,'grants',[...claims,key]);
+  await upsertOwnedEffect(recipient,`knowledge:known:${actor.uuid}:${target.uuid}`,data);
+  await save(message,'delivered',[...(own(message).delivered??[]),key]);
  }
- async function preciseOrigin(message,actor,target){
-  const prefix=`${option}:recall:`,ids=options(message).filter(o=>typeof o==='string'&&o.startsWith(prefix)).map(o=>o.slice(prefix.length));if(ids.length!==1)return null;
-  const source=game.messages.get(ids[0]),state=own(source).recall;if(!state||state.actorUuid!==actor.uuid||state.targetUuid!==target.uuid||state.usedBy&&state.usedBy!==message.id)return null;
-  const item=actor.items.get?.(state.itemId)??values(actor.items).find(i=>i.id===state.itemId);
-  if(resolveAction(item)!==state.action||!['knowledge:hunt','knowledge:devise'].includes(state.action))return null;
-  await save(source,'recall',{...state,usedBy:message.id});return state;
+ async function completeGrants(message){
+  const plan=own(message).benefitPlan,actor=message.actor;
+  if(!plan||plan.done)return;
+  gm();
+  const target=await fromUuid(plan.targetUuid);
+  if(target?.actor?.uuid!==plan.targetActorUuid)throw new UserFacingError('保存的知识收益目标已改变。');
+  for(const grant of plan.grants){
+   if(expired(plan.timing))continue;
+   const recipient=grant.actor===actor.uuid?actor:await fromUuid(grant.actor);
+   if(!recipient?.items)throw new UserFacingError('保存的知识收益受益人已不存在。');
+   await deliverKnown(actor,recipient,target,message);
+  }
+  gm();const uncertain=(own(message).grants??[]).filter(key=>!(own(message).delivered??[]).includes(key));
+  await save(message,'benefitPlan',{...plan,done:true,uncertain});
  }
- async function recallTargets(message,actor){
-    const native=await resolveMessageTargets(message,{fromUuid}),workbenchState=message.flags?.[MODULE_ID]?.workbenchRecall;
-    if(workbenchState?.schema===1){
-     const bindings=workbenchState.targetActors;
-     if(!Array.isArray(bindings)||native.length!==1||bindings.length!==1||bindings[0].tokenUuid!==native[0].uuid||bindings[0].actorUuid!==native[0].actor.uuid)return [];
-     return native;
-    }
-    if(native.length)return native;
-  const prefix=`${option}:recall:`,markers=options(message).filter(o=>typeof o==='string'&&o.startsWith(prefix));
-  const state=markers.length===1?own(game.messages.get(markers[0].slice(prefix.length))).recall:null;
-  const uuids=state?.actorUuid===actor.uuid?[state.targetUuid]:own(message).targetUuids??[];
+ // Known Weaknesses rides on the Devise action itself: the first Recall
+ // Knowledge card this turn against that Devise's target belongs to it.
+ function boundDevise(actor,target,message){
+  const current=turn();if(!current)return null;
+  return values(game.messages).findLast(card=>{
+   const state=own(card).devise,claimed=own(card).knownRecall;
+   return card.id!==message.id&&state?.paid&&state.actorUuid===actor.uuid&&state.targetUuid===target.uuid&&state.turn===current&&!expired(state.timing)&&(!claimed||claimed===message.id);
+  })??null;
+ }
+ async function recallTargets(message){
+  const native=await resolveMessageTargets(message,{fromUuid});if(native.length)return native;
+  const uuids=own(message).targetUuids??[];
   if(uuids.length!==1||!/^Scene\.[^.]+\.Token\.[^.]+$/.test(uuids[0]))return [];
   const token=await fromUuid(uuids[0]);return token?.documentName==='Token'&&token.actor?[token]:[];
  }
  async function processRecall(message){
-  if(!isActiveGM(game)||message.flags?.pf2e?.context?.type!=='skill-check'||!options(message).includes('action:recall-knowledge')||!Number.isInteger(degree(message)))return;
+  if(!isActiveGM(game))return;
+  const dos=readRecall(message)?.degree;if(!Number.isInteger(dos))return;
   return queue.run('recall',async()=>{
    if(own(message).processed)return;
-   const actor=message.actor,author=userFor(message);if(!actor||!author||!actor.testUserPermission?.(author,'OWNER')||!['monster','known','stance'].some(k=>has(actor,k)))return;
-   const targets=await recallTargets(message,actor);if(targets.length!==1||targets[0].actor.uuid===actor.uuid)return;const target=targets[0];
-   const source=await preciseOrigin(message,actor,target),dos=degree(message),user=source?.userId?game.users.get(source.userId):author;
-   if(!user||!actor.testUserPermission(user,'OWNER'))return;
-   await save(message,'processed',true);
-   const kinds=[];if(dos===3&&has(actor,'monster')&&prey(actor,target))kinds.push('monster');
-   if(dos===3&&has(actor,'known')&&source?.action==='knowledge:devise')kinds.push('known');
-   if(kinds.length){const allies=await recipients(actor,user,message);for(const kind of kinds)for(const recipient of allies)await benefit(kind,actor,recipient,target,message);}
+   const actor=message.actor,author=userFor(message);if(!actor||!author||!actor.testUserPermission?.(author,'OWNER')||!['known','stance'].some(k=>has(actor,k)))return;
+   const targets=await recallTargets(message);if(targets.length!==1||targets[0].actor.uuid===actor.uuid)return;const target=targets[0];
+   const devise=has(actor,'known')?boundDevise(actor,target,message):null;
+   const patch={[`flags.${MODULE_ID}.knowledge.processed`]:true};
+   if(devise){
+    gm();await save(devise,'knownRecall',message.id);
+    if(dos===3){
+     const grants=informedAllies(actor,message).map(ally=>({actor:ally.uuid,kind:'known'}));
+     if(own(devise).devise.branch==='attack')grants.push({actor:actor.uuid,kind:'known'});
+     patch[`flags.${MODULE_ID}.knowledge.knownAttack`]=turn();
+     if(grants.length)patch[`flags.${MODULE_ID}.knowledge.benefitPlan`]={targetUuid:target.uuid,targetActorUuid:target.actor.uuid,turn:turn(),timing:timing(actor),grants};
+    }
+   }
+   await message.update(patch);
+   await completeGrants(message);
    if(dos>=2&&has(actor,'stance')&&turn()&&stance(actor)&&target.actor.isEnemyOf?.(actor)!==false){
     await queue.run('strategist-claims',async()=>{
      if(own(actor).strategistTurn===turn())return;
@@ -229,7 +246,7 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
   if(!isActiveGM(game))return;const proof=claimProof(message);if(!proof)return;
   return queue.run('strategist-claims',()=>settleClaimProof(message,proof));
  }
- const rpc=async(method,payload)=>{if(isActiveGM(game))return method==='claim'?claimAttack(payload,game.user):completeAttack(payload.receipt,payload.result,game.user);if(!socket||!game.users.activeGM)throw Error('需要在线GM处理军师架势的共享攻击机会。');const r=await socket.executeAsUser(`knowledge-${method}`,game.users.activeGM.id,payload);if(!r.ok)throw Error(r.error);return r.value;};
+ const rpc=async(method,payload)=>{if(isActiveGM(game))return method==='claim'?claimAttack(payload,game.user):completeAttack(payload.receipt,payload.result,game.user);if(!socket||!game.users.activeGM)throw new UserFacingError('需要在线GM处理军师架势的共享攻击机会。');const r=await socket.executeAsUser(`knowledge-${method}`,game.users.activeGM.id,payload);if(!r.ok)throw replyError(r);return r.value;};
  async function withAttack(actor,params,roll,beforeNative,spellAttack=false,usage=null){
   const invoke=next=>{beforeNative?.(next);return roll(next);};
   if(isEatFortuneProbe(params))return invoke(params);
@@ -262,7 +279,7 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
   };
   await confirmSource();
   const input={actorUuid:sourceActor.uuid,targetUuid:target.uuid,sourceTokenUuid:token.uuid},start=Date.now();let receipt;
-  do{receipt=await rpc('claim',input);if(receipt.busy){assertSource();if(Date.now()-start>60000)throw Error('另一次攻击尚未结束，本次攻击未投骰。');await new Promise(r=>setTimeout(r,100));assertSource();}}while(receipt.busy);
+  do{receipt=await rpc('claim',input);if(receipt.busy){assertSource();if(Date.now()-start>60000)throw new UserFacingError('另一次攻击尚未结束，本次攻击未投骰。');await new Promise(r=>setTimeout(r,100));assertSource();}}while(receipt.busy);
   if(!receipt.claims.length){await confirmSource();return invoke(params);}
   let rolled=false,enteredNative=false,returned=false,guardRejected=false,cloneEffectId,frameId,frame;try{
    if(receipt.actorUuid!==sourceActor.uuid)throw Error('军师架势攻击回执的角色不匹配。');
@@ -290,7 +307,18 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
    // The owner guard runs after claim/effect synchronization, before either
    // automation records native entry. A veto therefore returns the unrolled claim.
    try{await confirmSource(next);beforeNative?.(next);assertSource(next);}catch(error){guardRejected=true;throw error;}
-   enteredNative=true;const result=await roll(next);returned=true;rolled||=!!result;return result;
+   let native=roll;
+   if(usage&&actor.system?.actions){
+    const identity=strikeUsage(usage.strike);
+    const prepared=values(actor.system.actions).flatMap(strike=>[strike,...strike.altUsages??[]])
+     .find(strike=>strikeUsage(strike).every((value,index)=>value===identity[index]));
+    if(prepared!==usage.strike){
+     const variant=prepared?.variants?.[usage.index];
+     if(typeof variant?.roll!=='function'){frame.rejected=true;throw new UserFacingError('军师架势原打击的武器或档位已改变。');}
+     native=params=>variant.roll(params);
+    }
+   }
+   enteredNative=true;const result=await native(next);returned=true;rolled||=!!result;return result;
   }finally{
    if(frameId)attackFrames.delete(frameId);
    try{if(cloneEffectId&&actor._source.items.some(i=>i._id===cloneEffectId&&own(i).claim===receipt.id))actor.updateSource({items:clone(actor._source.items.filter(i=>i._id!==cloneEffectId||own(i).claim!==receipt.id))});}
@@ -299,44 +327,25 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
  }
  function wrapStrike(strike,actor){for(const [index,variant]of (strike?.variants??[]).entries()){const native=variant.roll;if(typeof native!=='function'||native.knowledgeWrapped)continue;const wrapped=async(params={})=>{
    const target=tokenDoc(params.target)??tokenDoc(values(game.user.targets)[0]);
-   if(values(actor.items).some(i=>own(i).kind==='devise'&&own(i).branch==='skill'&&!i.isExpired&&!expired(own(i).timing)&&own(i).targetUuid===target?.uuid))throw Error('技能策略期间不能打击该生物；可选择其他目标。');
+   if(values(actor.items).some(i=>own(i).kind==='devise'&&own(i).branch==='skill'&&!i.isExpired&&!expired(own(i).timing)&&own(i).targetUuid===target?.uuid))throw new UserFacingError('技能策略期间不能打击该生物；可选择其他目标。');
    const invoke=next=>withAttack(actor,next,claimed=>withEatStrikeFrame({actor,strike,variant,params:claimed},framed=>native.call(variant,framed)),undefined,false,{strike,variant,index});
    return strikeMiddleware?strikeMiddleware({actor,strike,variant,params,probe:isEatFortuneProbe(params)},invoke):invoke(params);
   };wrapped.knowledgeWrapped=true;variant.roll=wrapped;}return strike;}
- async function recall({actor,item,message,user,action},target,{statistic=null,assurance=false,dc=null,targetUuids=target?[target.uuid]:[]}={}){
-  const token=sourceToken(actor,message);if(!token)throw Error('本次回忆知识缺少原始角色 Token。');
-  const existing=own(message).recall;
-  if(existing?.workbenchMessageId){const card=game.messages.get(existing.workbenchMessageId);if(card)await processRecall(card);return {messageId:existing.workbenchMessageId};}
-  const requestId=`knowledge:recall:${message.id}`;
-  await save(message,'recall',{...existing,actorUuid:actor.uuid,targetUuid:targetUuids.length===1?targetUuids[0]:null,targetUuids,itemId:item.id,action,userId:user.id,requestId,statistic,assurance,dc});
-  const result=await workbench.run({actor,token,user,targetUuids,requestId,statistic,assurance,dc,origin:{messageId:message.id,itemUuid:item.uuid,rollOptions:[...(item.getOriginData?.().rollOptions??[]),`${option}:recall:${message.id}`]}});
-  const state=own(message).recall;await save(message,'recall',{...state,workbenchMessageId:result.messageId});return result;
- }
  async function executeUsage(ctx){
   gm();const {actor,item,message,user,action,frequencyReceipt}=ctx;requireOwner(actor,user);if(item.actor?.uuid!==actor.uuid||resolveAction(item)!==action)throw Error('知识能力来源不匹配。');
   return queue.run(`usage:${actor.uuid}`,async()=>{
-   if(['knowledge:recall','knowledge:automatic'].includes(action)){
-    const targets=await resolveMessageTargets(message,{fromUuid});
-    if(user.id!==game.user.id&&!user.active)throw Error('原操作者不在线，未代为进行回忆知识。');
-    let constraint={};
-    if(action==='knowledge:automatic'){
-     const round=automaticKnowledgeRound(game);if(own(actor).automaticRound?.epoch===round)throw Error('耳熟能详本轮次数已用尽。');
-     const fixed=automaticKnowledgeChoices(actor,item);if(!fixed.choices.length)throw Error('耳熟能详需要专家以上、已拥有相应驾轻就熟的固定技能。');
-     const statistic=fixed.statistic??await pick(actor,user,'耳熟能详 · 绑定专长的固定技能',fixed.choices);if(!statistic)return {status:'cancelled',result:'未设置耳熟能详的固定技能。'};
-     if(item.flags?.[MODULE_ID]?.knowledge?.automaticSkill!==statistic)await item.update({[`flags.${MODULE_ID}.knowledge.automaticSkill`]:statistic});
-     constraint={statistic,assurance:true};
-     // One pool across all copies of the feat. Commit before native execution;
-     // an uncertain reply cannot be used to gain another free action.
-     await save(actor,'automaticRound',{epoch:round,messageId:message.id,userId:user.id});
-    }
-    await recall(ctx,targets.length===1?targets[0]:null,{...constraint,targetUuids:targets.map(t=>t.uuid)});return action==='knowledge:automatic'?'已用固定技能的驾轻就熟进行耳熟能详。':'本次回忆知识已处理。';
-   }
+   if(action==='knowledge:devise'&&own(message).devise)return finishDevise(message,user);
    if(action==='knowledge:stance'){
-    if(!game.combat?.started)throw Error('军师架势只能在遭遇中使用。');const cooldown=own(actor).stanceCooldown;if(Number.isFinite(cooldown)&&cooldown>now())throw Error('军师架势仍处于1分钟冷却。');
+    if(!game.combat?.started)throw new UserFacingError('军师架势只能在遭遇中使用。');const cooldown=own(actor).stanceCooldown;if(Number.isFinite(cooldown)&&cooldown>now())throw new UserFacingError('军师架势仍处于1分钟冷却。');
     const warfare=actor.skills?.['warfare-lore'];
-    const choices=[{value:'society',label:knowledgeNativeLabel(game,'society',actor.skills?.society?.label)},...(warfare?.lore?[{value:'warfare-lore',label:warfare.label}]:[])];
-    const selected=await pick(actor,user,'军师架势 · 选择检定',choices);if(!selected)return '已取消进入架势。';
+    const choices=[{value:'society',label:actor.skills?.society?.label??'society'},...(warfare?.lore?[{value:'warfare-lore',label:warfare.label}]:[])];
+    const selected=await pick(actor,user,'军师架势','选择检定',choices);if(!selected)return {status:'cancelled',result:'已取消进入架势。'};
     const stat=actor.getStatistic?.(selected)??actor.skills?.[selected];if(!stat?.check?.roll)throw Error('找不到所选技能的原生检定。');
+    const standard=levelDC(actor.level),Dialog=globals.foundry?.applications?.api?.DialogV2;
+    const input=message.flags?.[MODULE_ID],adjust=input?.knowledgeRequestDC===true||input?.usageInput?.shiftKey===true;
+    if(adjust&&!Dialog)throw Error('无法打开军师架势的 GM 难度窗口。');
+    const dc=adjust?await Dialog.prompt({window:{title:'军师架势 · GM 确认本次 DC'},content:`<label>本次 DC <input type="number" required step="1" name="dc" value="${standard}"></label>`,ok:{callback:(_event,button)=>button.form.elements.dc.valueAsNumber},rejectClose:false}):standard;
+    if(!Number.isInteger(dc))return {status:'cancelled',result:'已取消进入架势。'};
     let result='未进入军师架势。';const settle=async(roll,outcome)=>{
      const dos=roll.options?.degreeOfSuccess??({criticalFailure:0,failure:1,success:2,criticalSuccess:3}[outcome]);
      if(dos===0){await save(actor,'stanceCooldown',now()+60);result='未进入架势，1分钟后可再次尝试。';}
@@ -345,58 +354,78 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
      }
     };
     if(runNative){
-     const native=await runNative(ctx,{type:'check',statistic:selected,itemUuid:item.uuid,tokenUuid:sourceToken(actor,message)?.uuid,dc:{value:levelDC(actor.level),visible:true},action:'strategist-stance',options:['action:strategist-stance']});
+     const native=await runNative(ctx,{type:'check',statistic:selected,itemUuid:item.uuid,tokenUuid:sourceToken(actor,message)?.uuid,dc:{value:dc,visible:true},action:'strategist-stance',options:['action:strategist-stance']});
      if(native.status==='rolled')await settle(native.check.rolls[0],native.check.flags.pf2e.context.outcome);
-    }else await stat.check.roll({dc:{value:levelDC(actor.level),visible:true},skipDialog:false,event:null,extraRollOptions:['action:strategist-stance'],callback:settle});return result;
+    }else await stat.check.roll({dc:{value:dc,visible:true},skipDialog:false,event:null,extraRollOptions:['action:strategist-stance'],callback:settle});return result;
    }
-   let spent=false;try{
-   const targets=await resolveMessageTargets(message,{fromUuid});if(targets.length!==1||!targets[0].object||targets[0].actor.uuid===actor.uuid)throw Error('请为本次动作选中一个可见的生物Token。');const target=targets[0];
-   if(action==='knowledge:hunt'){
-    if(game.modules?.get('pf2e-ranged-combat')?.active){
-     const before=own(message).huntBefore;if(!Array.isArray(before))throw Error('缺少本次猎杀目标的原始记录；请重新使用猎杀目标。');
-     const started=Date.now();while(!values(actor.items).some(i=>hasSource(i,KNOWLEDGE_SOURCES.prey)&&!before.includes(i.id)&&i.system.rules?.some(r=>r.key==='TokenMark'&&r.slug==='hunted-prey'&&r.uuid===target.uuid))){
-      if(Date.now()-started>5000)throw Error('猎杀目标尚未建立本次猎物记录，未进行回忆知识。');await new Promise(r=>setTimeout(r,20));
-     }
+   let allocated=!!frequencyReceipt,safeRefund=true;try{
+   const targets=await resolveMessageTargets(message,{fromUuid});if(targets.length!==1||!targets[0].object||targets[0].actor.uuid===actor.uuid)throw new UserFacingError('请为本次动作选中一个可见的生物Token。');const target=targets[0];
+   if(!game.combat?.started||!timing(actor))throw new UserFacingError('出谋划策需要角色已加入遭遇。');
+    const uses=item.system.frequency?.value??item.system.frequency?.max??1;if(!frequencyReceipt&&uses<1)throw new UserFacingError('出谋划策本轮次数已用尽。');
+    if(!allocated&&item.system.frequency){
+     await item.update({'system.frequency.value':uses-1},{[MODULE_ID]:{usageInternal:true}});
+     allocated=true;
     }
-    await recall(ctx,target);return '本次猎杀目标的知识步骤已处理。';
-   }
-   if(!game.combat?.started||!timing(actor))throw Error('出谋划策需要角色已加入遭遇。');
-    const uses=item.system.frequency?.value??item.system.frequency?.max??1;if(!frequencyReceipt&&uses<1)throw Error('出谋划策本轮次数已用尽。');
-    await recall(ctx,target);
+    safeRefund=false;
     let roll;
     if(runNative){
      const native=await runNative(ctx,{type:'d20',itemUuid:item.uuid,tokenUuid:sourceToken(actor,message)?.uuid,title:item.name??'出谋划策',action:'devise-a-stratagem',options:['action:devise-a-stratagem']});
      if(native.status==='rolled')roll=globals.Roll.fromTerms(native.check.rolls[0].dice);
+     else if(native.status!=='cancelled')throw new UserFacingError('策略骰状态未确认，请看掷骰卡。');
     }else{
      roll=await rollKnowledgeD20({game,actor,item,token:sourceToken(actor,message),globals});
      if(roll)await roll.toMessage({speaker:globalThis.ChatMessage.getSpeaker({actor,token:sourceToken(actor,message)}),flavor:'出谋划策',flags:{[MODULE_ID]:{usageGenerated:true}}});
     }
-    if(!roll)throw Error('出谋划策原生掷骰已取消。');
-    spent=true;if(!frequencyReceipt&&item.system.frequency)await item.update({'system.frequency.value':uses-1},{[MODULE_ID]:{usageInternal:true}});
-    const branch=await pick(actor,user,`出谋划策 · d20=${roll.total}`,[{value:'attack',label:'攻击策略'},{value:'skill',label:'技能策略'}]);if(!branch)return '本次出谋划策已掷骰；未选择策略。';
-    if(branch==='skill'){
-     const rk=own(message).recall?.usedBy,ids=values(actor.items).filter(i=>own(i).kind==='known'&&own(i).sourceActor===actor.uuid&&own(i).sourceMessageId===rk).map(i=>i.id);
-     if(ids.length)await actor.deleteEmbeddedDocuments('Item',ids);
-    }
-    const data=origin(await load(KNOWLEDGE_SOURCES.deviseEffect),actor,item,target,timing(actor));data.system.badge={type:'counter',value:roll.total,min:1,max:20};
-    data.system.rules=data.system.rules.flatMap(r=>r.key==='TokenMark'?[{...r,uuid:target.uuid}]:r.key==='RollOption'&&r.option==='devise-a-stratagem'?[{key:'RollOption',domain:'all',option:'devise-a-stratagem'},{key:'RollOption',domain:'all',option:`devise-a-stratagem:${branch}`}]:[r]);
-    if(branch==='skill')for(const rule of data.system.rules)if(['FlatModifier','AdjustModifier'].includes(rule.key)&&rule.predicate?.includes('devise-a-stratagem:skill'))rule.predicate.push('target:mark:devise-a-stratagem');
-    data.flags??={};data.flags[MODULE_ID]={knowledge:{kind:'devise',branch,targetUuid:target.uuid,timing:timing(actor)}};
-    await upsertOwnedEffect(actor,'knowledge:devise',data);return `已采用${branch==='attack'?'攻击':'技能'}策略，至下回合开始。`;
-   }catch(error){if(action==='knowledge:devise'&&frequencyReceipt&&!spent)await item.update({'system.frequency.value':Math.min(item.system.frequency.max,(item.system.frequency.value??0)+1)},{[MODULE_ID]:{usageInternal:true}});throw error;}
+    if(!roll){safeRefund=true;throw new UserFacingError('出谋划策的掷骰已取消。');}
+    const state={die:roll.total,targetUuid:target.uuid,targetActorUuid:target.actor.uuid,actorUuid:actor.uuid,userId:user.id,itemId:item.id,turn:turn(),timing:timing(actor)};
+    await save(message,'devise',{...state,paid:true});
+    return finishDevise(message,user);
+   }catch(error){if(action==='knowledge:devise'&&allocated&&safeRefund&&item.system.frequency)await item.update({'system.frequency.value':Math.min(item.system.frequency.max,(item.system.frequency.value??0)+1)},{[MODULE_ID]:{usageInternal:true}});throw error;}
   });
  }
- // Supplied checks must confirm current GM authority on every call.
+ async function finishDevise(message,user){
+  gm();const state=own(message).devise,actor=message.actor,item=actor.items.get(state.itemId);
+  if(user?.id!==state.userId||game.users.get(user.id)!==user||message.author?.id!==user.id||actor.uuid!==state.actorUuid||resolveAction(item)!=='knowledge:devise')throw Error('出谋划策的原始记录不匹配。');
+  requireOwner(actor,user);
+  if(expired(state.timing))throw new UserFacingError('本次策略的有效回合已结束。');
+  if(state.applied)return '本次策略已生效。';
+  if(!state.paid)throw new UserFacingError('策略骰已保存，本轮的次数扣除待 GM 确认。');
+  if(state.effectClaimed&&!state.effectApplied)throw new UserFacingError('策略效果结算中断，已保存的策略和效果待 GM 确认。');
+  const target=await fromUuid(state.targetUuid);
+  if(target?.actor?.uuid!==state.targetActorUuid)throw new UserFacingError('出谋划策的目标已经改变。');
+  const branch=state.branch??await pick(actor,user,'出谋划策',`策略骰 d20=${state.die}：选择策略`,[{value:'attack',label:'攻击策略'},{value:'skill',label:'技能策略'}]);
+  if(!branch)return {status:'waiting',result:'策略骰已保留，可在本卡继续选择。'};
+  gm();if(expired(state.timing))throw new UserFacingError('本次策略的有效回合已结束。');
+  if(!state.effectApplied){
+    const data=origin(await load(KNOWLEDGE_SOURCES.deviseEffect),actor,item,target,state.timing);data.system.badge={type:'counter',value:state.die,min:1,max:20};
+    data.system.rules=data.system.rules.flatMap(r=>r.key==='TokenMark'?[{...r,uuid:target.uuid}]:r.key==='RollOption'&&r.option==='devise-a-stratagem'?[{key:'RollOption',domain:'all',option:'devise-a-stratagem'},{key:'RollOption',domain:'all',option:`devise-a-stratagem:${branch}`}]:[r]);
+    if(branch==='skill')for(const rule of data.system.rules)if(['FlatModifier','AdjustModifier'].includes(rule.key)&&rule.predicate?.includes('devise-a-stratagem:skill'))rule.predicate.push('target:mark:devise-a-stratagem');
+    data.flags??={};data.flags[MODULE_ID]={knowledge:{kind:'devise',branch,targetUuid:target.uuid,timing:state.timing}};
+    await save(message,'devise',{...state,branch,effectClaimed:true});
+    await upsertOwnedEffect(actor,'knowledge:devise',data);
+    await save(message,'devise',{...state,branch,effectApplied:true});
+  }
+  const check=game.messages.get(own(message).knownRecall);
+  if(branch==='attack'&&own(check).knownAttack===state.turn)await queue.run('recall',()=>deliverKnown(actor,actor,target,check));
+  await save(message,'devise',{...state,branch,applied:true});
+  return `已采用${branch==='attack'?'攻击':'技能'}策略，至下回合开始。`;
+ }
+ // Supplied checks must confirm current GM authority on every call. Resolves
+ // whether the actor still carries timed knowledge effects or marshal states;
+ // undefined when authority or the document changed midway.
  async function maintain(actor,isCurrent=()=>isActiveGM(game)){
   if(!isCurrent(actor)||!actor?.items)return;
-  const iterator=actor.items.values?.(),remove=[];
-  for(const item of iterator??values(actor.items))if(own(item).timing){if(expired(own(item).timing))remove.push(item.id)}
+  // Knowledge timing is written only by upsertOwnedEffect, which accepts effects only.
+  const iterator=actor.itemTypes?.effect??actor.items.values?.(),remove=[];let timed=0;
+  for(const item of iterator??values(actor.items))if(own(item).timing){timed++;const t=own(item).timing;if(expired(t)&&(encounterEnded(t)||!nativeRemovesExpired(item,game)))remove.push(item.id)}
   if(remove.length){
    if(!isCurrent(actor))return;
-   await actor.deleteEmbeddedDocuments('Item',remove);
+   await safeDeleteEffects(actor,remove);
   }
   if(!isCurrent(actor))return;
-  if(!states(actor).length)return;
+  // A failed delete leaves the effect in place, so the actor stays relevant.
+  const timedLeft=()=>timed-remove.filter(id=>!actor.items.get?.(id)).length>0;
+  if(!states(actor).length)return timedLeft();
   await queue.run('strategist-claims',async()=>{
  if(!isCurrent(actor))return;
  const interrupted=new Set(states(actor).flatMap(s=>s.status==='claimed'?[s.claim]:s.settledClaim&&!s.cleanupDone?[s.settledClaim.id]:[]));
@@ -409,11 +438,17 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
   }
   if(!isCurrent(actor))return;
   const existing=states(actor),keep=existing.filter(s=>s.status==='claimed'||s.status==='consumed'&&s.settledClaim&&!s.cleanupDone||has(actor,'stance')&&stance(actor)&&game.combat?.started&&s.combatId===game.combat.id);if(keep.length!==existing.length)await saveStates(actor,keep);
- });}
+ });
+  return isCurrent(actor)?timedLeft()||states(actor).length>0:undefined;
+ }
  function register({Hooks,libWrapper,socket:socketApi,onError:report=onError}={}){
-  if(registered)return()=>{};registered=true;socket=socketApi;const unregisterWorkbench=workbench.register({Hooks,libWrapper,socket:socketApi});const registrations=[],on=(name,fn)=>registrations.push([name,Hooks.on(name,(...args)=>Promise.resolve().then(()=>fn(...args)).catch(report))]);
-  let installed=true,maintenance,epoch=0;
-  const invalidate=()=>{epoch++};
+  if(registered)return()=>{};registered=true;socket=socketApi;const registrations=[],on=(name,fn)=>registrations.push([name,Hooks.on(name,(...args)=>Promise.resolve().then(()=>fn(...args)).catch(report))]);
+  // tracked: actors that carried knowledge state after the last world pass; null
+  // until one completes under the current authority. touched: documents changed
+  // since the last turn batch, inspected only when that batch runs.
+  let installed=true,maintenance,epoch=0,tracked=null;
+  const touched={actors:new Set(),tokens:new Set(),scenes:new Set()};
+  const invalidate=()=>{epoch++;tracked=null};
   const maintenanceEnabled=()=>{if(!installed||!registered)return false;if(isActiveGM(game))return true;invalidate();return false};
   const connection=game.socket,disconnected=()=>{if(installed)invalidate()};connection?.on?.('disconnect',disconnected);
   const current=actor=>{if(!actor.isToken)return game.actors?.get?.(actor.id)===actor;const token=actor.token;return token?.actor===actor&&game.scenes?.get?.(token.parent?.id)===token.parent&&token.parent?.tokens?.get?.(token.id)===token};
@@ -422,30 +457,86 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
    const added=[];
    try{
     const authorityChanged=()=>{maintenanceEnabled()};for(const name of ['updateUser','userConnected'])added.push([name,Hooks.on(name,authorityChanged)]);
-    maintenance=createDirtyMaintenance({enabled:maintenanceEnabled,run:async()=>{
-     const batchEpoch=epoch,sameBatch=()=>epoch===batchEpoch&&installed&&registered&&isActiveGM(game),cohort=actors();
-     if(!sameBatch())return;
-     for(const actor of cohort){
-      if(!sameBatch())return;
-      await maintain(actor,doc=>epoch===batchEpoch&&valid(actor)&&(doc===actor||valid(doc)));
-     }
+    const touch=(kind,doc)=>{if(doc&&maintenanceEnabled())touched[kind].add(doc)};
+    const rebound=changes=>Object.keys(changes).some(key=>['actorId','actorLink','delta','-=delta'].includes(key)||key.startsWith('delta.'));
+    for(const [name,fn]of [['createActor',actor=>touch('actors',actor)],['updateActor',actor=>touch('actors',actor)],['createItem',item=>touch('actors',item.actor)],['updateItem',item=>touch('actors',item.actor)],
+     ['createToken',token=>touch('tokens',token)],['updateToken',(token,changes={})=>{if(rebound(changes))touch('tokens',token)}],['createScene',scene=>touch('scenes',scene)],['updateScene',(scene,changes={})=>{if(Array.isArray(changes.tokens))touch('scenes',scene)}]])added.push([name,Hooks.on(name,fn)]);
+    // A base Actor change reaches its unlinked Tokens; an imported Scene brings Tokens without createToken.
+    // Each identity resolves to its current document, which may have replaced the recorded one.
+    const latest=actor=>{if(!actor?.isToken)return game.actors?.get?.(actor?.id)??actor;const token=actor.token;return game.scenes?.get?.(token?.parent?.id)?.tokens?.get?.(token?.id)?.actor??actor};
+    const changedSince=()=>{
+     const cohort=new Map(),add=doc=>{const actor=latest(doc);if(actor?.uuid)cohort.set(actor.uuid,actor)};
+     for(const actor of tracked.values())add(actor);
+     for(const actor of touched.actors){add(actor);if(!actor.isToken)for(const token of actor.getDependentTokens?.({concreteOnly:true})??[])if(token.actor!==actor)add(token.actor)}
+     for(const token of touched.tokens)add(token.actor);
+     for(const scene of touched.scenes)for(const token of values(scene.tokens))add(token.actor);
+     return [...cohort.values()];
+    };
+    maintenance=createDirtyMaintenance({enabled:maintenanceEnabled,run:async scope=>{
+     const batchEpoch=epoch,sameBatch=()=>epoch===batchEpoch&&installed&&registered&&isActiveGM(game),full=!scope&&!tracked,cohort=scope?[...scope]:full?actors():changedSince();
+     if(!scope)for(const docs of Object.values(touched))docs.clear();
+     // An abandoned batch leaves cleared touches unvisited.
+     if(!sameBatch()){tracked=null;return}
+     const next=full?new Map():tracked;let unknown=false;
+     try{
+      for(const actor of cohort){
+       if(!sameBatch()){tracked=null;return}
+       // An Actor named by an event may already be gone; enumerated ones are current.
+       if(!full&&!valid(actor)){next?.delete(actor.uuid);continue}
+       const relevant=await maintain(actor,doc=>epoch===batchEpoch&&valid(actor)&&(doc===actor||valid(doc)));
+       // A document replaced midway sends the next batch back to the whole world.
+       if(relevant===undefined)unknown=true;else if(relevant)next?.set(actor.uuid,actor);else next?.delete(actor.uuid);
+      }
+     }catch(error){tracked=null;throw error}
+     if(unknown)tracked=null;else if(full&&sameBatch())tracked=next;
     },onError:report});
     registrations.push(...added);
    }catch(error){for(const[name,id]of added)Hooks.off(name,id);maintenance=undefined;throw error}
   };
-  const requestMaintenance=()=>{if(!maintenanceEnabled())return;if(!maintenance)buildMaintenance();return maintenance.request()};
-  if(socket)for(const method of ['claim','complete'])socket.register(`knowledge-${method}`,async function(payload){try{const user=game.users.get(this.socketdata.userId);return {ok:true,value:method==='claim'?await claimAttack(payload,user):await completeAttack(payload.receipt,payload.result,user)}}catch(e){return {ok:false,error:e.message}}});
-  // Numeric-DC skill checks omit context.target in PF2e. Snapshot on the creator,
-  // never from the executing GM's selection, and never replace native context.
+  // An Actor limits the batch to that inventory; no Actor maintains the whole world.
+  const requestMaintenance=(actor=null)=>{if(!maintenanceEnabled())return;if(!maintenance)buildMaintenance();return maintenance.request(actor)};
+  if(socket){
+   socket.register('knowledge-devise-resume',async function({messageId}){
+    const message=game.messages.get(messageId),user=game.users.get(this.socketdata.userId);
+    if(!registered||!message||own(message).devise?.userId!==user?.id)throw Error('出谋划策的原使用卡无效。');
+    return resumeDevise(message,user);
+   });
+  }
+  async function resumeDevise(message,user){
+   return queue.run(`usage:${message.actor.uuid}`,async()=>{
+    const result=await finishDevise(message,user);
+    if(own(message).devise.applied)await message.update({[`flags.${MODULE_ID}.usage`]:{...message.flags[MODULE_ID].usage,status:'done',result}});
+    return result;
+   });
+  }
+  on('renderChatMessageHTML',(message,html)=>{
+   const state=own(message).devise,root=html?.[0]??html;
+   const plan=own(message).benefitPlan;
+   if(isActiveGM(game)&&plan&&root?.ownerDocument){
+    if(!plan.done){
+     const resume=root.ownerDocument.createElement('button');resume.type='button';resume.textContent='继续发放其余知识收益';
+     resume.addEventListener('click',()=>queue.run('recall',()=>completeGrants(message)).catch(report));
+     (root.querySelector?.('.message-content')??root).append(resume);
+    }else if(plan.uncertain?.length){
+     const note=root.ownerDocument.createElement('p');note.textContent=`中断时的收益待 GM 确认：${plan.uncertain.join('、')}`;
+     (root.querySelector?.('.message-content')??root).append(note);
+    }
+   }
+   if(!state?.paid||state.applied||state.userId!==game.user.id||expired(state.timing)||!root?.ownerDocument)return;
+   const button=root.ownerDocument.createElement('button');button.type='button';button.textContent=`继续选择策略（d20 = ${state.die}）`;
+   button.addEventListener('click',()=>Promise.resolve(isActiveGM(game)?resumeDevise(message,game.user):socket.executeAsUser('knowledge-devise-resume',game.users.activeGM.id,{messageId:message.id})).catch(report));
+   (root.querySelector?.('.message-content')??root).append(button);
+  });
+  if(socket)for(const method of ['claim','complete'])socket.register(`knowledge-${method}`,async function(payload){try{const user=game.users.get(this.socketdata.userId);return {ok:true,value:method==='claim'?await claimAttack(payload,user):await completeAttack(payload.receipt,payload.result,user)}}catch(e){return failedReply(e)}});
+  // Numeric-DC skill checks omit context.target in PF2e, and HUD cards carry no
+  // context at all. Snapshot on the creator, never from the executing GM's
+  // selection, and never replace native context.
   const pre=Hooks.on('preCreateChatMessage',message=>{
-   if(message.flags?.pf2e?.context?.type==='skill-check'&&options(message).includes('action:recall-knowledge'))message.updateSource({[`flags.${MODULE_ID}.knowledge.targetUuids`]:values(game.user.targets).map(t=>tokenDoc(t).uuid)});
-   if(resolveAction(message.item)==='knowledge:hunt')message.updateSource({[`flags.${MODULE_ID}.knowledge.huntBefore`]:values(message.item.actor.items).filter(i=>hasSource(i,KNOWLEDGE_SOURCES.prey)).map(i=>i.id)});
+   if(isRecallCard(message))message.updateSource({[`flags.${MODULE_ID}.knowledge.targetUuids`]:values(game.user.targets).map(t=>tokenDoc(t).uuid)});
   });registrations.push(['preCreateChatMessage',pre]);
   on('createChatMessage',processRecall);on('updateChatMessage',processRecall);
   on('createChatMessage',processClaimCheck);on('updateChatMessage',processClaimCheck);
-  on('updateCombat',(_combat,changes={})=>isUnrelatedMaintenanceUpdate(changes,COSMETIC_UPDATE_FIELDS)?undefined:requestMaintenance());on('deleteCombat',requestMaintenance);on('deleteItem',i=>i.actor&&maintain(i.actor,doc=>valid(i.actor)&&valid(doc)));
-  // PF2e emits this completed-rest hook only on its initiating client.
-  on('pf2e.restForTheNight',async actor=>{if(actor?.testUserPermission?.(game.user,'OWNER')&&(has(actor,'monster')||own(actor).days?.length))await actor.update({[`flags.${MODULE_ID}.knowledge.days`]:[],[`flags.${MODULE_ID}.knowledge.dailyEpoch`]:(own(actor).dailyEpoch??0)+1})});
+  on('updateCombat',(_combat,changes={})=>isUnrelatedMaintenanceUpdate(changes,COSMETIC_UPDATE_FIELDS)?undefined:requestMaintenance());on('deleteCombat',()=>requestMaintenance());on('deleteItem',i=>i.actor&&requestMaintenance(i.actor));
   const path='CONFIG.PF2E.Item.documentClasses.spell.prototype.rollAttack';
   if(libWrapper)libWrapper.register(MODULE_ID,path,function(wrapped,event,attackNumber=1,params={}){
    const spell=this,invoke=(next,beforeNative)=>withAttack(spell.actor,next,claimed=>wrapped(event,attackNumber,claimed),beforeNative,true);
@@ -459,7 +550,8 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
    if(own(this).kind!=='devise'&&hasSource(this,KNOWLEDGE_SOURCES.deviseEffect)&&source&&resolveAction(source)==='knowledge:devise')return false;
    return wrapped(...args);
   },'MIXED');
-  return()=>{if(!installed)return;installed=false;invalidate();connection?.off?.('disconnect',disconnected);maintenance?.dispose();unregisterWorkbench();for(const[name,id]of registrations)Hooks.off(name,id);if(libWrapper){libWrapper.unregister(MODULE_ID,path);libWrapper.unregister(MODULE_ID,effectPath);}registered=false;};
+  return()=>{if(!installed)return;installed=false;invalidate();connection?.off?.('disconnect',disconnected);maintenance?.dispose();for(const[name,id]of registrations)Hooks.off(name,id);if(libWrapper){libWrapper.unregister(MODULE_ID,path);libWrapper.unregister(MODULE_ID,effectPath);}registered=false;};
  }
- return {resolveAction,requiresActualUse:(_item,action)=>['knowledge:recall','knowledge:automatic'].includes(action),executeUsage,register,maintain:actor=>maintain(actor),processRecall,claimAttack,completeAttack,processClaimCheck,wrapStrike,recallKnowledge:workbench.action,runRecallKnowledge:workbench.run};
+ const captureUsage=(item,{event}={})=>hasSource(item,KNOWLEDGE_SOURCES.stance)&&event?.shiftKey?{knowledgeRequestDC:true}:null;
+ return {resolveAction,captureUsage,requiresActualUse:(_item,action)=>action==='knowledge:devise',executeUsage,register,maintain:actor=>maintain(actor),processRecall,claimAttack,completeAttack,processClaimCheck,wrapStrike};
 }

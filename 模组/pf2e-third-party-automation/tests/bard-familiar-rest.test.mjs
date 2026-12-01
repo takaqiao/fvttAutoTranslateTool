@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import {createBardFamiliarProvider,BARD_FAMILIAR_SOURCES as S} from '../scripts/bard-familiar.mjs';
 import {getNativeCastEvents} from '../scripts/amp-cast-events.mjs';
 
@@ -11,16 +10,12 @@ function fixture({asGM=false}={}){
  master.system.resources={focus:{value:0,max:2}};familiar.system.master={id:master.id};
  const game={user,users:{activeGM:gm},world:{id:'bob-2'},system:{id:'pf2e'},actors:new Map([master,familiar,other].map(a=>[a.id,a]))};
  Object.defineProperty(familiar,'master',{get:()=>game.actors.get(familiar.system.master.id)});
+ for(const actor of [master,other])Object.defineProperty(actor,'familiar',{get:()=>familiar.master===actor?familiar:null});
  const focus={id:'focus',type:'action',sourceId:S.focus,actor:familiar,system:{frequency:{value:0,max:1,per:'day'}},get frequency(){return this.system.frequency;}};
  familiar.items.set(focus.id,focus);
  const recharges=[],writes=[],errors=[],callbacks=new Map();
- familiar.recharge=async options=>{
-  recharges.push(options);
-  if(options.duration!=='day')return;
-  for(const item of familiar.items.values())if(item.system.frequency?.per==='day'&&item.system.frequency.value<item.system.frequency.max){
-   writes.push({id:item.id,value:item.system.frequency.max});item.system.frequency.value=item.system.frequency.max;
-  }
- };
+ familiar.recharge=async options=>{recharges.push(options);};
+ focus.update=async changes=>{assert.deepEqual(changes,{'system.frequency.value':1});writes.push({id:focus.id,value:1});focus.system.frequency.value=1;};
  const Hooks={on(name,fn){const list=callbacks.get(name)??[];list.push(fn);callbacks.set(name,list);return fn;},off(name,fn){callbacks.set(name,(callbacks.get(name)??[]).filter(value=>value!==fn));}};
  const options={game,onError:error=>errors.push(error)},provider=createBardFamiliarProvider(options),unregister=provider.register({Hooks});
  const rest=(target=master)=>Promise.all((callbacks.get('pf2e.restForTheNight')??[]).map(fn=>fn(target)));
@@ -30,14 +25,14 @@ function fixture({asGM=false}={}){
 for(const asGM of [false,true])test(`the local ${asGM?'GM':'player'} rest restores Familiar Focus without changing the master`,async()=>{
  const f=fixture({asGM}),masterBefore=structuredClone(f.master.system),familiarBefore=[...f.familiar.items.keys()];
  await f.rest();
- assert.equal(f.focus.system.frequency.value,1);assert.deepEqual(f.recharges,[{duration:'day'}]);
+ assert.equal(f.focus.system.frequency.value,1);assert.deepEqual(f.recharges,[]);
  assert.deepEqual(f.master.system,masterBefore);assert.deepEqual([...f.familiar.items.keys()],familiarBefore);assert.equal(f.familiar.master,f.master);assert.deepEqual(f.errors,[]);
 });
 
 test('repeated rest hooks and providers do not recharge an already restored familiar',async()=>{
  const f=fixture();createBardFamiliarProvider(f.options).register({Hooks:f.Hooks});
  await Promise.all([f.rest(),f.rest()]);await f.rest();
- assert.equal(f.focus.system.frequency.value,1);assert.equal(f.recharges.length,1);assert.deepEqual(f.writes,[{id:'focus',value:1}]);
+ assert.equal(f.focus.system.frequency.value,1);assert.equal(f.recharges.length,0);assert.deepEqual(f.writes,[{id:'focus',value:1}]);
 });
 
 for(const[reason,change]of[
@@ -77,29 +72,19 @@ test('a familiar rebound while rest waits is not recharged by the previous maste
  await f.rest(f.other);assert.equal(f.focus.system.frequency.value,1);
 });
 
-test('rest reports a native recharge failure and can retry the still-used frequency',async()=>{
- const f=fixture(),recharge=f.familiar.recharge;f.familiar.recharge=async()=>{throw Error('recharge failed');};
- await f.rest();assert.equal(f.focus.system.frequency.value,0);assert.equal(f.errors.length,1);assert.match(f.errors[0].message,/recharge failed/);
- f.familiar.recharge=recharge;await f.rest();assert.equal(f.focus.system.frequency.value,1);
+test('rest reports an item update failure and can retry the still-used frequency',async()=>{
+ const f=fixture(),update=f.focus.update;f.focus.update=async()=>{throw Error('update failed');};
+ await f.rest();assert.equal(f.focus.system.frequency.value,0);assert.equal(f.errors.length,1);assert.match(f.errors[0].message,/update failed/);
+ f.focus.update=update;await f.rest();assert.equal(f.focus.system.frequency.value,1);
 });
 
 test('unregister removes the rest listener',async()=>{
  const f=fixture();f.unregister();await f.rest();assert.equal(f.focus.system.frequency.value,0);assert.equal(f.recharges.length,0);
 });
 
-const bundle=process.env.PF2E_NATIVE_861_BUNDLE??process.env.FVTT_PF2E_861_BUNDLE??'';
-test('rest delegates daily frequency updates to the real PF2e 8.6.1 recharge method',{skip:!fs.existsSync(bundle)},async()=>{
- const f=fixture(),source=fs.readFileSync(bundle,'utf8'),start=source.indexOf('\tasync recharge(e) {'),end=source.indexOf('\n\tstatic createDialog(',start);
- assert(start>=0&&end>start,'native ActorPF2e.recharge exists');
- const method=source.slice(start,end),createStart=source.indexOf('function createActorGroupUpdate('),createEnd=source.indexOf('\nasync function applyActorGroupUpdate(',createStart);
- assert(createStart>=0&&createEnd>createStart,'native group update builder exists');
- const updates=[],apply=async(actor,changes)=>{
-  assert.equal(actor,f.familiar);assert.deepEqual(changes.actorUpdates,{});assert.deepEqual(changes.itemCreates,[]);assert.deepEqual(changes.itemDeletes,[]);
-  updates.push(structuredClone(changes.itemUpdates));
-  for(const update of changes.itemUpdates)Object.assign(actor.items.get(update._id).system.frequency,update.system.frequency);
- };
- f.familiar.itemTypes={action:[f.focus],feat:[]};f.familiar.synthetics={resources:{}};
- f.familiar.recharge=new Function('applyActorGroupUpdate',`${source.slice(createStart,createEnd)}\nreturn ({${method}}).recharge;`)(apply);
+test('a master rest restores only Familiar Focus while another daily ability stays spent',async()=>{
+ const f=fixture(),other={id:'other',type:'action',actor:f.familiar,sourceId:'other',system:{frequency:{value:0,max:1,per:'day'}}};
+ f.familiar.items.set(other.id,other);
  await f.rest();await f.rest();
- assert.equal(f.focus.system.frequency.value,1);assert.deepEqual(updates,[[{_id:'focus',system:{frequency:{value:1}}}]]);assert.equal(f.master.system.resources.focus.value,0);assert.deepEqual(f.errors,[]);
+ assert.equal(other.system.frequency.value,0);assert.equal(f.focus.system.frequency.value,1);assert.deepEqual(f.recharges,[]);assert.deepEqual(f.writes,[{id:'focus',value:1}]);assert.deepEqual(f.errors,[]);
 });

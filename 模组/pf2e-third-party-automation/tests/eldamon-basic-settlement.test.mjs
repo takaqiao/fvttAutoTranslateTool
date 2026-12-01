@@ -118,9 +118,11 @@ test('a definite pre-mutation GM rejection releases the card for a later valid t
 
 test('a declared card settlement applies once without confirming adjacency or exposing its target name',async()=>{
  const f=setup();f.game.user=f.owner;f.owner.targets=new Set([{document:f.tokens[1]}]);f.tokens[1].name='Secret monster';
- const deliveries=[];
- const provider=createEldamonBasicSettlement({game:f.game,fromUuid:async uuid=>f.docs.get(uuid),random:()=> 'declaration-1',notify:()=>{},confirm:()=>assert.fail('a card click already declares this settlement'),apply:async payload=>{deliveries.push(payload);return {};}});
+ const deliveries=[],notices=[];
+ const provider=createEldamonBasicSettlement({game:f.game,fromUuid:async uuid=>f.docs.get(uuid),random:()=> 'declaration-1',notify:message=>notices.push(message),confirm:()=>assert.fail('a card click already declares this settlement'),apply:async payload=>{deliveries.push(payload);return {};}});
  await provider.settleFromCard(f.card);assert.equal(deliveries.length,1);assert.equal(deliveries[0].targetUuid,f.tokens[1].uuid);assert.doesNotMatch(JSON.stringify(deliveries),/Secret/);
+ // A routine Shocked application shows on the card; it raises no notification.
+ assert.deepEqual(notices,[]);
 });
 
 test('a failure after native effect creation is never described as safely unapplied',async()=>{

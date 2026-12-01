@@ -4,10 +4,12 @@ import {createMetapowerObserver} from './observer.mjs';
 import {renderMetapowerCard} from './card.mjs';
 import {installActionEntrances,wrapSheetHandlers,createToolbeltEntrance,patchHudController,installLegacyActionBoundary,ensureNativeUseControls} from './entrances.mjs';
 import {registerNativeSheetHandlers} from '../native-sheet-handlers.mjs';
-import {convertSiphonRoll,applyNativeOutcomeInPlace} from './damage.mjs';
-import {showNativeChoice} from '../native-context.mjs';
+import {convertSiphonRoll,applyNativeOutcomeInPlace,SiphonMaterialChoice} from './damage.mjs';
+import {showNativeChoice,publicTargetName} from '../native-context.mjs';
 import {createActorStateIndex} from '../actor-state-index.mjs';
+import {activeElectricityEffect} from '../eldamon-electricity.mjs';
 import {ELEMENTAL_POWERS_SOURCE} from '../eldamon-voltage.mjs';
+import {UserFacingError,failedReply,replyError} from '../errors.mjs';
 const values=c=>Array.from(c?.values?.()??c??[]);
 const prefix=`${MODULE_ID}:metapower:`;
 const receiptSnapshot=(actor,nonce)=>structuredClone(actor.flags?.[MODULE_ID]?.metapower?.receipts?.[nonce]);
@@ -26,6 +28,8 @@ export function adjustMetapowerCheckContext(snapshot,context){
 export function preserveMetapowerOnAlter(original,result){
  const proof=original?.options?.[MODULE_ID]?.metapowerDamage;
  if(proof&&result?.options)result.options[MODULE_ID]={...result.options[MODULE_ID],metapowerDamage:structuredClone(proof)};
+ const manual=original?.options?.[MODULE_ID]?.manualSiphonDamage;
+ if(manual&&result?.options)result.options[MODULE_ID]={...result.options[MODULE_ID],manualSiphonDamage:structuredClone(manual)};
  const failure=original?.options?.[MODULE_ID]?.metapowerShotFailure;
  if(failure&&result?.options)result.options[MODULE_ID]={...result.options[MODULE_ID],metapowerShotFailure:structuredClone(failure)};
  return result;
@@ -36,9 +40,9 @@ export function createMetapowerProvider({game,fromUuid,onError=console.error,sel
  const activeActors=createActorStateIndex({game,matches:actor=>{const state=actor.flags?.[MODULE_ID]?.metapower;return !!(state?.armed||state?.pending||Object.values(state?.receipts??{}).some(r=>r.delivery&&r.delivery.status!=='done'))}});
  const eligible=actor=>actor?.type==='character'&&values(actor.items).some(item=>metapowerKind(item)||powerProfile(item)||sourceUuid(item)===ELEMENTAL_POWERS_SOURCE);
  const request=async(method,payload)=>{
-  if(!socket||!game.users.activeGM)throw Error('威能调整自动化需要在线的主GM与socketlib。');
+  if(!socket||!game.users.activeGM)throw new UserFacingError('威能调整自动化需要在线的主GM与socketlib。');
   const response=await socket.executeAsUser(`metapower:${method}`,game.users.activeGM.id,payload);
-  if(!response?.ok)throw Error(response?.error??'威能调整协调器未响应。');
+  if(!response?.ok)throw replyError(response,'威能调整协调器未响应。');
   return response.value;
  };
  async function deliverCommitted({actorUuid,nonce}){
@@ -81,7 +85,7 @@ export function createMetapowerProvider({game,fromUuid,onError=console.error,sel
      choices.push({value:JSON.stringify(candidate),label:`${discharge?'放电：蓄电 −1':'普通分支'}${snapshot.area?` · ${snapshot.area.distance} 尺` : ''}${armedKind==='siphoning'?' · 虹吸':''}`});
     }
    }
-   const result=await selectChoice({title:item.name,choices});if(!result)return null;selection=JSON.parse(result);
+   const result=choices.length===1?choices[0].value:await selectChoice({title:item.name,prompt:'选择本次使用的分支',choices});if(!result)return null;selection=JSON.parse(result);
   }
   if(beforeChannel){selection=await beforeChannel({item,selection:{...selection,...input},kind:armedKind??'normal'});if(!selection||profile.id==='reactive-chain')return selection;}
   if(profile.reaction){
@@ -94,8 +98,15 @@ export function createMetapowerProvider({game,fromUuid,onError=console.error,sel
     const supplied=selection.triggerDamage??input.triggerDamage;
     if(Number.isFinite(supplied)&&supplied>0)selection.triggerDamage=supplied;
     else{
-     const result=await globalThis.foundry.applications.api.DialogV2.wait({window:{title:item.name},content:'<label>本次触发已结算的电击伤害 <input name="triggerDamage" type="number" min="1" step="1" required></label>',buttons:[{action:'use',label:'使用此伤害值',callback:(_event,button)=>({triggerDamage:Number(new FormData(button.form).get('triggerDamage'))})},{action:'cancel',label:'取消',callback:()=>null}],rejectClose:false});
-     if(!result)return null;selection.triggerDamage=result.triggerDamage;
+     const damage=await globalThis.foundry.applications.api.DialogV2.wait({
+      window:{title:item.name},content:'<label>本次触发已结算的电击伤害 <input name="triggerDamage" type="number" min="1" step="1" required></label>',
+      buttons:[
+       {action:'use',label:'使用此伤害值',callback:(_event,button)=>button.form.elements.namedItem('triggerDamage').valueAsNumber},
+       {action:'cancel',label:'取消',type:'button',callback:()=>false}
+      ],rejectClose:false
+     });
+     if(!Number.isInteger(damage)||damage<1)return null;
+     selection.triggerDamage=damage;
     }
    }
   }
@@ -109,15 +120,12 @@ export function createMetapowerProvider({game,fromUuid,onError=console.error,sel
   return receipt.snapshot;
  }
  async function beforeDamage(actor,params){
+  if(params.damage?.options?.[MODULE_ID]?.manualSiphonDamage)throw new UserFacingError('请由 GM 按本卡的骰子分别算出材质、目标倍率和无类型实伤，再手动应用。');
   const failure=params.damage?.options?.[MODULE_ID]?.metapowerShotFailure;
   if(failure){const snapshot=await validateDamageProof(failure),source=await fromUuid(failure.actorUuid),targets=targetSnapshot(source,failure.nonce),token=await fromUuid(failure.targetTokenUuid);if(snapshot.powerId!=='electric-shot'||failure.targetActorUuid!==actor.uuid||targets?.length!==1||targets[0]!==failure.targetTokenUuid||token?.actor?.uuid!==actor.uuid||(params.token?.document??params.token)?.uuid!==failure.targetTokenUuid)throw Error('电能射击对带电目标的失败伤害绑定原始目标。');}
   const proof=params.damage?.options?.[MODULE_ID]?.metapowerDamage;if(!proof)return null;
   const snapshot=await validateDamageProof(proof),multiplier=siphonMultiplier(snapshot,actor.traits??actor.system?.traits?.value??[]);
   return {params:multiplier===1?params:{...params,damage:params.damage.alter(multiplier,0)}};
- }
- async function maintain(actor){
-  if(game.user?.id!==game.users.activeGM?.id||!actor?.testUserPermission(game.user,'OWNER'))return;
-  for(const item of values(actor.items))if(sourceUuid(item)===METAPOWER_SOURCES.widen&&(item.system.actionType?.value!=='action'||item.system.actions?.value!==1))await item.update({'system.actionType.value':'action','system.actions.value':1});
  }
  async function interceptCheck(wrapped,check,context={},...args){
   const option=values(context.options).find(o=>o.startsWith(prefix));if(!option)return wrapped(check,context,...args);
@@ -127,17 +135,14 @@ export function createMetapowerProvider({game,fromUuid,onError=console.error,sel
   return wrapped(check,adjustMetapowerCheckContext(snapshot,context),...args);
  }
  function register({Hooks,libWrapper,socket:api}){
-  socket=api;activeActors.register(Hooks);
-  for(const method of ['begin','start','finish','clear','expire','reconcile'])socket.register(`metapower:${method}`,async function(payload){try{const result=await ledger[method](payload,game.users.get(this.socketdata.userId));return {ok:true,value:method==='finish'&&result?.delivery?await deliverCommitted({actorUuid:payload.actorUuid,nonce:result.nonce}):result}}catch(error){return {ok:false,error:error.message}}});
-  socket.register('metapower:deliver',async function(payload){try{const actor=await fromUuid(payload.actorUuid),user=game.users.get(this.socketdata.userId);if(!actor?.testUserPermission(user,'OWNER'))throw Error('需要拥有此角色的权限。');return {ok:true,value:await deliverCommitted(payload)}}catch(error){return {ok:false,error:error.message}}});
-  socket.register('metapower:ack-delivery',async function(payload){try{const user=game.users.get(this.socketdata.userId);if(user!==game.users.activeGM||payload.confirmation!=='gm-manual-effects-settled'||deliveries.has(`${payload.actorUuid}:${payload.nonce}`))throw Error('自动后续结算停止后，只有主GM可以确认已手动完成结算。');return {ok:true,value:await ledger.delivery({...payload,status:'done'},user)}}catch(error){return {ok:false,error:error.message}}});
+  // Only the active GM reads this index; it is built on that first read.
+  socket=api;activeActors.register(Hooks,{recover:false});
+  for(const method of ['begin','start','finish','clear','expire','reconcile'])socket.register(`metapower:${method}`,async function(payload){try{const result=await ledger[method](payload,game.users.get(this.socketdata.userId));return {ok:true,value:method==='finish'&&result?.delivery?await deliverCommitted({actorUuid:payload.actorUuid,nonce:result.nonce}):result}}catch(error){return failedReply(error)}});
+  socket.register('metapower:deliver',async function(payload){try{const actor=await fromUuid(payload.actorUuid),user=game.users.get(this.socketdata.userId);if(!actor?.testUserPermission(user,'OWNER'))throw new UserFacingError('需要拥有此角色的权限。');return {ok:true,value:await deliverCommitted(payload)}}catch(error){return failedReply(error)}});
+  socket.register('metapower:ack-delivery',async function(payload){try{const user=game.users.get(this.socketdata.userId);if(user!==game.users.activeGM||payload.confirmation!=='gm-manual-effects-settled'||deliveries.has(`${payload.actorUuid}:${payload.nonce}`))throw new UserFacingError('自动后续结算停止后，只有主GM可以确认已手动完成结算。');return {ok:true,value:await ledger.delivery({...payload,status:'done'},user)}}catch(error){return failedReply(error)}});
   const recoverDeliveries=()=>{if(game.user?.id!==game.users.activeGM?.id)return;for(const actor of activeActors.values())for(const r of Object.values(actor.flags?.[MODULE_ID]?.metapower?.receipts??{}))if(r.delivery&&r.delivery.status!=='done')deliverCommitted({actorUuid:actor.uuid,nonce:r.nonce}).catch(onError)};
   Hooks.on('userConnected',recoverDeliveries);Hooks.on('updateUser',recoverDeliveries);Promise.resolve().then(recoverDeliveries);
   const wrap=(path,fn,type='WRAPPER')=>libWrapper.register(MODULE_ID,path,fn,type);
-  for(const actor of values(game.actors))if(eligible(actor))maintain(actor).catch(onError);
-  Hooks.on('createActor',actor=>maintain(actor).catch(onError));
-  Hooks.on('createToken',token=>{if(token.actor)maintain(token.actor).catch(onError)});
-  Hooks.on('createItem',item=>{if(sourceUuid(item)===METAPOWER_SOURCES.widen&&item.actor)maintain(item.actor).catch(onError)});
   // Endpoint is synchronous admission evidence collection, not an async create
   // hook; original batch/options and the actual native document objects survive.
   wrap('CONFIG.ChatMessage.documentClass.createDocuments',async function(wrapped,data,options){const created=await wrapped(data.map(d=>observer.decorate(d)),options);observer.record(created);return created});
@@ -184,14 +189,15 @@ export function createMetapowerProvider({game,fromUuid,onError=console.error,sel
    const undelivered=Object.values(state?.receipts??{}).find(r=>r.delivery&&r.delivery.status!=='done'),undeliveredNonce=structuredClone(undelivered?.nonce);
    if(undelivered&&game.user.id===game.users.activeGM?.id){
     const button=root.ownerDocument.createElement('button');button.type='button';button.className='metapower-delivery-recovery';button.textContent='恢复已提交动作的后续结算';button.addEventListener('click',async event=>{event.preventDefault();event.stopPropagation();try{
-     const result=await globalThis.foundry.applications.api.DialogV2.wait({window:{title:'恢复原始动作后续结算'},content:'<p>重试会使用原始回执与各能力的幂等记录。若原卡已删除或只能手动结算，请先由GM核对并完成频次、蓄电、延迟触发等全部后续，再选择手动结算完成；不会退款或补发效果。</p>',buttons:[{action:'retry',label:'重试原始后续',callback:()=> 'retry'},{action:'manual',label:'GM已手动完成全部后续',callback:()=> 'manual'},{action:'cancel',label:'取消',callback:()=>null}],rejectClose:false});
-     if(result)await request(result==='retry'?'deliver':'ack-delivery',{actorUuid:app.actor.uuid,nonce:undeliveredNonce,...(result==='manual'?{confirmation:'gm-manual-effects-settled'}:{})});
+     const result=await selectChoice({title:'恢复原始动作后续结算',prompt:'重试会沿用已有记录，不会重复结算。若卡已删除或只能手动结算，请 GM 先手动完成频次、蓄电、延迟触发等全部后续，再选「GM已手动完成全部后续」；不会退还消耗或补发效果。',choices:[{value:'retry',label:'重试原始后续'},{value:'manual',label:'GM已手动完成全部后续'}]});
+     if(result==='retry')await request('deliver',{actorUuid:app.actor.uuid,nonce:undeliveredNonce});
+     if(result==='manual')await request('ack-delivery',{actorUuid:app.actor.uuid,nonce:undeliveredNonce,confirmation:'gm-manual-effects-settled'});
     }catch(error){onError(error)}});(root.querySelector('.tab.actions, [data-tab="actions"].tab')??root).append(button);
    }
    if(pending&&game.user.id===game.users.activeGM?.id){
     const button=root.ownerDocument.createElement('button');button.type='button';button.className='metapower-reconcile';button.textContent='处理未完成的威能动作';
     button.addEventListener('click',async event=>{event.preventDefault();event.stopPropagation();try{
-     const yes=await globalThis.foundry.applications.api.DialogV2.confirm({window:{title:'处理未完成的原生动作'},content:'<p>仅在原操作客户端已停止或断线后使用。先核对原卡、频次和蓄电；此操作将回执保留为不确定并释放动作锁，不退款、不重试、不补发伤害或效果。需要的规则结算由GM核对后手动完成。</p>'});
+     const yes=await globalThis.foundry.applications.api.DialogV2.confirm({window:{title:'处理未完成的威能动作'},content:'<p>只在使用者的客户端已停止或断线后使用。先看卡上的结果、频次和蓄电；这会把本次动作记为结果不确定并解除锁定，不退还消耗、不重试、不补发伤害或效果。需要的规则结算请 GM 手动完成。</p>'});
      if(yes)await request('reconcile',{actorUuid:app.actor.uuid,nonce:pending,confirmation:'archive-uncertain'});
     }catch(error){onError(error)}});
     (root.querySelector('.tab.actions, [data-tab="actions"].tab')??root).append(button);
@@ -208,34 +214,60 @@ export function createMetapowerProvider({game,fromUuid,onError=console.error,sel
    const card=game.messages.get(proof.cardId),state=card?.flags?.[MODULE_ID]?.medic;
    return proof.actorUuid===actor.uuid&&state?.actorUuid===actor.uuid&&state.nonce===proof.nonce&&state.status==='treatment'&&card.flags?.pf2e?.origin?.uuid===state.itemUuid;
   }});
-  installLegacyActionBoundary({game,blocked:actor=>{if(!eligible(actor))return false;const state=actor.flags?.[MODULE_ID]?.metapower;return !!(state?.armed||state?.pending)},onError});
-  const index=globalThis.CONFIG.Dice.rolls.findIndex(C=>C.name==='DamageRoll');
-  wrap(`CONFIG.Dice.rolls.${index}.prototype.toMessage`,async function(wrapped,data={},options={}){
+  installLegacyActionBoundary({game,blocked:actor=>eligible(actor)&&actor.flags?.[MODULE_ID]?.metapower,
+   decide:()=>selectChoice({title:'待用威能',prompt:'执行旧式动作宏前，选择如何处理待用威能。',choices:[{value:'clear',label:'清除待用威能并执行宏'},{value:'cancel',label:'取消宏，保留待用威能'}]}),clear:clearArmed});
+  const rolls=globalThis.CONFIG?.Dice?.rolls??[];
+  const index=rolls.findIndex(cls=>cls?.name==='DamageRoll'&&typeof cls.prototype?.toMessage==='function');
+  let canPublish=false,canScale=false;
+  async function publishDamage(wrapped,data={},options={}){
    const nativeMessage=async(data,options)=>{
    const option=data.flags?.pf2e?.context?.options?.find(o=>o.startsWith(prefix));if(!option)return wrapped(data,options);
    const [cardId,nonce]=option.slice(prefix.length).split(':'),card=game.messages.get(cardId),proof={cardId,nonce,actorUuid:card?.flags?.[MODULE_ID]?.metapowerUse?.actorUuid};
    const snapshot=await validateDamageProof(proof);
    if(data.flags?.pf2e?.origin?.uuid!==snapshot.itemUuid)throw Error('原生伤害来源与绑定威能不一致。');
+   if(!canScale)return wrapped(data,options);
    if(data.flags?.pf2e?.context?.options?.includes(`${MODULE_ID}:electric-shot-failure-half`)){
-    if(snapshot.powerId!=='electric-shot')throw Error('基础半伤的失败分支仅适用于电能射击。');
-    const targets=values(game.user.targets),target=targets.length===1?targets[0].actor:null,targetTokenUuid=(targets[0]?.document??targets[0])?.uuid;
-    const source=await fromUuid(proof.actorUuid),originalTargets=targetSnapshot(source,proof.nonce);
-    if(originalTargets?.length!==1||originalTargets[0]!==targetTokenUuid)throw Error('电能射击对已带电目标的失败分支须选择原始目标。');
-    if(!target||!values(target.items).some(i=>['Compendium.battlezoo-eldamon-pf2e.conditions.1fZbuJEbVmE3J4XL','Compendium.battlezoo-eldamon-pf2e.conditions.Item.1fZbuJEbVmE3J4XL'].includes(sourceUuid(i))))throw Error('电能射击的基础半伤失败分支需要选定一个已带电的目标。');
+    if(snapshot.powerId!=='electric-shot')throw new UserFacingError('基础半伤的失败分支仅适用于电能射击。');
+    const targets=values(game.user.targets),selected=targets[0]?.document??targets[0];
+    const source=await fromUuid(proof.actorUuid),originalTargets=targetSnapshot(source,proof.nonce),targetTokenUuid=originalTargets?.[0];
+    if(originalTargets?.length!==1||targets.length>1||selected&&selected.uuid!==targetTokenUuid)throw new UserFacingError('电能射击对已带电目标的失败分支须选择原始目标。');
+    const target=(selected??await fromUuid(targetTokenUuid))?.actor;
+    if(!target||!values(target.items).some(i=>activeElectricityEffect(i)&&['Compendium.battlezoo-eldamon-pf2e.conditions.1fZbuJEbVmE3J4XL','Compendium.battlezoo-eldamon-pf2e.conditions.Item.1fZbuJEbVmE3J4XL'].includes(sourceUuid(i))))throw new UserFacingError('电能射击的基础半伤失败分支需要选定一个已带电的目标。');
     const prior=this.options?.[MODULE_ID]?.metapowerShotFailure;
     if(prior&&(prior.nonce!==proof.nonce||prior.targetTokenUuid!==targetTokenUuid))throw Error('电能射击失败伤害骰已绑定其他来源或目标。');
     if(!prior)applyNativeOutcomeInPlace(this,.5);this.options[MODULE_ID]={...this.options[MODULE_ID],metapowerShotFailure:{...proof,targetActorUuid:target.uuid,targetTokenUuid}};
    }
-   if(snapshot.siphon?.applies){convertSiphonRoll(this,{rejectMixedPartitions:true});this.options[MODULE_ID]={...this.options[MODULE_ID],metapowerDamage:proof};}
+   if(snapshot.siphon?.applies){
+    try{convertSiphonRoll(this,{rejectMixedPartitions:true});this.options[MODULE_ID]={...this.options[MODULE_ID],metapowerDamage:proof};}
+    catch(error){
+     if(!(error instanceof SiphonMaterialChoice))throw error;
+     this.options[MODULE_ID]={...this.options[MODULE_ID],manualSiphonDamage:proof};
+    }
+   }
    return wrapped(data,options);
    };
    return interceptDamageMessage(this,data,options,nativeMessage);
-  });
+  }
+  if(index>=0){
+   try{
+    wrap(`CONFIG.Dice.rolls.${index}.prototype.toMessage`,publishDamage);
+    canPublish=true;canScale=typeof rolls[index].prototype.alter==='function';
+   }catch(error){onError(error);}
+  }
   Hooks.on('renderChatMessageHTML',(message,html)=>{
+   if(message.isContentVisible===false)return;
+   const half=message.rolls?.[0]?.options?.[MODULE_ID]?.metapowerShotFailure,root=html?.[0]??html;
+   if(message.rolls?.[0]?.options?.[MODULE_ID]?.manualSiphonDamage&&root?.querySelector&&!root.querySelector('[data-siphon-material]')){
+    const note=root.ownerDocument.createElement('p');note.dataset.siphonMaterial='';note.textContent='虹吸混合材质：本卡保留原骰。请由 GM 排除持续伤害，再按各目标倍率、材质及无类型实伤手工应用。';(root.querySelector('.message-content')??root).append(note);
+   }
+   if(half&&root?.querySelector&&!root.querySelector('[data-eldamon-shot-half]')){
+    const parts=half.targetTokenUuid?.split('.'),token=game.scenes?.get(parts?.[1])?.tokens?.get(parts?.[3]);
+    const note=root.ownerDocument.createElement('p');note.dataset.eldamonShotHalf='';note.textContent=`${publicTargetName(token,{game})}：已计失败半伤，按全额应用。`;(root.querySelector('.message-content')??root).append(note);
+   }
    const proof=message.flags?.[MODULE_ID]?.metapowerUse;if(!proof)return;
    const actor=message.speakerActor??message.actor??game.actors.get(message.speaker.actor),receipt=actor?.flags?.[MODULE_ID]?.metapower?.receipts?.[proof.nonce];
    if(receipt?.messageUuid!==message.uuid||receipt.status!=='committed')return;
-   renderMetapowerCard(message,html,{receipt,onClear:r=>request('clear',{actorUuid:r.actorUuid,activationNonce:r.nonce}),onRetryDelivery:r=>request('deliver',{actorUuid:r.actorUuid,nonce:r.nonce}),onError});
+   renderMetapowerCard(message,html,{receipt,canScale,canPublish,onClear:r=>request('clear',{actorUuid:r.actorUuid,activationNonce:r.nonce}),onRetryDelivery:r=>request('deliver',{actorUuid:r.actorUuid,nonce:r.nonce}),onError});
   });
   const expire=()=>{if(game.user?.id===game.users.activeGM?.id)for(const actor of activeActors.values())if(actor.flags?.[MODULE_ID]?.metapower?.armed)ledger.expire({actorUuid:actor.uuid},game.user).catch(onError)};
   Hooks.on('updateCombat',expire);Hooks.on('deleteCombat',expire);
@@ -247,11 +279,11 @@ export function createMetapowerProvider({game,fromUuid,onError=console.error,sel
   return strike;
  }
  async function clearArmed(actor,{activationNonce}={}){
-  if(!actor?.testUserPermission?.(game.user,'OWNER'))throw Error('需要拥有此角色的权限。');
+  if(!actor?.testUserPermission?.(game.user,'OWNER'))throw new UserFacingError('需要拥有此角色的权限。');
   const state=actor.flags?.[MODULE_ID]?.metapower;
-  if(state?.pending)throw Error('另一项原生动作正在处理；请先完成它，再清除待用威能。');
+  if(state?.pending)throw new UserFacingError('另一项动作正在处理；请先完成它，再清除待用威能。');
   const original=activationNonce??state?.armed?.nonce;if(!original)return null;
   return request('clear',{actorUuid:actor.uuid,activationNonce:original});
  }
- return {register,maintain,beforeDamage,wrapStrike,observe,interceptCheck,validateDamageProof,deliverCommitted,clearArmed,diagnostic:{unsupported:['legacy callback-only actions','direct frozen Toolbelt API macro calls','custom macros','automated reaction providers without actual-use entrance'],highVoltage:'delegated-native-voltage-executor'}};
+ return {register,beforeDamage,wrapStrike,observe,interceptCheck,validateDamageProof,deliverCommitted,clearArmed,diagnostic:{unsupported:['legacy callback-only actions','direct frozen Toolbelt API macro calls','custom macros','automated reaction providers without actual-use entrance'],highVoltage:'delegated-native-voltage-executor'}};
 }

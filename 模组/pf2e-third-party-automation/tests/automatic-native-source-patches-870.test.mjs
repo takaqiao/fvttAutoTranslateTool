@@ -16,6 +16,7 @@ function input(name,sha256){
  const bytes=readFileSync(process.env[name]);assert.equal(hash(bytes),sha256,name);return bytes;
 }
 const pf2e870=input('PF2E_NATIVE_870_BUNDLE','c9a2f176c388b211ef62c4d39fa5061a3525feebad8ca7cf50a82d2e6e0c1da3');
+const pf2e872=input('PF2E_NATIVE_872_BUNDLE','240314905987addc85a84833a94bbb5e93fbb98f51319bb52d92538e64fb8213');
 // PF2e 8.6.1 as 0.9.41 installed it on the server, bridge descriptor pf2e-apply-damage:D:2.
 const pf2e861Installed=input('PF2E_NATIVE_861_PATCHED','a720ae12536008dc6a20ab14fcc25b267b9697d6d1430153feb17ee97e7321af');
 const methodOf=text=>Function('return ({'+nativeMethod(text)+'}).applyDamage')();
@@ -52,6 +53,14 @@ test('PF2e 8.7.0 served bytes and retained method receive IWR proof',{skip:!pf2e
 test('PF2e 8.7.0 without a bridge reports the bridge as missing',{skip:!pf2e870},async()=>{
  const result=await verifyNativeIWRBridge({game:{system:{id:'pf2e',version:'8.7.0'}},source:new Uint8Array(pf2e870),getNativeBridge:()=>undefined,hash});
  assert.equal(result.ready,false);assert.equal(result.reason,'missing-native-iwr-bridge');
+});
+
+// The bytes 0.11.5 installs on the live PF2e 8.7.2.
+test('PF2e 8.7.2 is patched to the same bytes as before',{skip:!pf2e872},()=>{
+ const result=buildNativeBridge({source:pf2e872,version:'8.7.2'});
+ assert.equal(result.status,'patch');
+ assert.equal(hash(result.buffer),'50ee950b4d87fadc46b5992df8a489f013c3cfe7770e2e2db3c83bb7bf049b1f');
+ assert.equal(buildNativeBridge({source:result.buffer,version:'8.7.2'}).status,'unchanged');
 });
 
 for(const row of DAMAGE_CASES)for(const prevent of [false,true])test(`8.7.0 callback on ${row[0]} keeps native amounts when prevention is ${prevent}`,{skip:!pf2e870},async()=>{

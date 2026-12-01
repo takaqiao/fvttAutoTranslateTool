@@ -1,18 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
+import {createNativeIWRLoader} from '../scripts/native-iwr-loader.mjs';
 
-function readySource() {
- const main = fs.readFileSync(new URL('../scripts/main.mjs', import.meta.url), 'utf8');
- const first = main.indexOf('let nativeBridgeVerification='), end = main.indexOf(' const shieldAdapter=', first);
- assert(first >= 0 && end > first, 'Native ready initialization source must be present');
- return new Function('fetch', 'game', 'verifyNativeIWRBridge', `return (async()=>{${main.slice(first, end)} return nativeBridgeVerification;})()`);
-}
-test('actual ready initialization verifies the fetched system source and requests no Toolbelt source', async () => {
- const events = [], pf = Uint8Array.of(1, 2, 3), game = {system: {id: 'pf2e'}, modules: new Map([['pf2e-toolbelt', {active: true}]])};
- const bridgeProof = {ready: true};
- const fetch = async (url, options) => { events.push(url); assert.equal(options.cache, 'no-cache'); return {ok: true, arrayBuffer: async () => pf.buffer}; };
- const result = await readySource()(fetch, game, async input => { assert.equal(input.game, game); assert.deepEqual(input.source, pf); return bridgeProof; });
- assert.equal(result, bridgeProof);
- assert.deepEqual(events, ['systems/pf2e/pf2e.mjs']);
+test('ready downloads only the PF2e source when a real consumer appears, and mismatched bytes cannot enable native reactions',async t=>{
+ const original=globalThis.fetch,requests=[],hooks=new Map(),actor={items:[]},game={actors:[actor],system:{id:'pf2e',version:'8.7.2'},modules:new Map([['pf2e-toolbelt',{active:true}]])};
+ t.after(()=>{globalThis.fetch=original});
+ globalThis.fetch=async(url,options)=>{requests.push(url);assert.equal(options.cache,'no-cache');assert.ok(options.signal instanceof AbortSignal);return {ok:true,arrayBuffer:async()=>Uint8Array.of(1,2,3).buffer}};
+ const digest='0'.repeat(64),bridge=Object.freeze({version:'8.7.2',sourceSHA256:digest,protocol:'pf2e-third-party-automation:iwr:2',sourceContract:'pf2e-apply-damage:shape:1',methodSHA256:digest,applyDamage(){}});
+ const loader=createNativeIWRLoader({game,getNativeBridge:()=>bridge,Hooks:{on:(name,fn)=>hooks.set(name,fn)}});
+ await loader.start();assert.deepEqual(requests,[]);
+ const feat={type:'feat',sourceId:'Compendium.pf2e.feats-srd.Item.WglDQlEtHnZ2eFhW',actor};
+ actor.items.push(feat);hooks.get('createItem')(feat);
+ await loader.beforeDamage(actor,{});
+ assert.deepEqual(requests,['systems/pf2e/pf2e.mjs']);assert.equal(loader.proof.ready,false);assert.equal(loader.proof.reason,'verification-error');
 });

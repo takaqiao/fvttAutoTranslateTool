@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {createQuietChat} from '../scripts/quiet-chat.mjs';
 import {createNativeOwnerOperations} from '../scripts/native-owner-operations.mjs';
+import {addFlatCheckReviewButtons} from '../scripts/dual-strike-flat-checks.mjs';
 
 const ID='pf2e-third-party-automation',HELPER='pf2e-flatcheck-helper';
 const source=fs.readFileSync(process.env.PF2E_UTILITY_BUNDLE,'utf8');
@@ -48,7 +50,7 @@ async function fixture(options,run){
   getDcAdjustment(_type,options,base){providerOptions.push([...options]);return {finalDc:adjustments.reduce((dc,entry)=>dc+Number(entry.value),base),adjustments:structuredClone(adjustments)};}
  }
  const settings=Object.freeze({flatAutoRoll:!!autoResults,flatHideRoll:true,flatAutoReveal:false});
- utility=new Function('e','d','game','$','ke','ot','M','C','Oe','lt','ut','ct','Me','Ke','O','Et','l','XMLSerializer','getDocumentClass','CONFIG',`const I={forCheck:Ze,forRollMessage:Qe,forMixed:$e,lightLevelOptions:()=>[]};${utilitySource};return {bt};`)(HELPER,{id:'pf2e'},ownerGame,{settings},['character'],Adjustments,{toSets:()=>({ignored:new Set(),experimental:new Set()})},{concealed:5,hidden:11,undetected:11,unnoticed:11},{blinded:'hidden',dazzled:'concealed'},()=>null,()=>null,async()=>null,(value,...fns)=>fns.reduce((value,fn)=>fn(value),value),fn=>values=>values.map(fn),([fn])=>values=>[...values].sort((a,b)=>fn(b)-fn(a))[0],async message=>{for(const [key,value]of Object.entries(autoResults)){message.flags[HELPER].flatchecks[key].roll=value;message.rolls.push({total:value,evaluated:true});}return {};},()=>({querySelector:()=>null}),class{serializeToString(){return '<div>Strike</div>';}},type=>type==='ChatMessage'?Message:class Token{}, {sounds:{dice:'dice',lock:'lock'}});
+ utility=new Function('e','d','game','$','ke','ot','M','C','Oe','lt','ut','ct','Me','Ke','O','Et','l','XMLSerializer','getDocumentClass','CONFIG',`const I={forCheck:Ze,forRollMessage:Qe,forMixed:$e,lightLevelOptions:()=>[]};${utilitySource};return {bt};`)(HELPER,{id:'pf2e'},ownerGame,{settings},['character'],Adjustments,{toSets:()=>({ignored:new Set(),experimental:new Set()})},{concealed:5,hidden:11,undetected:11,unnoticed:11},{blinded:'hidden',dazzled:'concealed'},()=>null,()=>null,async()=>null,(value,...fns)=>fns.reduce((value,fn)=>fn(value),value),fn=>values=>values.map(fn),([fn])=>values=>[...values].sort((a,b)=>fn(b)-fn(a))[0],async message=>{for(const [key,value]of Object.entries(autoResults)){order.push('utility-flat');message.flags[HELPER].flatchecks[key].roll=value;message.rolls.push({total:value,evaluated:true});}return {};},()=>({querySelector:()=>null}),class{serializeToString(){return '<div>Strike</div>';}},type=>type==='ChatMessage'?Message:class Token{}, {sounds:{dice:'dice',lock:'lock'}});
  const roll=value=>({_evaluated:true,total:value,options:{degreeOfSuccess:value===1?0:value===20?3:2},toJSON:()=>({class:'CheckRoll',formula:'1d20',total:value,evaluated:true,options:{}})});
  ownerGame.pf2e={CheckModifier:class{constructor(_label,{modifiers}){this.modifiers=modifiers;}},Check:{async roll(check,context,_event,callback){
   assert.deepEqual(check.modifiers,[]);assert.equal(context.type,'flat-check');assert.equal(context.skipDialog,true);assert.equal(context.rollTwice,false);assert.deepEqual(context.substitutions,[]);
@@ -90,7 +92,7 @@ test('multiple required checks share one flat die against the highest DC',()=>fi
 }));
 
 for(const total of [3,17])test(`an existing Utility auto result ${total} is reused without another die`,()=>fixture({autoResults:{target:total}},async f=>{
- const result=await f.attack();assert.equal(result.status,total>=5?'rolled':'flat-check-failed');assert.equal(f.flatDice(),0);assert.equal(f.attacks(),total>=5?1:0);assert.equal(f.messages.get(result.messageId).flags[HELPER].flatchecks.target.roll,total);
+ const result=await f.attack();assert.equal(result.status,total>=5?'rolled':'flat-check-failed');assert.equal(f.flatDice(),0);assert.equal(f.order.filter(step=>step==='utility-flat').length,1);assert.equal(f.attacks(),total>=5?1:0);assert.equal(f.messages.get(result.messageId).flags[HELPER].flatchecks.target.roll,total);
 }));
 
 test('unknown required DC does not count as a passed check',()=>fixture({condition:null,additional:[{slot:'unclear',type:'unknown',baseDc:null}]},async f=>{
@@ -182,7 +184,7 @@ for(const changed of ['owner','gm'])test(`a temporary ${changed} change during p
 
 test('the GM rejects a passed attack when its preflight link was removed after owner verification',()=>fixture({},async f=>{
  const update=f.card.update;
- f.card.update=async changes=>{for(const entry of Object.values(changes))if(entry?.status==='done'&&entry.result?.status==='rolled')delete f.messages.get(entry.result.messageId).flags[ID].dualStrikeFlatCheckId;return update.call(f.card,changes);};
+ f.card.update=async changes=>{for(const entry of Object.values(changes))if(entry?.status==='done'&&entry.result?.status==='resolved')delete f.messages.get(entry.result.messageId).flags[ID].dualStrikeFlatCheckId;return update.call(f.card,changes);};
  await assert.rejects(f.attack(),/平检|凭据|未确认/);assert.equal(f.flatDice(),1);assert.equal(f.attacks(),1);
 }));
 
@@ -263,3 +265,79 @@ test('a preflight tag only authorizes its own activity scope',async()=>{
  await fixture({},async f=>{await assert.rejects(f.attack(spellstrikeTag(f)),/入口|未确认/);assert.equal(f.flatDice(),0);assert.equal(f.attacks(),0);});
  await fixture({scope:'spell-combination'},async f=>{await assert.rejects(f.attack({flags:{spellCombinationAttack:{activityMessageId:'another-card',index:0,kind:'strike'}}}),/入口|未确认/);assert.equal(f.attacks(),0);});
 });
+test('the activity audience restricts the owner flat die, its proof and the subsequent Strike',()=>fixture({},async f=>{
+ const privacy={blind:true,whisper:['gm']},result=await f.attack({minimumPrivacy:privacy});
+ assert.equal(result.status,'rolled');const attack=f.messages.get(result.messageId),receipt=f.messages.get(attack.flags[ID].dualStrikeFlatCheckId);
+ const proof=receipt.flags[ID].dualStrikeFlatCheck,flat=f.messages.get(proof.nativeMessageId);
+ for(const doc of [attack,flat,proof.privacy]){assert.equal(doc.blind,true);assert.deepEqual(doc.whisper,['gm']);}
+ assert.equal(f.flatDice(),1);assert.equal(f.attacks(),1);
+}));
+for(const auto of [false,true])test(`disjoint activity and native flat-check recipients stop before publishing a Utility intent (auto-roll ${auto})`,()=>fixture({coreMode:'blind',autoResults:auto?{target:17}:undefined},async f=>{
+ await assert.rejects(f.attack({minimumPrivacy:{blind:false,whisper:['player']}}),/受众/);
+ assert.equal(f.attacks(),0);assert.equal(f.flatDice(),0);assert.equal(f.order.includes('utility-flat'),false);
+ assert.equal(f.published.length,0);assert.deepEqual([...f.messages.keys()],[f.card.id]);
+}));
+
+for(const [total,expected]of [[16,'rolled'],[1,'flat-check-failed']])test(`both private preflight outcomes use the same public operation result (${expected})`,()=>fixture({total},async f=>{
+ const result=await f.attack({minimumPrivacy:{blind:true,whisper:['gm']}});assert.equal(result.status,expected);
+ const [op]=Object.values(f.card.flags[ID].nativeOwnerOperations);
+ assert.deepEqual(op.result,{status:'resolved',messageId:result.messageId});
+ assert.equal(op.request.options,undefined);assert.equal(op.request.minimumPrivacy,undefined);
+}));
+
+test('a late secret check keeps the Utility die on a GM-reviewable receipt and stops before the Strike',()=>fixture({condition:'undetected',coreMode:'public',autoResults:{target:8}},async f=>{
+ await assert.rejects(f.attack({minimumPrivacy:{blind:false,whisper:['player']}}),/本次活动待 GM 确认/);
+ const [op]=Object.values(f.card.flags[ID].nativeOwnerOperations);assert.equal(op.result.status,'resolved');
+ const receipt=f.messages.get(op.result.messageId),proof=receipt.flags[ID].dualStrikeFlatCheck;
+ assert.equal(proof.status,'review');assert.equal(proof.reason,'secret-audience');
+ assert.equal(receipt.blind,true);assert.deepEqual(receipt.whisper,['gm']);assert.equal(receipt.flags[HELPER].flatchecks.target.roll,8);assert.match(receipt.data.content,/已掷 8/);
+ assert.equal(f.order.filter(step=>step==='utility-flat').length,1);assert.equal(f.flatDice(),0);assert.equal(f.attacks(),0);assert.equal(f.published.length,1);
+ const viewer={user:f.gm},core=fs.readFileSync(join(process.env.FVTT_NATIVE_APP,'client/documents/chat-message.mjs'),'utf8');
+ const getters=['isAuthor','visible','isContentVisible'].map(key=>{
+  const method=core.match(new RegExp('^  get '+key+'\\(\\) \\{[\\s\\S]*?^  \\}','m'));
+  assert.ok(method,'Foundry ChatMessage.'+key);return method[0];
+ });
+ const nativeVisibility=Object.getOwnPropertyDescriptors(new Function('game','return ({'+getters.join(',')+'})')(viewer));
+ Object.assign(f.card,{whisper:['player'],blind:false,rolls:[],isRoll:false});
+ for(const message of [f.card,receipt])Object.defineProperties(message,nativeVisibility);
+ const observer={id:'observer',isGM:false};f.gmGame.users.set(observer.id,observer);
+ const render=(game,message)=>{
+  viewer.user=game.user;
+  if(!message.visible)return null;
+  const buttons=[],classes=new Set();
+  const content={ownerDocument:{createElement:()=>({dataset:{},addEventListener(_type,fn){this.open=fn;}})},append:b=>buttons.push(b)};
+  const root={dataset:{messageId:message.id},matches:()=>true,querySelector:()=>content,querySelectorAll:()=>[],classList:{toggle:(cls,hidden)=>hidden?classes.add(cls):classes.delete(cls)}};
+  createQuietChat({game}).render(message,root);
+  addFlatCheckReviewButtons({game,message,root});
+  return {buttons,hidden:classes.has('tpa-quiet-message'),content:message.isContentVisible?message.data?.content:''};
+ };
+ assert.equal(render(f.gmGame,f.card),null,'the GM is not a recipient of the player self whisper');
+ assert.equal(render(f.ownerGame,f.card).buttons.length,0);
+ const playerReceipt=render(f.ownerGame,receipt);assert.equal(playerReceipt.hidden,true);assert.equal(playerReceipt.content,'');assert.equal(playerReceipt.buttons.length,0);
+ const bystander=render({...f.gmGame,user:observer},receipt);
+ if(bystander){assert.equal(bystander.hidden,true);assert.equal(bystander.content,'');assert.equal(bystander.buttons.length,0);}
+ const uninvited={id:'other-gm',isGM:true};f.users.set(uninvited.id,uninvited);
+ const otherReview=render({...f.gmGame,user:uninvited},receipt);
+ if(otherReview)assert.equal(otherReview.buttons.length,0);
+ const previous=globalThis.foundry;let opened=0;
+ receipt.actor.sheet={render:({force})=>{if(force)opened++;}};
+ try{
+  globalThis.foundry={applications:{api:{DialogV2:{wait:()=>assert.fail('the private receipt already shows the saved roll')}}}};
+  const review=render(f.gmGame,receipt);
+  assert.equal(review.hidden,false);assert.match(review.content,/DC 11 · 已掷 8/);
+  assert.deepEqual(review.buttons.map(button=>button.dataset.tpaFlatReview),['sheet','settle']);
+  const [sheet,settle]=review.buttons;
+  const originalProof=structuredClone(proof),originalChecks=structuredClone(receipt.flags[HELPER].flatchecks);
+  f.gmGame.user=viewer.user=uninvited;await sheet.open();await settle.open();
+  assert.equal(opened,0);assert.equal(receipt.flags[ID].flatCheckManuallySettled,undefined);
+  f.gmGame.user=viewer.user=f.gm;await sheet.open();assert.equal(opened,1);
+  await settle.open();assert.equal(receipt.flags[ID].flatCheckManuallySettled,true);
+  const settled=render(f.gmGame,receipt);assert.deepEqual(settled.buttons.map(b=>b.dataset.tpaFlatReview),['sheet','settled']);
+  assert.match(settled.buttons[1].textContent,/第1击已手动结清/);assert.deepEqual(receipt.flags[ID].dualStrikeFlatCheck,originalProof);assert.deepEqual(receipt.flags[HELPER].flatchecks,originalChecks);
+  assert.equal(f.order.filter(step=>step==='utility-flat').length,1);assert.equal(f.flatDice(),0);assert.equal(f.attacks(),0);assert.equal(f.published.length,1);
+  f.card.whisper=[];
+  let dialog;globalThis.foundry.applications.api.DialogV2.wait=opts=>{dialog=opts};
+  const parent=render(f.gmGame,f.card);assert.equal(parent.buttons.length,1);await parent.buttons[0].open();
+  assert.match(dialog.content,/DC 11 · 已掷 8/);assert.deepEqual(dialog.buttons.map(b=>b.action),['sheet','close']);
+ }finally{globalThis.foundry=previous;}
+}));

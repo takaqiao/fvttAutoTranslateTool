@@ -54,7 +54,7 @@ async function fixture(t,{outcomes=['criticalSuccess','success'],groups=['sword'
   const damage=roll(request.critical?20:10),context={options:[`item:group:${groups[index]}`,`item:id:w${index}`,...specializations[index]?['critical-specialization']:[]]};
   return {status:'rolled',...remote?{roll:damage.toJSON()}:{nativeRoll:damage},context,privacy:{blind:true,whisper:['gm'],messageMode:'blind'}};
  }};
- const provider=createDualStrikeAutomation({game,nativeOperations,choose:async({choices})=>choices[0].value,fromUuid:async uuid=>[target,origin].find(token=>token.uuid===uuid)});
+ const provider=createDualStrikeAutomation({game,nativeOperations,chooseSetup:async()=>({first:weapons[0].id,second:weapons[1].id,map:0}),choose:async({choices})=>choices[0].value,fromUuid:async uuid=>[target,origin].find(token=>token.uuid===uuid)});
  const message={id:'usage',speaker:{actor:actor.id},flags:{[ID]:{usageInput:{targetUuids:[target.uuid]}}}};
  const use=()=>provider.executeUsage({actor,item:feat,message,user:gm,action:twin?'dual:twin-takedown':'dual:double-slice'});
  await use();const card=messages.find(m=>m.flags[ID]?.dualStrike);
@@ -87,9 +87,9 @@ test('second sword critical is attributed to that weapon without replacing the d
  assert.equal(f.card.flags.pf2e.origin.uuid,'Actor.pc.Item.w0');
  assert.deepEqual(f.card.flags[ID].dualStrike.criticalSpecializations.map(hit=>hit.weaponUuid),['Actor.pc.Item.w1']);
 });
-test('other worlds retain the existing Double Slice damage flow',async t=>{
+test('Double Slice sword attribution follows the installed handler in another world',async t=>{
  const f=await fixture(t,{world:'-'});assert.equal(f.card.rolls[0].total,30);
- assert.equal(f.card.flags[ID].dualStrike.criticalSpecializations,undefined);assert.equal(Predicate.test(swordPredicate,f.card.flags.pf2e.context.options),false);
+ assert.deepEqual(f.card.flags[ID].dualStrike.criticalSpecializations.map(hit=>hit.weaponUuid),['Actor.pc.Item.w0']);assert.equal(Predicate.test(swordPredicate,f.card.flags.pf2e.context.options),true);
 });
 for(const options of [{patreon:false},{trove:true},{twin:true}])test(`sword specialization is not restored outside the repaired activity and consumer: ${JSON.stringify(options)}`,async t=>{
  const f=await fixture(t,options);assert.equal(Predicate.test(swordPredicate,f.options),false);assert.equal(f.card.flags[ID].dualStrike.criticalSpecializations,undefined);

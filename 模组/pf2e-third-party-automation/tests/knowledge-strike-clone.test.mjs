@@ -7,6 +7,7 @@ import {createWeaponSurgeAutomation} from '../scripts/weapon-surge.mjs';
 import {registerStrikeWrapper} from '../scripts/strike-wrapper.mjs';
 import * as ownerApi from '../scripts/native-owner-operations.mjs';
 import {MODULE_ID as ID} from '../scripts/rules.mjs';
+import {readActorMethod,readCheckContext,readRuleElement,readStrikeRoll} from './support/pf2e-strike-clone.mjs';
 
 const bundlePath=process.env.PF2E_NATIVE_BUNDLE??process.env.FVTT_PF2E_BUNDLE;
 const nativeApp=process.env.FVTT_NATIVE_APP;
@@ -15,6 +16,7 @@ const bundle=enabled?fs.readFileSync(bundlePath,'utf8'):'';
 const core=enabled?fs.readFileSync(path.join(nativeApp,'common/abstract/document.mjs'),'utf8'):'';
 const coreData=enabled?fs.readFileSync(path.join(nativeApp,'common/abstract/data.mjs'),'utf8'):'';
 const coreClient=enabled?fs.readFileSync(path.join(nativeApp,'client/documents/abstract/client-document.mjs'),'utf8'):'';
+const strikeRoll=enabled?readStrikeRoll(bundle):null;
 // Reduced from the failed owner's offline snapshot: native unarmed/infusion,
 // the original Marshal states, and unrelated source items that must survive.
 const snapshot=JSON.parse(fs.readFileSync(new URL('./fixtures/knowledge-strike-clone.json',import.meta.url),'utf8').replace(/^\uFEFF/,''));
@@ -53,13 +55,11 @@ function fixture({delaySync=false,throwPreparing=false,dropPreparedRule=false,dr
   getReducedLabel(){return this.item.name;}
   failValidation(error){throw Error(error);}
  }
- const slice=(start,end)=>{const a=bundle.indexOf(start),b=bundle.indexOf(end,a);assert.ok(a>=0&&b>a,start);return bundle.slice(a,b);};
- const TokenMark=new Function('Y','UUIDUtils',`return ${slice('TokenMarkRuleElement = class','}, kl =').slice('TokenMarkRuleElement = '.length)} };`)(Rule,{isTokenUUID:uuid=>/^Scene\.[^.]+\.Token\.[^.]+$/.test(uuid)});
- const Ephemeral=new Function('Y','Z','UUIDUtils','game','fromUuid',`return ${slice('EphemeralEffectRuleElement = class','}, ll =').slice('EphemeralEffectRuleElement = '.length)} };`)(Rule,Item,{isItemUUID:()=>true},ownerGame,async uuid=>docs.get(uuid));
- const AdjustStrike=new Function('Y','CONFIG','objectHasKey','addOrUpgradeTrait',`return ${slice('AdjustStrikeRuleElement = class','}, Oc =').slice('AdjustStrikeRuleElement = '.length)} };`)(Rule,{PF2E:{actionTraits:{arcane:'Arcane'},weaponTraits:{magical:'Magical'}}},(object,key)=>Object.hasOwn(object,key),(traits,value)=>{if(!traits.value.includes(value))traits.value.push(value);});
+ const TokenMark=readRuleElement(bundle,'TokenMark',{Rule,UUIDUtils:{isTokenUUID:uuid=>/^Scene\.[^.]+\.Token\.[^.]+$/.test(uuid)}});
+ const Ephemeral=readRuleElement(bundle,'EphemeralEffect',{Rule,Item,UUIDUtils:{isItemUUID:()=>true},game:ownerGame,fromUuid:async uuid=>docs.get(uuid)});
+ const AdjustStrike=readRuleElement(bundle,'AdjustStrike',{Rule,CONFIG:{PF2E:{actionTraits:{arcane:'Arcane'},weaponTraits:{magical:'Magical'}}},objectHasKey:(object,key)=>Object.hasOwn(object,key),addOrUpgradeTrait:(traits,value)=>{if(!traits.value.includes(value))traits.value.push(value);}});
  class StatisticModifier{constructor(slug=snapshot.preparedStrike.slug){this.slug=slug;this.domains=['attack-roll','strike-attack-roll'];this.totalModifier=11;}}
- const Context=new Function('extractEphemeralEffects','StatisticModifier','PCAttackTraitHelpers','getPropertyRuneStrikeAdjustments','getRangeIncrement','M','me','o','g','game','getPropertyRuneDegreeAdjustments','isOffGuardFromFlanking','calculateRangePenalty','he',`${slice('var RollContext = class','}, Ki = class')} };return CheckContext;`)(
-  new Function('game','g',`${slice('async function extractEphemeralEffects','function extractRollTwice')};return extractEphemeralEffects;`)(ownerGame,value=>!!value),StatisticModifier,{adjustWeapon(){}},()=>[],()=>null,array=>[...new Set(array)],value=>value!=null,value=>value!=null,value=>!!value,ownerGame,()=>[],()=>false,()=>null,()=>true);
+ const Context=readCheckContext(bundle,{StatisticModifier,PCAttackTraitHelpers:{adjustWeapon(){}},getPropertyRuneStrikeAdjustments:()=>[],getRangeIncrement:()=>null,game:ownerGame,isOffGuardFromFlanking:()=>false,calculateRangePenalty:()=>null});
  const rawDocumentClone=method(core,'clone(data={}, context={}) {');
  class Data{_initialize(){}}
  class Document extends Data{
@@ -81,12 +81,10 @@ function fixture({delaySync=false,throwPreparing=false,dropPreparedRule=false,dr
    const weapon=new Item(snapshot.preparedStrike.item,this);Object.assign(weapon,{isMelee:true,isRanged:false,isThrown:false,dealsDamage:true});
    for(const adjustment of this.synthetics.strikeAdjustments)adjustment.adjustWeapon?.(weapon);
    const strike=Object.assign(new StatisticModifier(),{type:'strike',item:weapon,ready:true,altUsages:[],traits:[]});
-   const rollStart=bundle.indexOf('roll: async (n = {}) => {',bundle.indexOf('prepareStrike(e, { handsReallyFree:'));
-   const body=method(bundle,'roll: async (n = {}) => {',rollStart);
-   const makeVariant=map=>{const native=new Function('e','O','f','d','x','CheckContext','calculateMAPs','createMAPenalty','k','o','extractNotes','extractRollTwice','extractRollSubstitutions','getPropertyRuneDegreeAdjustments','extractDegreeOfSuccessAdjustments','_loc','_','u','Sa','traitSlugToObject','CONFIG','game','ui','t',`return ({${body}}).roll;`).call(this,weapon,strike,strike.domains,['unarmed','melee'],[],Context,()=>({}),()=>null,[()=>({}),()=>({}),()=>({})],value=>value!=null,()=>[],()=>false,()=>[],()=>[],()=>[],value=>value,'basic-unarmed','melee',{roll:async(_check,context,event,callback)=>{
+   const makeVariant=map=>({roll:strikeRoll(this,{weapon,statistic:strike,domains:strike.domains,options:['unarmed','melee'],traits:[],filter:value=>value!=null,maps:[()=>({}),()=>({}),()=>({})],map,slug:'basic-unarmed',usage:'melee',Check:{roll:async(_check,context,event,callback)=>{
     const app={context,event,resolve:undefined,close(){this.resolve(false);}};const accepted=new Promise(resolve=>{app.resolve=resolve;});windows.push(app);Hooks.call('renderCheckModifiersDialog',app);showWindow(app);if(!await accepted)return null;
     dice++;const roll={_evaluated:true,total:24,options:{degreeOfSuccess:2}};await callback?.(roll,'success',new Message({speaker:{actor:this.id,scene:context.origin.token.parent.id,token:context.origin.token.id},flags:{pf2e:{origin:{actor:this.uuid,uuid:weapon.uuid},context:{type:'attack-roll',outcome:'success',options:[...context.options],target:{actor:context.target.actor.uuid,token:context.target.token.uuid}}}},rolls:[roll]}));return roll;
-   }},value=>value,{PF2E:{actionTraits:{arcane:'Arcane'}}},ownerGame,{notifications:{warn(){return null;}}},map);return {roll:native.bind(this)};};
+   }}},{CheckContext:Context,calculateMAPs:()=>({}),createMAPenalty:()=>null,extractNotes:()=>[],extractRollTwice:()=>false,extractRollSubstitutions:()=>[],getPropertyRuneAttackNotes:()=>[],getPropertyRuneDegreeAdjustments:()=>[],extractDegreeOfSuccessAdjustments:()=>[],_loc:value=>value,traitSlugToObject:value=>value,CONFIG:{PF2E:{actionTraits:{arcane:'Arcane'}}},game:ownerGame,ui:{notifications:{warn(){return null;}}}})});
    strike.variants=[0,1,2].map(makeVariant);this.system={actions:[strike]};if(prepareStrike)prepareStrike.call(this,()=>strike);else if(knowledge)knowledge.wrapStrike(strike,this);
   }
   getActiveTokens(){return [...this._dependentTokens.values()];}
@@ -106,9 +104,8 @@ function fixture({delaySync=false,throwPreparing=false,dropPreparedRule=false,dr
   async deleteEmbeddedDocuments(_name,ids){this._source.items=this._source.items.filter(item=>!ids.includes(item._id));this.prepare();}
  }
  // Preserve the actual super.clone implementation and PF2e's dependent Token copy.
- const actorClone=method(bundle,'clone(e, t) {',bundle.indexOf('Ns = class ActorPF2e'));
- Actor.prototype.clone=new Function('Parent',`return class extends Parent {${actorClone}};`)(Document).prototype.clone;
- Actor.prototype.getContextualClone=new Function('foundry',`return ({${method(bundle,'getContextualClone(e, t = []) {')}}).getContextualClone;`)({utils:{deepClone:structuredClone}});
+ Actor.prototype.clone=new Function('Parent',`return class extends Parent {${readActorMethod(bundle,'clone(e, t) {')}};`)(Document).prototype.clone;
+ Actor.prototype.getContextualClone=new Function('foundry',`return ({${readActorMethod(bundle,'getContextualClone(e, t = []) {')}}).getContextualClone;`)({utils:{deepClone:structuredClone}});
  const actor=new Actor(snapshot.actor),marshal=new Actor(snapshot.marshal);
  const targetActor=new Actor({_id:snapshot.request.targetActorUuid.split('.')[1],type:'npc',items:[],flags:{},system:{details:{alliance:'opposition'}}});
  const state=marshal.flags[ID].knowledge.strategistStates[0],scene={id:state.targetUuid.split('.')[1],tokens:new Map()};scenes.set(scene.id,scene);

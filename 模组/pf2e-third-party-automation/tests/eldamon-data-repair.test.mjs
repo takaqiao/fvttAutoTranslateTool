@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {buildEldamonDataRepairs,createEldamonDataRepair} from '../scripts/eldamon-data-repair.mjs';
+import {buildEldamonDataRepairs,createEldamonDataRepair,widenRepairReview} from '../scripts/eldamon-data-repair.mjs';
 
 const bz='Compendium.battlezoo-eldamon-pf2e.';
 const sources={powers:bz+'eldamon-features.Item.naawsnBug9EOpzfN',electricity:bz+'eldamon-features.Item.9KtNlRXeuxZSoVaI',resistance:bz+'feats.Item.5pbln7VjWjAIxLZT',surge:bz+'powers.Item.veFrnrxYjlqca13w',voltage:bz+'powers.Item.9bElF2uVf5FCJtb9',siphon:bz+'actions.Item.4w72ljp4eLBqeZB2',widen:bz+'feats.Item.3YasBiZw3N96rdUW',wraps:'Compendium.pf2e.equipment-srd.Item.FNDq4NFSN0g2HKWO'};
@@ -49,4 +49,13 @@ test('maintenance runs only on active GM, re-reads inside a queue, and does not 
  a.updateEmbeddedDocuments=async(type,updates)=>{assert.equal(type,'Item');calls++;await new Promise(r=>setTimeout(r,5));apply(a,updates);};
  const provider=createEldamonDataRepair({game});await provider.maintain(a);assert.equal(calls,0);game.user=gm;
  await Promise.all([provider.maintain(a),provider.maintain(a)]);assert.equal(calls,1);assert.deepEqual(buildEldamonDataRepairs(a),[]);
+});
+
+test('Widen repairs the old passive form and reports a customized action cost',()=>{
+ const a=fixture(),w=a.items.find(i=>i.id==='y');
+ w.system.actionType={value:'passive'};w.system.actions={value:null};
+ a.flags={'pf2e-third-party-automation':{autoRepairDisabled:true}};assert.deepEqual(buildEldamonDataRepairs(a),[]);
+ a.flags={};apply(a,buildEldamonDataRepairs(a));assert.equal(w.system.actionType.value,'action');assert.equal(w.system.actions.value,1);
+ w.system.actions.value=2;assert.deepEqual(buildEldamonDataRepairs(a),[]);
+ assert.deepEqual(widenRepairReview(a),[{name:w.name,actionType:'action',actions:2}]);
 });

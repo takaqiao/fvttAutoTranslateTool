@@ -189,7 +189,7 @@ test('ordinary native attack cards and token movement never trigger Voltage or r
 });
 
 test('target owner rolls the native save; source owner separately publishes bound native damage before manual application',async()=>{
- for(const[outcome,total]of [['criticalSuccess',0],['success',10],['failure',21],['criticalFailure',42]]){
+ for(const[outcome,total]of [['success',10],['failure',21],['criticalFailure',42]]){
   const f=executorFixture(outcome);await f.channel();await f.trigger();await f.save();
   assert.equal(f.saves[0].user,f.targetUser);assert.equal(f.messages.length,0);assert.equal(f.activation().native.phase,'awaiting-damage');
   await f.damage();assert.equal(f.applications.length,0);assert.equal(f.activation().status,'claimed');assert.equal(f.activation().native.phase,'awaiting-application');
@@ -361,7 +361,7 @@ test('a changed original High Voltage card cannot claim a new native response',a
 test('only the bound target owner sees the native save control on the original card',async()=>{
  const f=executorFixture();await f.channel();await f.trigger();f.game.scenes=new Map([[f.origin.parent.id,f.origin.parent]]);
  const render=user=>{f.game.user=user;const root=voltageDOM();f.provider.renderCard(f.message,root);return root.querySelectorAll('*').filter(node=>node.tag==='button').map(node=>node.textContent)};
- assert.deepEqual(render(f.user),[]);assert.deepEqual(render(f.targetUser),['绑定目标：原生反射豁免']);assert.deepEqual(render(f.gm),['绑定目标：原生反射豁免']);
+ assert.deepEqual(render(f.user),[]);assert.deepEqual(render(f.targetUser),['目标：反射豁免']);assert.deepEqual(render(f.gm),['目标：反射豁免']);
 });
 
 const nativePath=process.env.PF2E_NATIVE_BUNDLE??'';
@@ -374,7 +374,7 @@ test('actual PF2e damage-card application keeps baked save scaling and settles t
   f.target.actor.getContextualClone=()=>({...f.target.actor,applyDamage:params=>runDamagePipeline({actor:f.target.actor,params,providers:[f.provider],apply:async actual=>{
    f.applications.push(actual);await f.publish({id:'taken',uuid:'ChatMessage.taken',speaker:{actor:'b',scene:'scene',token:'target'},flags:{pf2e:{origin:f.item.getOriginData(),context:{type:'damage-taken',options:[...actual.rollOptions]},appliedDamage:{uuid:f.target.actor.uuid,isHealing:false,isReverted:false}}}});return f.target.actor;
   }})});
-  const native=vm.runInNewContext('('+source.slice(start,end)+')',{game:f.game,ui:{chat:{element:{}}},htmlQuery:()=>null,cn:f.DamageRoll,CONFIG:{PF2E:{chatDamageButtonShieldToggle:false}},gt:tokens=>tokens,extractEphemeralEffects:async()=>[],toggleOffShieldBlock(){},ErrorPF2e:Error});
+  const native=vm.runInNewContext('('+source.slice(start,end)+')',{game:f.game,ui:{chat:{element:{}}},htmlQuery:()=>null,cn:f.DamageRoll,un:f.DamageRoll,CONFIG:{PF2E:{chatDamageButtonShieldToggle:false}},gt:tokens=>tokens,vt:tokens=>tokens,extractEphemeralEffects:async()=>[],toggleOffShieldBlock(){},ErrorPF2e:Error});
   await native({message:f.messages[0],multiplier:1});
   assert.equal(f.applications.length,1);assert.equal(f.applications[0].damage.total,total);assert.equal(f.applications[0].skipIWR,false);assert.equal(f.applications[0].item,f.item);assert.equal(f.activation().status,'done');
   await assert.rejects(native({message:f.messages[0],multiplier:1}),/消耗|认领|等待/i);assert.equal(f.applications.length,1);
@@ -533,6 +533,12 @@ test('touch branch choices use recipient-safe names and declare the fact only on
  assert.equal(typeof f.provider.continueActivity,'function');await f.provider.continueActivity({...f.payload,action:'touch'});
  assert.equal(choices.length,1);assert.ok(choices[0].choices.every(c=>!c.label.includes('SECRET')));assert.equal(f.activation().status,'claimed');assert.equal(f.saves.length,0);
 });
+test('closing the touch choice declares nothing',async()=>{
+ const asked=[];const f=executorFixture('failure',{selectChoice:async input=>{asked.push([input.title,input.prompt]);return null}});await f.channel();f.game.user=f.user;
+ const before=JSON.stringify(f.activation());
+ assert.equal(await f.provider.continueActivity({...f.payload,action:'touch'}),null);
+ assert.deepEqual(asked,[['高电压','选择实际触碰高电压使用者的生物']]);assert.equal(JSON.stringify(f.activation()),before);assert.equal(f.saves.length,0);
+});
 test('a source or target relink leaves no runnable projected step',async()=>{
  const f=executorFixture();await f.channel();await f.trigger();await f.save();f.game.user=f.user;
  f.target.actor={id:'replacement',uuid:'Actor.replacement',testUserPermission:()=>true};
@@ -545,7 +551,7 @@ for(const phase of ['save','damage'])test(`deleting the original channel card re
  f.provider.renderActorContinuations(participant,root);assert.ok(root.querySelectorAll('*').some(n=>n.dataset.voltageAction===phase));
  const savesBefore=f.saves.length;f.game.messages.delete(f.message.id);f.docs.delete(f.message.uuid);await f.fire('deleteChatMessage',f.message);
  assert.ok(!root.querySelectorAll('*').some(n=>n.dataset.voltageAction),'the existing actor view must refresh when its source card is deleted');
- const entries=f.provider.getContinuations(participant.uuid);assert.equal(entries.length,1);assert.deepEqual(entries[0].actions,[]);assert.match(entries[0].label,/原来源.*已改变/);
+ const entries=f.provider.getContinuations(participant.uuid);assert.equal(entries.length,1);assert.deepEqual(entries[0].actions,[]);assert.match(entries[0].label,/来源或目标已改变/);
  await assert.rejects(f.provider.continueActivity({...f.payload,action:phase}),/核对|结束|改变/);
  assert.equal(f.saves.length,savesBefore);assert.equal(f.messages.length,0);assert.equal(f.applications.length,0);
 });
@@ -582,4 +588,31 @@ test('kept save reroll is adopted through its incremental source index at the ex
  f.game.messages.values=()=>{throw Error('whole chat scan')};f.game.user=f.user;
  const root=voltageDOM();f.provider.renderCard(kept,root);assert.ok(root.querySelectorAll('*').some(n=>n.dataset.voltageAction==='damage'));assert.equal(f.messages.length,0);
  await f.provider.continueActivity({...f.payload,action:'damage'});assert.equal(f.messages.length,1);assert.equal(f.activation().native.save.messageUuid,kept.uuid);assert.equal(f.messages[0].rolls[0].total,10);
+});
+
+for(const rerolled of [false,true])test(`the target can keep a ${rerolled?'rerolled':'first'} critical success and spend the trigger at zero damage`,async()=>{
+ const f=executorFixture(rerolled?'failure':'criticalSuccess');await f.channel();await f.trigger();await f.save();
+ let kept=f.docs.get('ChatMessage.save');
+ if(rerolled){
+  f.game.messages.delete(kept.id);f.docs.delete(kept.uuid);await f.fire('deleteChatMessage',kept);
+  const flags=structuredClone(kept.flags);flags.pf2e.context.isReroll=true;flags.pf2e.context.options.push('check:reroll');flags.pf2e.context.outcome='criticalSuccess';
+  kept=await f.publish({id:'kept',uuid:'ChatMessage.kept',speaker:kept.speaker,rolls:[{_evaluated:true,total:30}],flags});
+ }
+ await assert.rejects(f.damage(),/目标拥有者/);assert.equal(f.damageWindows.length,0);
+ f.game.user=f.targetUser;const root=voltageDOM();f.provider.renderCard(kept,root);
+ const button=root.querySelectorAll('*').find(n=>n.dataset.voltageAction==='keep-zero');assert.ok(button);
+ await button.listeners.click({preventDefault(){},stopPropagation(){}});
+ assert.deepEqual(f.activation().result,{saveUuid:kept.uuid,outcome:'criticalSuccess',amount:0,keptBy:f.targetUser.id});assert.equal(f.activation().status,'done');
+ assert.equal(f.applications.length,0);assert.equal(f.messages.length,0);assert.equal(f.activation().trigger.targetUuid,f.target.uuid);
+ await assert.rejects(f.provider.continueActivity({...f.payload,action:'keep-zero'}));assert.equal(f.spent.system.frequency.value,1);
+});
+
+test('without native damage publication the GM settles the saved Voltage trigger manually once',async()=>{
+ const f=executorFixture('failure');await f.channel();await f.trigger();await f.save();f.game.user=f.gm;
+ const provider=executorApi.createEldamonVoltageProvider({game:f.game,fromUuid:async uuid=>f.docs.get(uuid),DamageRoll:class DamageRoll{}});
+ const root=voltageDOM();provider.renderCard(f.message,root);const manual=root.querySelectorAll('*').find(n=>n.dataset.voltageAction==='manual-damage');
+ assert.ok(manual);await manual.listeners.click({preventDefault(){},stopPropagation(){}});
+ assert.equal(f.activation().status,'done');assert.equal(f.activation().result.manual,true);assert.equal(f.activation().result.saveUuid,'ChatMessage.save');
+ assert.equal(f.messages.length,0);assert.equal(f.damageWindows.length,0);
+ await assert.rejects(provider.continueActivity({...f.payload,action:'manual-damage'}));
 });

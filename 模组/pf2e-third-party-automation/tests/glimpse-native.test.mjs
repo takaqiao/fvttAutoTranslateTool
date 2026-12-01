@@ -15,7 +15,15 @@ test('exact temporary object is removed from replaced arrays without removing ex
 });
 test('unknown template / failed original scaling stops before native and preserves original template',()=>{
  const original=template(),actor={getContextualClone:()=>({attributes:{resistances:[{type:'all-damage',value:6,test(){},getDoubledValue(){}}]}})};
- assert.throws(()=>compileGlimpseResistance({actor,template:original,champion:{level:5},ability:{},nonce:'x'}),/抗力/);assert.equal(original.system.context,null);original.system.rules.push({key:'FlatModifier'});assert.throws(()=>compileGlimpseResistance({actor,template:original,champion:{level:5},ability:{},nonce:'x'}),/原生/);
+ assert.throws(()=>compileGlimpseResistance({actor,template:original,champion:{level:5},ability:{},nonce:'x'}),/独立的救赎瞥视原生抗力/);assert.equal(original.system.context,null);
+ const fire=template();fire.system.rules[0].type='fire';
+ assert.throws(()=>compileGlimpseResistance({actor,template:fire,champion:{level:5},ability:{},nonce:'x'}),/模板/);
+});
+test('other rules beside the all-damage resistance do not block the template',()=>{
+ const extended=template();extended.system.rules.push({key:'FlatModifier',selector:'ac',value:1});
+ const native={type:'all-damage',value:7,exceptions:[],doubleVs:[],test:()=>true,getDoubledValue:()=>7};
+ const actor={attributes:{resistances:[]},getContextualClone:()=>({attributes:{resistances:[native]}})};
+ assert.equal(compileGlimpseResistance({actor,template:extended,champion:{uuid:'Actor.champ',level:5},ability:{uuid:'Actor.champ.Item.g'},nonce:'n'}),native);
 });
 test('Repent uses exactly native final zero semantics with source token/item retained',()=>{const token={},item={},damage={instances:[{persistent:true}]},p=repentParams({damage,token,item,shieldBlockRequest:true,rollOptions:new Set(['original'])},'once');assert.equal(p.damage,0);assert.equal(p.final,true);assert.equal(p.shieldBlockRequest,false);assert.equal(p.token,token);assert.equal(p.item,item);assert.deepEqual([...p.rollOptions],['original',glimpseMarker('once')]);assert.equal(damage.instances.length,1)});
 test('an expired compendium start cannot disable the private invocation-scoped clone',()=>{const original=template();original.system.start={value:0,initiative:null};original.system.duration={unit:'rounds',value:1,expiry:'turn-start',sustained:false};let compiled;const native={type:'all-damage',value:7,exceptions:[],doubleVs:[],test:()=>true,getDoubledValue:()=>7},actor={attributes:{resistances:[]},getContextualClone(_options,[effect]){compiled=effect;const expired=effect.system.duration.unit!=='unlimited'&&effect.system.start.value+6<186;return {attributes:{resistances:expired?[]:[native]}}}};const result=compileGlimpseResistance({actor,template:original,champion:{uuid:'Actor.champ',level:5},ability:{uuid:'Actor.champ.Item.g'},nonce:'one'});assert.equal(result.value,7);assert.deepEqual(compiled.system.rules,original.system.rules);assert.equal(original.system.duration.unit,'rounds');assert.equal(actor.attributes.resistances.length,0)});

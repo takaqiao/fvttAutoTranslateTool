@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 import path from 'node:path';
+import {createMetapowerProvider,preserveMetapowerOnAlter} from '../scripts/metapower/provider.mjs';
 let api={};try{api=await import('../scripts/metapower/damage.mjs')}catch(e){if(e.code!=='ERR_MODULE_NOT_FOUND')throw e}
 
 // Native source remains outside the repository. This optional integration harness
@@ -18,11 +19,19 @@ async function loadNativeDice(){
  }
  const source=await readFile(process.env.PF2E_NATIVE_BUNDLE,'utf8');
  const slice=(start,end)=>{const a=source.indexOf(start),b=source.indexOf(end,a);assert.ok(a>=0&&b>a,'Native class boundaries must be reviewed when system changes');return source.slice(a,b)};
- vm.runInContext(slice('var tn = foundry.dice.terms','function nextDamageDieSize'),context);
+ const alias=name=>{
+  const match=source.match(new RegExp(`(\\w+) = class ${name} extends`));
+  assert.ok(match,`Expected native class ${name}`);return match[1];
+ };
+ const arithmetic=alias('ArithmeticExpression'),group=alias('Grouping'),damage=alias('DamageRoll'),instance=alias('DamageInstance');
+ const arithmeticStart=source.match(/var \w+ = foundry\.dice\.terms, \w+ = class ArithmeticExpression/)?.[0];
+ const rollStart=source.match(/var \w+ = foundry\.dice\.terms, AbstractDamageRoll/)?.[0];
+ const editorStart=source.match(/var \w+ = class PersistentDamageEditor/)?.[0];
+ vm.runInContext(slice(arithmeticStart,'function nextDamageDieSize'),context);
  vm.runInContext(slice('function simplifyTerm','function processBaseDamage'),context);
- vm.runInContext(slice('var sn = foundry.dice.terms','var un = class PersistentDamageEditor'),context);
+ vm.runInContext(slice(rollStart,editorStart),context);
  await vm.runInContext('Promise.resolve()',context);
- vm.runInContext(`CONFIG.Dice.rolls=[Roll,cn,ln];CONFIG.Dice.terms.d=Die;for(const C of [nn,rn,IntermediateDie,InstancePool])CONFIG.Dice.termTypes[C.name]=C;globalThis.native={DamageRoll:cn,DamageInstance:ln,InstancePool,NumericTerm,Die,ArithmeticExpression:nn};`,context);
+ vm.runInContext(`CONFIG.Dice.rolls=[Roll,${damage},${instance}];CONFIG.Dice.terms.d=Die;for(const C of [${arithmetic},${group},IntermediateDie,InstancePool])CONFIG.Dice.termTypes[C.name]=C;globalThis.native={DamageRoll:${damage},DamageInstance:${instance},InstancePool,NumericTerm,Die,ArithmeticExpression:${arithmetic}};`,context);
  return context.native;
 }
 const nativeEnabled=!!(process.env.FVTT_NATIVE_APP&&process.env.PF2E_NATIVE_BUNDLE);
@@ -108,4 +117,19 @@ nativeTest('Electric Shot failure halves the evaluated native roll including mod
  const roll=makeRoll([{value:5,die:4}]),same=roll;
  assert.equal(api.applyNativeOutcomeInPlace(roll,.5),same);assert.equal(roll.total,4);assert.equal(roll.dice[0].results[0].result,4);
  api.convertSiphonRoll(roll,{DamageRoll:native.DamageRoll});assert.equal(roll.total,4);assert.equal(roll.instances[0].type,'untyped');assert.equal(roll.alter(.5,0).total,2);
+});
+
+nativeTest('an unknown material split publishes the same evaluated native roll once for manual Siphon settlement',async t=>{
+ const id='pf2e-third-party-automation',itemUuid='Actor.caster.Item.power',user={id:'player'},gm={id:'gm'},users=new Map([[gm.id,gm],[user.id,user]]);users.activeGM=gm;
+ const actor={id:'caster',uuid:'Actor.caster',items:new Map(),flags:{[id]:{metapower:{receipts:{n:{status:'committed',messageUuid:'ChatMessage.c',snapshot:{itemUuid,siphon:{applies:true}}}}}}}};
+ const card={id:'c',uuid:'ChatMessage.c',flags:{pf2e:{origin:{uuid:itemUuid}},[id]:{metapowerUse:{nonce:'n',actorUuid:actor.uuid}}}};
+ const game={user,users,actors:new Map([[actor.id,actor]]),scenes:new Map(),messages:new Map([[card.id,card]]),modules:new Map(),pf2e:{actions:new Map()}};
+ const previous=globalThis.CONFIG;t.after(()=>{globalThis.CONFIG=previous});globalThis.CONFIG={Actor:{sheetClasses:{character:{}}},Dice:{rolls:[native.DamageRoll]}};
+ const provider=createMetapowerProvider({game,fromUuid:async uuid=>uuid===actor.uuid?actor:null});
+ const wrappers=new Map();provider.register({Hooks:{on(){}},libWrapper:{register:(_id,key,fn)=>wrappers.set(key,fn)},socket:{register(){}}});
+ const roll=makeRoll([{value:7,flavor:'electricity,silver'},{die:3,value:1,flavor:'cold'}]),before=JSON.stringify(roll.toJSON().terms);let publications=0;
+ const input={blind:true,whisper:['gm'],flags:{pf2e:{origin:{uuid:itemUuid},context:{options:[id+':metapower:c:n']}}}};
+ await wrappers.get('CONFIG.Dice.rolls.0.prototype.toMessage').call(roll,async data=>{publications++;assert.equal(data,input);},input,{});
+ assert.equal(publications,1);assert.equal(JSON.stringify(roll.toJSON().terms),before);assert.equal(roll.options[id].manualSiphonDamage.nonce,'n');
+ const altered=preserveMetapowerOnAlter(roll,roll.alter(1,0));await assert.rejects(provider.beforeDamage(actor,{damage:altered}),/手动/);
 });

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import {createCampaignFeats} from '../scripts/campaign-feats.mjs';
 import * as api from '../scripts/damage-message-targets.mjs';
+import {UserFacingError} from '../scripts/errors.mjs';
 const NS='pf2e-third-party-automation',ENEMY='Scene.scene.Token.enemy';
 test('binding a damage card preserves metadata and leaves the source object unchanged without module APIs',()=>{
  assert.equal(typeof api.withDamageMessageTarget,'function');
@@ -31,7 +32,7 @@ function extracted(file,startMarker,endMarker,environment){
 function rollClass(published){
  return class DamageRoll{constructor(formula){this.formula=formula;}async evaluate(){return this;}async toMessage(data){published.push(data);return data;}};
 }
-function campaignScope(actor,item,target){const docs=new Map([actor,item,target].map(d=>[d.uuid,d])),messages=new Map([['check',{id:'check'}],['use',{id:'use'}]]),user={id:'gm',active:true};return {game:{user,messages},gm(){if(!user.active)throw Error('主GM已改变')},fromUuid:async uuid=>docs.get(uuid),docs};}
+function campaignScope(actor,item,target){const docs=new Map([actor,item,target].map(d=>[d.uuid,d])),messages=new Map([['check',{id:'check'}],['use',{id:'use'}]]),user={id:'gm',active:true};return {game:{user,messages},gm(){if(!user.active)throw Error('主GM已改变')},fromUuid:async uuid=>docs.get(uuid),docs,UserFacingError};}
 test('campaign custom damage publishes its proven recipient for Toolbelt',async()=>{
  const published=[],DamageRoll=rollClass(published),target={uuid:ENEMY,actor:{uuid:'Actor.enemy'}},actor={id:'pc',uuid:'Actor.pc'},item={uuid:'Actor.pc.Item.ability',type:'action'};
  const postDamage=extracted('campaign-feats.mjs','async function postDamage(','async function maintain(',{

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {createHpPools,deduplicatePoolEffects} from '../../scripts/exploration/hp-pool.mjs';
+import {createHpPools} from '../../scripts/exploration/hp-pool.mjs';
 function setup(){
   let middleware;const master={uuid:'Actor.M',isOwner:true},slave={uuid:'Actor.S',modules:{'pf2e-toolbelt':{shareData:{data:{health:true}}}}},armor={uuid:'Actor.A',modules:{'pf2e-toolbelt':{shareData:{data:{health:false}}}}};
   const game={settings:{get:()=>true},modules:new Map([['pf2e-toolbelt',{active:true}]]),toolbelt:{api:{shareData:{getMasterInMemory:a=>a===slave?master:null,getSlavesInMemory:()=>[slave,armor]}}}};
@@ -22,9 +22,6 @@ test('unawaited slave forwarding waits actual master promise and cannot apply tw
 test('unrelated master write and socket-only ownership never prove application',async()=>{
   const s=setup();await assert.rejects(s.pools.withNativeApplication({id:'A1'},s.slave,async()=>{await s.call(s.master,async()=>s.master,{'system.attributes.hp.value':19},{});return s.slave}),/forward/);
   s.master.isOwner=false;await assert.rejects(s.pools.withNativeApplication({id:'A2'},s.slave,async()=>{throw Error('must not run')}),/owner/);
-});
-test('same effect selects larger healing once; different effects remain additive',()=>{
-  const results=deduplicatePoolEffects([{poolUUID:'M',effectId:'one',amount:5},{poolUUID:'M',effectId:'one',amount:10},{poolUUID:'M',effectId:'two',amount:7}]);assert.equal(results.reduce((s,x)=>s+x.amount,0),17);
 });
 test('zero effective HP change is confirmed by exact saved native no-change receipt',async()=>{
   const s=setup();s.slave.id='S';const receipt={id:'R',speaker:{actor:'S'},flags:{pf2e:{appliedDamage:null,context:{type:'damage-taken',options:['pf2e-third-party-automation:exploration-apply:A1:D1:Actor.S']}}}};

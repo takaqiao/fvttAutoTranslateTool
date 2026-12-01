@@ -34,16 +34,20 @@ export function createPilgrimAreas({game,fromUuid,media,onError=console.error,ca
   const distance=scene.grid.measurePath([tokenCenter(source),position]).distance;
   if(!Number.isFinite(distance)||distance>range)throw new PilgrimError('所选位置超出范围。');
  }
- async function pick({item,source}) {
+ async function pick({item,source,tree=false}) {
   if(canvas?.scene!==currentScene(source)||!source.object)throw new PilgrimError('请先打开角色所在的场景。');
-  if(!game.modules.get('sequencer')?.active||!globalThis.Sequencer?.Crosshair?.show)throw new PilgrimError('暂时无法放置区域，请联系GM。');
-  const position=await Sequencer.Crosshair.show({
-   t:'circle',distance:15,distanceMin:15,distanceMax:15,lockManualRotation:true,
-   label:{text:'花瓣风暴'},icon:{texture:item.img},
-   location:{obj:source.object,limitMaxRange:60,showRange:true},
-  });
-  if(!position)return null;
-  validatePlacement({item,source,position,range:60});
+  const range=tree?item.actor.getReach?.({action:'interact'})??5:60,title=tree?'余烬重生 · 尸体位置':'花瓣风暴';
+  let position;
+  if(game.modules.get('sequencer')?.active&&globalThis.Sequencer?.Crosshair?.show){
+   position=await Sequencer.Crosshair.show({t:'circle',distance:15,distanceMin:15,distanceMax:15,lockManualRotation:true,
+    label:{text:title},icon:{texture:item.img},location:{obj:source.object,limitMaxRange:range,showRange:true}});
+  }else{
+   const center=tokenCenter(source);
+   position=await foundry.applications.api.DialogV2.wait({window:{title},content:`<p>填写场景中的圆心坐标（像素），初始值为使用者中心。</p><label>X <input type="number" name="x" required value="${center.x}"></label><label>Y <input type="number" name="y" required value="${center.y}"></label>`,
+    buttons:[{action:'place',label:'选择位置',callback:(_event,button)=>({x:button.form.elements.x.valueAsNumber,y:button.form.elements.y.valueAsNumber})},{action:'cancel',label:'取消',callback:()=>false}],rejectClose:false});
+  }
+  if(!position||typeof position!=='object')return null;
+  validatePlacement({item,source,position,range});
   return {x:position.x,y:position.y};
  }
  async function removeResources(data) {
@@ -87,7 +91,7 @@ export function createPilgrimAreas({game,fromUuid,media,onError=console.error,ca
   if(kind==='tree')data.equippedBefore={carryType:item.system.equipped.carryType,handsHeld:item.system.equipped.handsHeld};
   const add=async(type,row)=>{
    const [document]=await scene.createEmbeddedDocuments(type,[{...row,flags:flags({kind,source:item.uuid,nonce})}]);
-   if(!document)throw new PilgrimError('区域尚未放置，请联系GM核对。');
+   if(!document)throw new PilgrimError('区域尚未放置，请联系 GM。');
    resources.push({type,id:document.id,uuid:document.uuid});return document;
   };
   let effect;
@@ -106,12 +110,12 @@ export function createPilgrimAreas({game,fromUuid,media,onError=console.error,ca
    row.flags={...row.flags,pf2e:{...row.flags?.pf2e,origin:{uuid:item.uuid,actor:item.actor.uuid,type:item.type}},[MODULE_ID]:{...row.flags?.[MODULE_ID],[PILGRIM_FLAG]:data}};
    row.system.start={value:game.time.worldTime,initiative:game.combat?.combatant?.initiative??null};
    [effect]=await item.actor.createEmbeddedDocuments('Item',[row]);
-   if(!effect)throw new PilgrimError('效果尚未生效，请联系GM核对。');
+   if(!effect)throw new PilgrimError('效果尚未生效，请联系 GM。');
    const lasting=durationText(row.system.duration);
    if(kind==='tree'){
     await item.update({'system.equipped.carryType':'dropped','system.equipped.handsHeld':0});
     // The healing card is the published result; a lost notice must not undo it.
-    await card({item,nonce,gm:false,formula:'(3d8+8)[healing]',label:'余烬重生：15尺内所有生物恢复生命值。能看见杉树的不死生物与魔族获得惊惧1；保留更高的惊惧值，且无法降至1以下。结束条件由GM裁定。'});
+    await card({item,nonce,gm:false,formula:'(3d8+8)[healing]',label:'余烬重生：从此卡向 15 尺内的生物应用治疗。能看见杉树的不死生物与魔族获得惊惧 1；保留更高的惊惧值，且无法降至 1 以下。由 GM 裁定哪些生物看见树以及下限何时解除。'});
     await quiet(()=>announce({item,nonce,text:`余烬重生：大杉枝在尸体上化为杉树，15 尺内所有生物恢复生命值；能看见杉树的不死生物与魔族惊惧 1。${lasting}。`}));
    }else await announce({item,nonce,text:`花瓣风暴：15 尺爆发，${lasting}。生物进入风暴或在其中开始回合时受到 1d10 挥砍和 1d10 命能伤害，DC 23 基础反射豁免。`});
    await quiet(()=>media.area(item,{kind,scene,position,nonce,template,effect}));
@@ -125,10 +129,13 @@ export function createPilgrimAreas({game,fromUuid,media,onError=console.error,ca
    throw error;
   }
  }
- async function tree({item,source,target,nonce,card,announce}) {
+ async function tree({item,source,target,position,nonce,card,announce}) {
   const scene=currentScene(source);
-  if(target?.parent!==scene||scene.tokens.get(target.id)!==target)throw new PilgrimError('请重新选择触及内的尸体。');
-  return create({item,source,position:tokenCenter(target),nonce,kind:'tree',card,announce});
+  if(target){
+   if(target.parent!==scene||scene.tokens.get(target.id)!==target)throw new PilgrimError('请重新选择触及内的尸体。');
+   position=tokenCenter(target);
+  }else validatePlacement({item,source,position,range:item.actor.getReach?.({action:'interact'})??5});
+  return create({item,source,position,nonce,kind:'tree',card,announce});
  }
  async function storm({item,source,position,nonce,card,announce}) {
   if(!position)return null;

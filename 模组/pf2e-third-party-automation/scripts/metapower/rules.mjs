@@ -1,3 +1,4 @@
+import {UserFacingError} from '../errors.mjs';
 /** Reviewed source identities. Names, slugs and partial IDs are never identities. */
 const PACK='Compendium.battlezoo-eldamon-pf2e.';
 export const METAPOWER_SOURCES=Object.freeze({
@@ -53,7 +54,7 @@ function selectedArea(profile,{level,discharge,baseDistance}){
  const max=profile.levelArea?(20+10*Math.min(4,Math.max(0,Math.floor((level-1)/4))))*(discharge?2:1):discharge?60:30;
  const step=profile.levelArea?(discharge?20:10):5;
  const distance=baseDistance??min;
- if(!Number.isFinite(distance)||distance<min||distance>max||(distance-min)%step!==0)throw Error('所选基础范围不符合本威能、等级与分支。');
+ if(!Number.isFinite(distance)||distance<min||distance>max||(distance-min)%step!==0)throw new UserFacingError('所选基础范围不符合本威能、等级与分支。');
  return {type:profile.areaType,baseDistance:distance,distance,hasDuration:profile.hasDuration};
 }
 const strings=value=>Array.isArray(value)||value instanceof Set?[...value].filter(v=>typeof v==='string'):[];

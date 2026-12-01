@@ -10,6 +10,7 @@ export function manualDamagePrivacy(roll,minimum){
 
 /** Keep explicit recipients when a different client publishes the final card. */
 export function restrictNativePrivacy(privacy,minimum,ownerId){
+ if([privacy,minimum].some(source=>source?.blind&&!source.whisper?.length))throw Error('原生秘骰缺少可见受众，未发布伤害。');
  if(!minimum)return privacy?{...privacy,whisper:[...privacy.whisper]}:null;
  const selected=privacy??{blind:false,whisper:[],messageMode:'public'},before=[...minimum.whisper??[]];
  const whisper=before.length?(selected.whisper.length?before.filter(id=>selected.whisper.includes(id)):before):[...selected.whisper];

@@ -18,11 +18,11 @@ test('main shared native sheet observers make one real ledger lease and await on
  const ledger=createMetapowerLedger({game,fromUuid}),observer=createMetapowerObserver({id:()=>`n${++n}`,request:async(method,payload)=>{requests.push(method);return ledger[method](payload,owner)},onError:error=>{throw error}}),observe=(context,native)=>observer.observe(context,native);
  // Execute the actual main callback, so losing the native-sheet entry condition
  // reproduces two begin calls and the durable pending-lease rejection.
- const source=readFileSync(new URL('../scripts/main.mjs',import.meta.url),'utf8'),start=source.indexOf('observeItemUse:')+'observeItemUse:'.length,end=source.indexOf(',captureUsage:',start);
+ const source=readFileSync(new URL('../scripts/main.mjs',import.meta.url),'utf8'),start=source.indexOf('observeItemUse:')+'observeItemUse:'.length,end=source.lastIndexOf(',',source.indexOf('captureUsage:',start));
  assert.ok(start>0&&end>start);
- const observeItemUse=Function('prayer','familiar','halflingLuck','scar','metapower',`return (${source.slice(start,end)})`)(
+ const observeItemUse=Function('prayer','familiar','scar','metapower',`return (${source.slice(start,end)})`)(
   {resolveAction:()=>true,beforeUse:()=>before.push('prayer')},
-  {beforeUse:()=>before.push('familiar')},{beforeUse:async()=>before.push('halfling')},{beforeUse:()=>before.push('scar')},{observe});
+  {beforeUse:()=>before.push('familiar')},{beforeUse:()=>before.push('scar')},{observe});
  class Sheet{activateClickListener(){}}globalThis.CONFIG={Actor:{sheetClasses:{character:{'pf2e.Native':{cls:Sheet}}}}};
  const paths=new Map(),path='CONFIG.Actor.sheetClasses.character["pf2e.Native"].cls.prototype.activateClickListener';
  const libWrapper={register(_module,key,fn){assert.equal(paths.has(key),false);paths.set(key,fn);if(key===path)registrations++},unregister(_module,key){paths.delete(key)}};
@@ -36,7 +36,7 @@ test('main shared native sheet observers make one real ledger lease and await on
  };
  const app=new Sheet();app.actor=actor;const handlers=paths.get(path).call(app,()=>({'use-action':native}));
  const button={closest:selector=>selector==='[data-item-id]'?{dataset:{itemId:item.id}}:null},result=await handlers['use-action']({},button);
- assert.equal(result.uuid,'ChatMessage.m');assert.equal(registrations,1);assert.equal(nativeCalls,1);assert.deepEqual(requests,['begin','finish']);assert.deepEqual(before,['prayer','familiar','halfling','scar']);
+ assert.equal(result.uuid,'ChatMessage.m');assert.equal(registrations,1);assert.equal(nativeCalls,1);assert.deepEqual(requests,['begin','finish']);assert.deepEqual(before,['prayer','familiar','scar']);
  assert.deepEqual(Object.values(actor.flags[ID].metapower.receipts).map(receipt=>receipt.status),['committed']);assert.equal(actor.flags[ID].metapower.pending,null);
  // A hotbar entry still owns its sole observation. It does not pass the sheet
  // entry marker and therefore must not lose normal metapower payment/card proof.

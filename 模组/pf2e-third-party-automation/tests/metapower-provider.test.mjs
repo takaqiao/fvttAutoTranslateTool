@@ -24,7 +24,7 @@ test('managed powers, armed next actions and unresolved delivery retain metapowe
 test('actual reaction Use does not ask again to confirm range or target eligibility',async t=>{
  const priorConfig=globalThis.CONFIG,priorFoundry=globalThis.foundry;t.after(()=>{globalThis.CONFIG=priorConfig;globalThis.foundry=priorFoundry});
  globalThis.CONFIG={Actor:{sheetClasses:{character:{}}},Dice:{rolls:[class DamageRoll{}]}};
- const questions=[];globalThis.foundry={applications:{api:{DialogV2:{wait:async question=>{questions.push(question);return {triggerDamage:18}}}}}};
+ const questions=[];globalThis.foundry={applications:{api:{DialogV2:{wait:async question=>{questions.push(question);return 18}}}}};
  for(const withMetapower of [true,false])for(const [id,chain]of [['geZCat82IOuShmmk',false],['fzV5Ly3a9nEsfcAJ',true]]){
   const gm={id:'gm'},user={id:'player',targets:new Set()},users=new Map([[gm.id,gm],[user.id,user]]);users.activeGM=gm;
   const actor={id:'a',uuid:'Actor.a',type:'character',level:1,items:new Map([['w',{sourceId:METAPOWER_SOURCES.widen}]]),flags:{}};
@@ -37,12 +37,6 @@ test('actual reaction Use does not ask again to confirm range or target eligibil
   assert.equal(questions.length-before,chain?1:0);assert.equal(requests[0].payload.selection.triggerConfirmed,true);
   if(chain){assert.equal(requests[0].payload.selection.triggerDamage,18);assert.equal(requests[0].payload.selection.eligibleTargetConfirmed,true);assert.doesNotMatch(questions.at(-1).content,/30尺|符合|资格|确认/);}
  }
-});
-test('Widen metadata repair is exact-source, owned and idempotent',async()=>{
- assert.equal(typeof api.createMetapowerProvider,'function');const gm={id:'gm'},game={user:gm,users:{activeGM:gm}},changes=[];
- const item={id:'w',sourceId:METAPOWER_SOURCES.widen,system:{actionType:{value:'passive'},actions:{value:null}},async update(data){changes.push(data);this.system.actionType.value=data['system.actionType.value'];this.system.actions.value=data['system.actions.value']}};
- const actor={type:'character',items:new Map([['w',item],['fake',{sourceId:'fake',name:'Widen Element'}]]),testUserPermission:()=>true};
- const p=api.createMetapowerProvider({game,fromUuid:()=>{}});await p.maintain(actor);await p.maintain(actor);assert.equal(changes.length,1);assert.equal(item.system.actions.value,1);
 });
 test('target coefficient uses bound immutable source card and creature traits only before native IWR',async()=>{
  const snapshot={kind:'siphoning',siphon:{applies:true},disruptive:true,associatedTraits:['electricity'],actorUuid:'Actor.a',itemUuid:'Actor.a.Item.i'},receipt={nonce:'n',status:'committed',messageUuid:'ChatMessage.c',snapshot};
@@ -74,4 +68,12 @@ test('GM resumes durable downstream delivery for an offline original owner witho
  const p=api.createMetapowerProvider({game:{user:gm,users,actors:new Map([[actor.id,actor]]),messages:new Map([['c',message]])},fromUuid:async uuid=>uuid===actor.uuid?actor:message,onError:error=>errors.push(error.message),onCommittedChannel:async({receipt:r,user})=>{assert.equal(user,owner);calls++;effects.add(r.nonce);if(calls===1)throw Error('interrupted after native resource write')}});
  const payload={actorUuid:actor.uuid,nonce:'n'};await Promise.all([p.deliverCommitted(payload),p.deliverCommitted(payload)]);assert.equal(calls,1);assert.equal(actor.flags[ID].metapower.receipts.n.delivery.status,'pending');
  await p.deliverCommitted(payload);await p.deliverCommitted(payload);assert.equal(calls,2);assert.equal(effects.size,1);assert.equal(actor.flags[ID].metapower.receipts.n.delivery.status,'done');assert.equal(errors.length,1);
+});
+for(const isGM of [false,true])test(`metapower registration ${isGM?'leaves the active GM index to its first read':'reads no actors on a player client'}`,async t=>{
+ const priorConfig=globalThis.CONFIG;t.after(()=>{globalThis.CONFIG=priorConfig});globalThis.CONFIG={Actor:{sheetClasses:{character:{}}},Dice:{rolls:[class DamageRoll{}]}};
+ const gm={id:'gm'},player={id:'player',targets:new Set()},users=new Map([[gm.id,gm],[player.id,player]]);users.activeGM=gm;
+ const actors=new Map([['a',{id:'a',uuid:'Actor.a',items:new Map(),flags:{}}]]),values=actors.values.bind(actors);let scans=0;actors.values=()=>{scans++;return values()};
+ const game={user:isGM?gm:player,users,actors,scenes:new Map(),messages:new Map(),modules:new Map(),pf2e:{actions:new Map()}};
+ api.createMetapowerProvider({game,fromUuid:async()=>null}).register({Hooks:{on:()=>1,off(){}},libWrapper:{register(){}},socket:{register(){}}});
+ assert.equal(scans,0);await new Promise(resolve=>setImmediate(resolve));assert.equal(scans,isGM?1:0);
 });

@@ -2,6 +2,7 @@ import {MODULE_ID,hasSource} from './rules.mjs';
 import {SerialActions} from './runtime.mjs';
 import {isActiveGM,showNativeChoice} from './native-context.mjs';
 import {getWeakenedGrasp} from './disarming-block.mjs';
+import {UserFacingError,failedReply,replyError} from './errors.mjs';
 
 export const INTERACT_SOURCE='Compendium.pf2e.actionspf2e.Item.pvQ5rY2zrtPI614F';
 const values=c=>Array.from(c?.values?.()??c??[]),own=d=>d?.flags?.[MODULE_ID]??{},author=c=>c?.author?.id??c?.user?.id??c?.user;
@@ -27,10 +28,7 @@ export function createDisarmRegrip({game,fromUuid=globalThis.fromUuid,processor,
  const queue=new SerialActions(),pending=new Map();let socket,installation;
  const report=error=>{try{onError(error)}catch{/* A report must not strand other paid actions. */}};
  const gm=()=>{if(!isActiveGM(game))throw Error('改握必须由当前主GM结算。')};
- const owner=(actor,user)=>{if(!actor||!user||!actor.testUserPermission?.(user,'OWNER'))throw Error('没有本次改握角色的所有者权限。')};
- const input=(actor,mode,item=null)=>({nonce:random(),mode,source:INTERACT_SOURCE,actorUuid:actor.uuid,userId:game.user.id,candidates:affected(actor),...(item?{itemUuid:item.uuid}:{})});
- const resolveAction=item=>exactItem(item)&&affected(item.actor).length?'disarm-regrip:interact':null;
- const captureUsage=item=>resolveAction(item)?{disarmRegripInput:input(item.actor,'item',item)}:null;
+ const owner=(actor,user)=>{if(!actor||!user||!actor.testUserPermission?.(user,'OWNER'))throw new UserFacingError('没有本次改握角色的所有者权限。')};
  const choices=(actor,candidates)=>[...candidates.map(c=>({value:c.weaponUuid,label:`调整握持：${values(actor.items).find(i=>i.uuid===c.weaponUuid)?.name??'武器'}`})),{value:'other',label:'进行其他交互'}];
  const currentInput=card=>own(card).disarmRegripInput;
  async function validate(card,user){
@@ -61,7 +59,7 @@ export function createDisarmRegrip({game,fromUuid=globalThis.fromUuid,processor,
     let selected=data.selected;
     if(!candidates.length)selected='superseded';
     else if(selected===undefined){
-     const request={actor,user,title:'交互：是否调整武器握持？',choices:choices(actor,candidates)};
+     const request={actor,user,title:'交互',prompt:'是否调整武器握持？',cancel:'other',choices:choices(actor,candidates)};
      // The shared remote chooser is character-only; a GM's own NPC action is local.
      if(user.id===game.user.id&&actor.type!=='character')selected=await show(request);
      else if(chooseOwner)selected=await chooseOwner(request);
@@ -87,37 +85,55 @@ export function createDisarmRegrip({game,fromUuid=globalThis.fromUuid,processor,
  }
  async function processRemote(card){
   if(isActiveGM(game))return processCard(card,game.user);
-  if(!socket||!game.users.activeGM?.id)throw Error('自动改握需要在线主GM。');
+  if(!socket||!game.users.activeGM?.id)throw new UserFacingError('自动改握需要在线主GM。');
   const result=await socket.executeAsUser('disarm-regrip:process',game.users.activeGM.id,{cardId:card.id});
-  if(!result?.ok)throw Error(result?.error??'Interact改握验证失败。');return result.value;
+  if(!result?.ok)throw replyError(result,'Interact改握验证失败。');return result.value;
  }
- const selectedActors=params=>{
-  if(params.actors)return Array.isArray(params.actors)?params.actors:[params.actors];
-  const selected=[...new Set(values(game.user.getActiveTokens?.()).map(t=>t.actor).filter(a=>a&&!a.isOfType?.('loot','party')))];
-  return selected.length?selected:game.user.character?[game.user.character]:[];
- };
- async function nativeUse(native,variant,params={}){
-  const actors=selectedActors(params);
-  if(variant.cost!==1||!variant.traits.includes('manipulate')||!actors.some(a=>affected(a).length))return native.call(variant,params);
-  const user=game.user,leader=game.users.activeGM?.id,results=[];
-  const localOwner=actor=>{owner(actor,user);if(game.user!==user||user.id===leader&&game.users.activeGM?.id!==leader)throw Error('Interact操作者或主GM已改变。')};
-  for(const actor of actors){
-   localOwner(actor);const data=input(actor,'native-action');
-   if(!data.candidates.length){results.push(...await native.call(variant,{...params,actors:[actor]}));continue;}
-   const selected=await show({actor,user,title:'交互：是否调整武器握持？',choices:choices(actor,data.candidates)});localOwner(actor);
-   if(selected==null)continue;
-   if(selected==='other'){results.push(...await native.call(variant,{...params,actors:[actor]}));continue;}
-   const candidate=data.candidates.find(c=>c.weaponUuid===selected);if(!candidate||!sameGrasp(actor,candidate))throw Error('选择的武器握持已经改变，本次Interact尚未发出。');
-   const rolled=await native.call(variant,{...params,actors:[actor],message:{...params.message,create:false}});localOwner(actor);
-   for(const result of rolled??[]){
-    if(result.actor?.uuid!==actor.uuid||!result.message)throw Error('原生Interact未返回本次角色的动作卡。');
-    result.message.updateSource({[`flags.${MODULE_ID}.disarmRegripInput`]:{...data,selected}});
-    if(params.message?.create===false){results.push(result);continue;}
-    const source=result.message.toObject();delete source._id;const card=await publish(source);if(!card?.id)throw Error('Interact动作卡未能发布。');
-    await processRemote(card);results.push({...result,message:card});
-   }
-  }
-  return results;
+ const paying=new Set();
+ async function regrip(actor,candidate){
+  const user=game.user;
+  owner(actor,user);
+  if(!sameGrasp(actor,candidate))throw new UserFacingError('这次握持削弱已经结束。');
+  if(!isActiveGM(game)&&(!socket||!game.users.activeGM?.id))throw new UserFacingError('请等待主 GM 在线后改握。');
+  if(paying.has(candidate.weaponUuid))return;
+  const variant=game.pf2e.actions.get('interact')?.toActionVariant?.();
+  if(variant?.cost!==1||!variant.traits?.includes('manipulate'))throw Error('找不到原生一动作交互。');
+  paying.add(candidate.weaponUuid);
+  try{
+   // A lost GM reply can leave an already published one-action card to finish.
+   const paid=values(game.messages).find(card=>{
+    const prior=currentInput(card);
+    return author(card)===user.id&&prior?.mode==='native-action'&&prior.actorUuid===actor.uuid&&prior.source===INTERACT_SOURCE&&prior.selected===candidate.weaponUuid&&prior.candidates?.some(c=>c.weaponUuid===candidate.weaponUuid&&c.graspCheckId===candidate.graspCheckId);
+   });
+   if(paid)return await processRemote(paid);
+   const data={nonce:random(),mode:'native-action',source:INTERACT_SOURCE,actorUuid:actor.uuid,userId:user.id,candidates:[candidate],selected:candidate.weaponUuid};
+   const results=await variant.use({actors:[actor],message:{create:false}});
+   const result=results?.[0];
+   owner(actor,user);
+   if(game.user!==user||!sameGrasp(actor,candidate))throw new UserFacingError('改握对象或操作者已改变，尚未使用交互。');
+   if(results?.length!==1||result.actor?.uuid!==actor.uuid||!result.message)throw Error('原生交互未返回本次角色的动作卡。');
+   result.message.updateSource({[`flags.${MODULE_ID}.disarmRegripInput`]:data});
+   const source=result.message.toObject();delete source._id;
+   const card=await publish(source);
+   if(!card?.id)throw Error('交互动作卡未能发布。');
+   return await processRemote(card);
+  }finally{paying.delete(candidate.weaponUuid)}
+ }
+ function renderItem(app,html){
+  const doc=app.item??app.document,actor=doc?.actor,root=html?.[0]??html;
+  if(!actor?.testUserPermission?.(game.user,'OWNER')||!root?.querySelector||root.querySelector('[data-tpa-regrip]'))return;
+  const weaponUuid=doc.type==='weapon'?doc.uuid:doc.type==='effect'?own(doc).disarmingBlock?.weaponUuid:null;
+  if(!weaponUuid)return;
+  const candidate=affected(actor).find(c=>c.weaponUuid===weaponUuid);
+  if(!candidate||doc.type==='effect'&&own(doc).disarmingBlock?.checkId!==candidate.graspCheckId)return;
+  const region=root.querySelector('.window-content')??root;
+  const button=root.ownerDocument.createElement('button');
+  button.type='button';button.dataset.tpaRegrip='';button.textContent='重新握稳这件武器（交互，1 动作）';
+  button.addEventListener('click',async event=>{
+   event.preventDefault();button.disabled=true;
+   try{await regrip(actor,candidate)}catch(error){report(error)}finally{button.disabled=!sameGrasp(actor,candidate)}
+  });
+  region.append(button);
  }
  async function executeUsage({actor,item,message,user}){
   gm();if(!exactItem(item)||item.actor?.uuid!==actor?.uuid)throw Error('没有确切的Interact技能来源。');const result=await processCard(message,user);
@@ -152,15 +168,13 @@ export function createDisarmRegrip({game,fromUuid=globalThis.fromUuid,processor,
    track(card);if(currentInput(card)?.mode==='native-action'&&creator===author(card)&&isActiveGM(game))void processCard(card,game.users.get(creator)).catch(onError);
   };
   const ids=[['createChatMessage',Hooks.on('createChatMessage',onCreate)],['updateChatMessage',Hooks.on('updateChatMessage',track)],['updateUser',Hooks.on('updateUser',()=>recoverPending().catch(onError))]];
-  socket?.register('disarm-regrip:process',async function(payload){try{return {ok:true,value:await processCard(game.messages.get(payload?.cardId),game.users.get(this.socketdata.userId))}}catch(error){return {ok:false,error:error.message}}});
-  const action=game.pf2e.actions.get('interact'),descriptor=Object.getOwnPropertyDescriptor(action,'toActionVariant'),original=action.toActionVariant;
-  const wrapped=function(...args){const variant=original.apply(this,args),native=variant.use;variant.use=function(params={}){return nativeUse(native,this,params)};return variant};
-  Object.defineProperty(action,'toActionVariant',{configurable:true,writable:true,value:wrapped});installation={action,descriptor,original,wrapped,Hooks,ids};void recoverPending().catch(onError);return unregister;
+  socket?.register('disarm-regrip:process',async function(payload){try{return {ok:true,value:await processCard(game.messages.get(payload?.cardId),game.users.get(this.socketdata.userId))}}catch(error){return failedReply(error)}});
+  for(const event of ['renderItemSheetPF2e','renderItemSheetV2'])ids.push([event,Hooks.on(event,renderItem)]);
+  installation={Hooks,ids};void recoverPending().catch(onError);return unregister;
  }
  function unregister(){
-  if(!installation)return;const {action,descriptor,wrapped,Hooks,ids}=installation;
-  if(action.toActionVariant===wrapped){if(descriptor)Object.defineProperty(action,'toActionVariant',descriptor);else delete action.toActionVariant}
+  if(!installation)return;const {Hooks,ids}=installation;
   for(const [name,id]of ids)Hooks.off(name,id);installation=null;
  }
- return {resolveAction,captureUsage,executeUsage,processCard,maintain,register,unregister};
+ return {regrip,executeUsage,processCard,maintain,register,unregister};
 }

@@ -1,9 +1,11 @@
 import {MODULE_ID as ID} from './rules.mjs';
 import {isActiveGM,getSourceId,isCurrentSceneToken} from './native-context.mjs';
+import {prepareDualStrikeRoller,dualStrikeRollParameters} from './dual-strike-roll.mjs';
 import {prepareWeaponSurgeDamageSnapshotItems} from './weapon-surge.mjs';
 import {nativeRollEvent,manualDamageRoll as rollManualDamage,manualDamagePrivacy as damagePrivacy,confirmManualFlatCheck,restrictNativePrivacy} from './manual-native-roll.mjs';
 import {rollNativeUpliftingAid} from './bob2-rule-links-native.mjs';
 import {FLAT_CHECK_HELPER,assertDualStrikeFlatCheckCompatibility,automaticFlatCheckIndex,prepareDualStrikeFlatChecks,verifyDualStrikeFlatCheck} from './dual-strike-flat-checks.mjs';
+import {UserFacingError} from './errors.mjs';
 
 const values=collection=>Array.from(collection?.values?.()??collection??[]);
 const clone=data=>structuredClone(data);
@@ -15,7 +17,7 @@ const invocations=new WeakMap();
 const transientActors=new WeakMap();
 const typedTypes=new Set(['check','flat','d20','formula-damage']);
 const damageTypes=new Set(['damage','spell-damage','formula-damage']);
-const privateTypes=new Set([...typedTypes,...damageTypes]);
+const privateTypes=new Set(['attack',...typedTypes,...damageTypes]);
 const publicRequest=request=>Object.fromEntries(['type','statistic','itemUuid','sourceUuid','tokenUuid','targetUuid','targetActorUuid','checkKind','weaponId','altUsageType','map','critical','spellId','rank','overlayIds'].filter(key=>request[key]!==undefined).map(key=>[key,request[key]]));
 const nativeSourceToken=actor=>{const tokens=values(actor.getActiveTokens?.(true,true));return tokens.find(token=>token.object?.controlled)??tokens[0]??null;};
 
@@ -95,7 +97,7 @@ export function createNativeOwnerOperations({game,fromUuid=globalThis.fromUuid,s
    try{assertLive();}catch(error){complete({error});return;}
    const state=operations(message)[nonce];
    if(readDone(state))complete({persisted:true});
-   else if(state?.status==='uncertain')complete({error:Error('原生执行结果尚未确认；不能重复投骰。')});
+   else if(state?.status==='uncertain')complete({error:Error(state.result?.reason==='preflight-audience'?'攻击前平检的受众与活动不相容，尚未开始平检。':'原生执行结果尚未确认；不能重复投骰。')});
   };
   if(Hooks?.on)for(const event of ['updateChatMessage','updateUser','userConnected'])registrations.push([event,Hooks.on(event,inspect)]);
   const reply=Promise.resolve().then(invoke).then(response=>({response}),error=>({error}));
@@ -110,7 +112,7 @@ export function createNativeOwnerOperations({game,fromUuid=globalThis.fromUuid,s
  }
  async function saveDamageResult({message,operation,actor,request,roll,privacy,context,guard}){
   const whisper=values(game.users).filter(user=>user.isGM).map(user=>user.id);if(!whisper.length)throw Error('没有GM可保存原生伤害凭据。');
-  const proof=await Message().create({author:game.user.id,speaker:{actor:actor.id},blind:true,whisper,rolls:[],content:'<p>原生伤害投骰凭据；最终伤害由原活动继续结算。</p>',flags:{[ID]:{nativeOwnerDamageResult:{activityMessageId:message.id,nonce:operation.nonce,scope,actorUuid:actor.uuid,type:request.type,request:publicRequest(request),roll:roll.toJSON(),privacy,...context?{context}:{}}}}},{notify:false,scroll:false});guard();
+  const proof=await Message().create({author:game.user.id,speaker:{actor:actor.id},blind:true,whisper,rolls:[],content:'<p>伤害掷骰记录；最终伤害由这次活动继续结算。</p>',flags:{[ID]:{nativeOwnerDamageResult:{activityMessageId:message.id,nonce:operation.nonce,scope,actorUuid:actor.uuid,type:request.type,request:publicRequest(request),roll:roll.toJSON(),privacy,...context?{context}:{}}}}},{notify:false,scroll:false});guard();
   if(!proof?.id||game.messages.get(proof.id)!==proof)throw Error('原生伤害凭据没有保存，不能自动重投。');return {status:'rolled',messageId:proof.id};
  }
  async function executeNative({message,operation,actor,guard,request=operation.request}){
@@ -127,7 +129,7 @@ export function createNativeOwnerOperations({game,fromUuid=globalThis.fromUuid,s
   const marker=`${ID}:native-operation:${operation.nonce}`;options.add(marker);
   const selectedPrivacy=context=>{
    const messageMode=context?.messageMode??game.settings?.get?.('core','messageMode')??'public',Class=Message();
-   if(typeof Class?.applyMode!=='function'){if(messageMode!=='public')throw Error('缺少原生秘骰可见性接口，不能公开伤害。');return {messageMode,blind:false,whisper:[]};}
+   if(typeof Class?.applyMode!=='function'){if(messageMode!=='public')throw Error('缺少原生秘骰可见性接口，不能公开伤害。');return restrictNativePrivacy({messageMode,blind:false,whisper:[]},request.minimumPrivacy,game.user.id);}
    const data=Class.applyMode({author:game.user.id},messageMode);return restrictNativePrivacy({messageMode,blind:data.blind===true,whisper:[...data.whisper??[]]},request.minimumPrivacy,game.user.id);
   };
   let roller=actor;
@@ -135,8 +137,9 @@ export function createNativeOwnerOperations({game,fromUuid=globalThis.fromUuid,s
    if(request.transientItems.length>20||request.transientItems.some(item=>item.type!=='effect'))throw Error('本次原生效果快照无效。');
    roller=actor.clone({items:prepareWeaponSurgeDamageSnapshotItems(actor,request.transientItems)},{keepId:true});
   }
+  if(scope==='dual-strike')roller=prepareDualStrikeRoller(roller,request);
   if(request.type==='spell-damage'){
-   const original=actor.items.get(request.spellId);if(original?.type!=='spell')throw Error('原法术不存在。');
+   const original=actor.items.get(request.spellId);if(original?.type!=='spell')throw new UserFacingError('原法术不存在。');
    const spell=original.loadVariant?.({castRank:request.rank,overlayIds:request.overlayIds??[]})??original;
    const native=await spell.getDamage({target,skipDialog:!showDialog});guard();
    if(!native)return {status:'cancelled'};
@@ -153,16 +156,20 @@ export function createNativeOwnerOperations({game,fromUuid=globalThis.fromUuid,s
   }
   if(request.type!=='attack')throw Error('不支持的原生执行类型。');
   let created,flatCheck;
-  const rollNative=async commit=>strike.variants[request.map].roll({target:target.object,options,event,createMessage:false,callback:async(_roll,_outcome,raw)=>{
+  const rollNative=async commit=>strike.variants[request.map].roll({target:target.object,options,event,createMessage:false,...(scope==='dual-strike'?dualStrikeRollParameters(game,strike,request,actor,target):{}),callback:async(_roll,_outcome,raw)=>{
    // A native caller can explicitly suppress its dialog. Its evaluated callback
    // is the last safe payment boundary before publishing the actual check.
    if(commit)await commit();
    guard();const data=raw.toObject();delete data._id;data.author=game.user.id;
+   if(flatCheck||request.minimumPrivacy){
+    const selected={messageMode:data.flags?.pf2e?.context?.messageMode,blind:data.blind===true,whisper:[...data.whisper??[]]};
+    const privacy=restrictNativePrivacy(restrictNativePrivacy(selected,flatCheck?.privacy,game.user.id),request.minimumPrivacy,game.user.id);
+    data.blind=privacy.blind;data.whisper=privacy.whisper;if(data.flags?.pf2e?.context)data.flags.pf2e.context.messageMode=privacy.messageMode;
+   }
    if(automatic&&data.flags?.pf2e?.context?.type!=='attack-roll'){await Message().create(data);guard();return;}
    data.flags={...data.flags,'xdy-pf2e-workbench':{...data.flags?.['xdy-pf2e-workbench'],noAutoDamageRoll:true},[ID]:{...data.flags?.[ID],...request.flags,usageGenerated:true,nativeOwnerOperation:{activityMessageId:message.id,nonce:operation.nonce,scope}}};
    if(flatCheck){
     data.flags[FLAT_CHECK_HELPER]={...data.flags[FLAT_CHECK_HELPER],flatchecks:clone(flatCheck.flatchecks),revealed:true};data.flags[ID].dualStrikeFlatCheckId=flatCheck.messageId;
-    const privacy=restrictNativePrivacy({blind:data.blind===true,whisper:[...data.whisper??[]]},flatCheck.privacy,game.user.id);data.blind=privacy.blind;data.whisper=privacy.whisper;data.flags.pf2e.context.messageMode=privacy.messageMode;
    }
    created=await Message().create(data);guard();
   }});
@@ -263,8 +270,16 @@ export function createNativeOwnerOperations({game,fromUuid=globalThis.fromUuid,s
   const task=(async()=>{
    const save=(status,result)=>message.update({[`flags.${ID}.nativeOwnerOperations.${operation.nonce}`]:{...operations(message)[operation.nonce],status,...result?{result}:{} }});
    await save('started');guard();
-   try{const result=await executeNative({message,operation,actor,guard,request});guard();await save('done',result);return result;}
-   catch(error){await save('uncertain').catch(()=>{});throw error;}
+   try{
+    const result=await executeNative({message,operation,actor,guard,request});guard();
+    const stored=request.type==='attack'&&request.automaticFlatChecks&&['rolled','flat-check-failed','flat-check-review'].includes(result.status)
+     ?{status:'resolved',messageId:result.messageId}:result;
+    await save('done',stored);return stored;
+   }
+   catch(error){
+    const reason=error.code==='DUAL_STRIKE_PREFLIGHT_AUDIENCE'?{reason:'preflight-audience'}:undefined;
+    await save('uncertain',reason).catch(()=>{});throw error;
+   }
   })();pending.set(key,task);task.finally(()=>{if(pending.get(key)===task)pending.delete(key);}).catch(()=>{});return task;
  }
  async function commitOperation(payload,requester){
@@ -293,7 +308,7 @@ export function createNativeOwnerOperations({game,fromUuid=globalThis.fromUuid,s
    if(game.messages.get(message.id)!==message||author(message)!==user.id||target&&target.actor?.uuid!==request.targetActorUuid)throw Error('本次原生操作来源或目标已改变；不能重复执行。');
    // A completed saved operation remains valid after its owner goes offline.
    // An unresolved request must release the GM queue when that owner leaves.
-   if(operations(message)[nonce]?.status!=='done'&&(user.active===false||!actor.testUserPermission(user,'OWNER')))throw Error('原操作者已离线或失去角色权限；本次结果尚未确认，请GM查看原卡，不能重复执行。');
+   if(operations(message)[nonce]?.status!=='done'&&(user.active===false||!actor.testUserPermission(user,'OWNER')))throw new UserFacingError('使用者已离线或失去角色权限；本次结果尚未确认，请 GM 看一下卡上的结果，不能重复执行。');
   }});
   authority(game.user);
   let saved=operations(message)[nonce];
@@ -301,6 +316,18 @@ export function createNativeOwnerOperations({game,fromUuid=globalThis.fromUuid,s
   if(saved?.status==='done'){
    if(response&&JSON.stringify(response)!==JSON.stringify(saved.result))throw Error('原生执行回复与原卡记录不符。');
    const result=clone(saved.result);
+   // The public activity carries the same terminal marker for a failed flat
+   // check and a completed Strike. The GM validates the actual source below.
+   if(result.status==='resolved'){
+    if(request.type!=='attack'||automaticFlatCheckIndex(scope,request,message.id)===null)throw Error('原生操作的回执类型不符。');
+    const check=await waitFor(()=>game.messages.get(result.messageId));
+    const flat=check.flags?.[ID]?.dualStrikeFlatCheck;
+    if(flat?.status==='review'){
+     verifyDualStrikeFlatCheck({game,receipt:check,message,operation:saved,actor,request,status:'review'});
+     throw new UserFacingError('本次活动待 GM 确认。请 GM 从聊天栏里的私密平检卡手动接手。');
+    }
+    result.status=flat?'flat-check-failed':'rolled';
+   }
    if(result.status==='flat-check-failed'){
     if(request.automaticFlatChecks!==true||automaticFlatCheckIndex(scope,request,message.id)===null)throw Error('本次原生操作不接受平检失败回执。');
     const receipt=await waitFor(()=>game.messages.get(result.messageId));

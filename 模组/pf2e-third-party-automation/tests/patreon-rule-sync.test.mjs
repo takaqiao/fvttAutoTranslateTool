@@ -41,8 +41,10 @@ function fixture({world='bob-2',patreon=true}={}){
  const game={world:{id:world},system:{id:'pf2e'},user:{id:'gm'},users:{activeGM:{id:'gm'}},modules:new Map([['patreon-v3',{active:patreon}]]),
   settings:{get:(module,key)=>data.get(`${module}.${key}`),set:async(module,key,value)=>{const id=`${module}.${key}`,existed=data.has(id);data.set(id,structuredClone(value));writes.push(id);emit(existed?'updateSetting':'createSetting',{key:id,value});return value;}}};
  const warnings=[],errors=[],runs=[];
- const onRulesChanged=Function('game','ui',`${mainLine(line=>line.trimStart().startsWith('const onRulesChanged='),'onRulesChanged')}\nreturn onRulesChanged;`)(game,{notifications:{warn:message=>warnings.push(message)}});
- const reconcile=createConfigurationMaintenance({game,onRulesChanged,repairs:[buildPartyPatreonRepairs,buildKnowledgePatreonRepairs,rules=>buildBob2SwashbucklerPatreonRepairs(rules,{game})]});
+ const callback=main.match(/^const onRulesChanged=[\s\S]*?\n};/m)?.[0];
+ assert.ok(callback,'Patreon settings reload notification');
+ const onRulesChanged=Function('game','ui',`${callback}\nreturn onRulesChanged;`)(game,{notifications:{warn:message=>warnings.push(message)}});
+ const reconcile=createConfigurationMaintenance({game,onRulesChanged,repairs:[buildPartyPatreonRepairs,buildKnowledgePatreonRepairs,(rules,{manual})=>buildBob2SwashbucklerPatreonRepairs(rules,{game,includeParry:manual})]});
  const install=Function('Hooks','report',`let configuration;${mainLine(line=>line.includes("'patreon-v3.ruleVersion3'"),'Patreon rule-sync hook')}\nreturn value=>{configuration=value};`);
  install(Hooks,error=>errors.push(error))(()=>{const run=reconcile();runs.push(run);return run;});
  const settle=async()=>{let seen;do{seen=runs.length;await Promise.allSettled(runs);}while(seen!==runs.length);};
@@ -52,6 +54,22 @@ const knowledgeExclusion={not:{and:['origin:item:sourceId:Compendium.pf2e.action
 const devise=rules=>rules.PyqEyRJewo3W4z0w.handlerRules[0].predicate.some(p=>JSON.stringify(p)===JSON.stringify(knowledgeExclusion));
 const flyingBlade=(rules,index)=>JSON.stringify(rules.wmvqDMawtx5dcYHd.handlerRules[index].predicate).includes('feat:flying-blade');
 const count=(list,value)=>list.filter(entry=>entry===value).length;
+
+test('the GM can adopt an old fixed Parry mapping from the panel while automatic maintenance leaves it alone',async()=>{
+ const f=fixture(),group='WJjRqP7GYCWlSnXw',stock=config212.groups.find(entry=>entry.uuid===group);
+ f.data.get('patreon-v3.rulesV3')[group]=structuredClone(stock);
+ const original=structuredClone(stock.baseRules);
+ assert.equal(original.length,1);
+ await f.reconcile();
+ await f.settle();
+ assert.deepEqual(f.data.get('patreon-v3.rulesV3')[group].baseRules,original);
+ const preview=f.reconcile.inspect().pending,row=preview.find(change=>change.path===group+'.baseRules');
+ assert.ok(row);
+ await f.reconcile.apply(row.rule,{expected:preview});
+ await f.settle();
+ assert.deepEqual(f.data.get('patreon-v3.rulesV3')[group].baseRules,[]);
+ assert.equal(f.reconcile.inspect().pending.some(change=>change.path===row.path),false);
+});
 
 test('Patreon 212 sync overwrites the repaired force groups; its setting writes run the repairs again',async()=>{
  const f=fixture();

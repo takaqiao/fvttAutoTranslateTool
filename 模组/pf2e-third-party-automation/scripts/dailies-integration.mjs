@@ -1,4 +1,5 @@
-import { MODULE_ID, SOURCES, findFeature, hasSource, buildLegendEffect, buildAttunementEffect } from "./rules.mjs";
+import { MODULE_ID, SOURCES, ATTUNEMENT_EFFECT_SOURCE, findFeature, hasSource, buildLegendEffect, buildAttunementEffect } from "./rules.mjs";
+import {UserFacingError} from './errors.mjs';
 
 const DAILIES = "pf2e-dailies";
 const registeredApis = new WeakSet();
@@ -31,9 +32,25 @@ export function isDailyLegendItem(item) {
 
 const existingEffects = (actor, kind) => values(actor).filter(item => item.type === "effect" && item.flags?.[MODULE_ID]?.kind === kind);
 
+export function preparedEffects(actor, kind) {
+  const owned = existingEffects(actor, kind);
+  if (kind !== "attunement") return owned;
+  const published = values(actor).filter(item => item.type === "effect" && hasSource(item, ATTUNEMENT_EFFECT_SOURCE) && !owned.includes(item));
+  if (published.length > 1) throw new UserFacingError("角色有多个天夏＋能量调谐效果，请只保留当天使用的那个。");
+  return [...published, ...owned];
+}
+
+export async function clearUnregisteredPreparations(game, actor) {
+  const dailiesActive = game.modules?.get(DAILIES)?.active === true;
+  if (dailiesActive && registeredApis.has(game.dailies?.api)) return;
+  const ids = ["legend", "attunement"].flatMap(kind => existingEffects(actor, kind))
+    .filter(item => !dailiesActive || item.flags?.[DAILIES]?.temporary !== true).map(itemId);
+  if (ids.length) await actor.deleteEmbeddedDocuments("Item", ids);
+}
+
 /** Queue through Dailies' batch helpers; never race its final actor update with a socket write. */
 function stageEffect(options, kind, source) {
-  const existing = existingEffects(options.actor, kind);
+  const existing = source ? preparedEffects(options.actor, kind) : existingEffects(options.actor, kind);
   if (!source) {
     for (const item of existing) options.deleteItem(item);
     return;
@@ -62,7 +79,13 @@ function rest(kind, { actor, removeItem }) {
 }
 
 function requireFeature(actor, key) {
-  if (!ownsFeature(actor, key)) throw new Error("角色没有可用的对应专长。");
+  if (!ownsFeature(actor, key)) throw new UserFacingError("角色没有可用的对应专长。");
+}
+
+export async function prepareAttunementEffect(actor, trait, fromUuid = globalThis.fromUuid) {
+  const published = await fromUuid?.(ATTUNEMENT_EFFECT_SOURCE);
+  const spells = values(actor).filter(item => item.type === "spell" && hasSource(item, SOURCES.swordQiSpell));
+  return buildAttunementEffect(trait, spells.map(itemId), published);
 }
 
 export function createThirdPartyDailies() {
@@ -85,10 +108,10 @@ export function createThirdPartyDailies() {
         const { actor, rows, messages } = options;
         requireFeature(actor, "legend");
         const selected = [rows.item1, rows.item2].filter(value => value !== "" && value != null);
-        if (selected.some(id => typeof id !== "string")) throw new Error("请选择有效的魔法物品。");
-        if (new Set(selected).size !== selected.length) throw new Error("两次选择不能重复同一件物品。");
+        if (selected.some(id => typeof id !== "string")) throw new UserFacingError("请选择有效的魔法物品。");
+        if (new Set(selected).size !== selected.length) throw new UserFacingError("两次选择不能重复同一件物品。");
         const items = selected.map(id => values(actor).find(item => itemId(item) === id));
-        if (items.some(item => !isDailyLegendItem(item))) throw new Error("所选物品已不可用，或不含可调整的固定启动DC。");
+        if (items.some(item => !isDailyLegendItem(item))) throw new UserFacingError("所选物品已不可用，或不含可调整的固定启动DC。");
         // Validate before any queued delete/update so a stale UI cannot erase a valid preparation.
         const source = selected.length ? buildLegendEffect(selected) : null;
         stageEffect(options, "legend", source);
@@ -105,13 +128,14 @@ export function createThirdPartyDailies() {
         type: "select", slug: "trait", label: "调谐特征", save: true,
         options: ENERGY_OPTIONS.map(([value, label]) => ({ value, label })),
       }],
-      process: options => {
+      process: async options => {
         const { actor, rows, messages } = options;
         requireFeature(actor, "attunement");
-        const spells = values(actor).filter(item => item.type === "spell" && hasSource(item, SOURCES.swordQiSpell));
-        const source = buildAttunementEffect(rows.trait, spells.map(itemId));
+        const source = await prepareAttunementEffect(actor, rows.trait);
+        requireFeature(actor, "attunement");
         stageEffect(options, "attunement", source);
-        messages.add("third-party", { label: "能量调谐", selected: ENERGY_OPTIONS.find(([value]) => value === rows.trait)[1] });
+        const label = ENERGY_OPTIONS.find(([value]) => value === rows.trait)[1];
+        messages.add("third-party", { label: "能量调谐", selected: `${label}，本次覆盖 ${source.flags[MODULE_ID].spellIds.length} 道剑气波；之后取得的法术需重新准备。` });
       },
       rest: options => rest("attunement", options),
     },

@@ -2,6 +2,7 @@ import {MODULE_ID} from './rules.mjs';
 import {SerialActions} from './runtime.mjs';
 import {isActiveGM} from './native-context.mjs';
 import {deflectionBroken} from './transcendent-deflection-rules.mjs';
+import {UserFacingError,failedReply,replyError} from './errors.mjs';
 const own=m=>m?.flags?.[MODULE_ID]??{},author=m=>m?.author?.id??m?.user?.id??m?.user,values=c=>Array.from(c?.values?.()??c??[]);
 const random=()=>globalThis.foundry?.utils?.randomID?.(24)??crypto.randomUUID();
 // Foundry HTMLField is sanitized on the server after client preCreate: our
@@ -12,33 +13,7 @@ const repairFlavor=flavor=>(flavor??'').replace(/<button\b[^>]*\bdata-repair=["'
 const evidence=card=>JSON.stringify({actor:card.actor?.uuid,author:author(card),speaker:card.speaker,flavor:repairFlavor(card.flavor),context:card.flags?.pf2e?.context,rolls:card.rolls?.map(r=>r.toJSON())});
 const hash=async value=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value))),n=>n.toString(16).padStart(2,'0')).join('');
 const attr=(tag,name)=>new RegExp(`\\b${name}=["']([^"']*)["']`).exec(tag)?.[1];
-const escape=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const physical=item=>item?.isOfType?.('physical')===true;
-// SelectItemDialog is not exported by PF2e 8.5. Preserve its ordinary item
-// choice, including owned physical-item drops, before the untouched Repair.
-async function selectRepairItem({items,fromUuid}){
- const choices=new Map(items.map(i=>[i.uuid,i]));let selected=items[0]??null,dropTask;
- const result=await globalThis.foundry.applications.api.DialogV2.wait({
-  window:{title:'修理：选择物品'},content:`<label>修理物品<select name="repair-item">${items.map(i=>`<option value="${escape(i.uuid)}">${escape(i.actor?.name??'')}：${escape(i.name)}</option>`).join('')}</select></label><p data-repair-drop>也可以将拥有权限的实体物品拖到此处。</p>`,
-  buttons:[{action:'repair',label:'修理',callback:async()=>{await dropTask;return selected}},{action:'cancel',label:'取消',callback:()=>null}],rejectClose:false,
-  render:(_event,dialog)=>{
-   const element=dialog.element,select=element.querySelector('[name="repair-item"]');
-   select?.addEventListener('change',()=>{selected=choices.get(select.value)??null});
-   element.addEventListener('dragover',event=>event.preventDefault());
-   element.addEventListener('drop',event=>{
-    event.preventDefault();selected=null;dropTask=(async()=>{
-     let data;try{data=JSON.parse(event.dataTransfer?.getData('text/plain')??'')}catch{return}
-     const item=data?.type==='Item'&&typeof data.uuid==='string'?await fromUuid(data.uuid):null;
-     if(!physical(item)||!item.isEmbedded||!item.isOwner)return;
-     choices.set(item.uuid,item);selected=item;
-     if(select){if(!Array.from(select.options).some(o=>o.value===item.uuid)){const option=select.ownerDocument.createElement('option');option.value=item.uuid;option.textContent=`${item.actor?.name??''}：${item.name}`;select.append(option)}select.value=item.uuid;}
-    })();dropTask.catch(()=>{});
-   });
-  },
- });
- // DialogV2 substitutes the button action when its callback returns null.
- return result&&typeof result==='object'?result:null;
-}
+
 function repairTarget(message){
  const html=message.flavor??'',cards=[...html.matchAll(/<div\b[^>]*\bdata-item-uuid=["'][^"']+["'][^>]*>/g)];
  if(cards.length!==1||!/(?:^|\s)pf2e(?:\s|$)/.test(attr(cards[0][0],'class')??'')||!/(?:^|\s)chat-card(?:\s|$)/.test(attr(cards[0][0],'class')??''))return null;
@@ -50,10 +25,10 @@ function nativeCheck(card){const c=card?.flags?.pf2e?.context,r=card?.rolls?.[0]
 
 /** Reuse the ordinary PF2e Repair macro and its final evaluated card. The source
  * scope is captured before native use; success is never inferred from HP/grip.
- * Native Repair's exact restore amount replaces its manual restore button for
- * this marked broken item. Other Repair cards keep the native behavior. */
-export function createDeflectionRepair({game,fromUuid=globalThis.fromUuid,onError=console.error,selectItem=selectRepairItem}={}){
- const scopes=new Map(),queue=new SerialActions();let installation,socket,selecting=false;
+ * Only weapons without native HP use a successful Repair to clear the marker.
+ * Other cards retain their native restore button and amount. */
+export function createDeflectionRepair({game,fromUuid=globalThis.fromUuid,onError=console.error}={}){
+ const scopes=new Map(),queue=new SerialActions();let installation,socket;
  const gm=()=>{if(!isActiveGM(game))throw Error('修理主GM已经改变。')};
  const owner=(actor,user)=>!!user&&actor?.testUserPermission?.(user,'OWNER');
  const report=e=>{try{onError(e)}catch{/* Never repeat a paid Repair because error reporting failed. */}};
@@ -63,22 +38,15 @@ export function createDeflectionRepair({game,fromUuid=globalThis.fromUuid,onErro
   const s=matches[0];return {id:s.id,itemUuid:s.itemUuid,actorUuid:s.actorUuid,brokenNonce:s.brokenNonce,userId:s.userId,cardId:s.cardId,rank:s.rank,evidence:await hash(s.evidence)};
  }
  async function nativeUse(native,self,params={}){
-  let item=params.item??(params.uuid?await fromUuid(params.uuid):null);
+  if(!params.item&&!params.uuid)return native.call(self,params);
+  const item=params.item??await fromUuid(params.uuid),broken=deflectionBroken(item);
+  // Native Repair owns HP restoration on physical weapons. Only a zero-HP
+  // weapon needs the scoped success card to clear its virtual broken marker.
+  if(!broken||item?.system?.hp?.max!==0)return native.call(self,params);
   const actors=params.actors?(Array.isArray(params.actors)?params.actors:[params.actors]):[...new Set(values(globalThis.canvas?.tokens?.controlled??game.user.getActiveTokens?.()).map(t=>t.actor).filter(Boolean))];
   if(!actors.length&&game.user.character)actors.push(game.user.character);
-  if(!item&&!params.uuid){
-   const accessible=[...new Set([...actors,...values(game.actors)])].filter(a=>owner(a,game.user)),items=accessible.flatMap(a=>values(a.items));
-   if(!items.some(deflectionBroken))return native.call(self,params);
-   if(selecting)throw Error('修理物品选择尚未结束，不会重复开始修理。');
-   const userId=game.user.id;selecting=true;
-   try{item=await selectItem({actors,items:items.filter(i=>physical(i)),fromUuid})}finally{selecting=false}
-   if(!item)return null;
-   if(game.user.id!==userId||item.actor?.items?.get(item.id)!==item||await fromUuid(item.uuid)!==item||!owner(item.actor,game.user))throw Error('选择的修理物品或权限已经改变。');
-   params={...params,item,actors};
-  }
-  const broken=deflectionBroken(item);if(!broken)return native.call(self,params);
-  if(!actors.length||actors.some(a=>!owner(a,game.user)))throw Error('需要实际修理角色的所有者。');
-  if(actors.some(a=>[...scopes.values()].some(s=>s.actorUuid===a.uuid&&!s.cardId)))throw Error('该角色的原生修理尚未返回结果，不会重复掷骰。');
+  if(!actors.length||actors.some(a=>!owner(a,game.user)))throw new UserFacingError('需要实际修理角色的所有者。');
+  if(actors.some(a=>[...scopes.values()].some(s=>s.actorUuid===a.uuid&&!s.cardId)))throw new UserFacingError('该角色的修理尚未返回结果，不会重复掷骰。');
   for(const actor of actors){const id=random(),scope={id,actorUuid:actor.uuid,itemUuid:item.uuid,brokenNonce:broken.nonce,userId:game.user.id,rank:actor.skills?.crafting?.rank??0};scope.timer=setTimeout(()=>scopes.delete(id),600000);scope.timer.unref?.();scopes.set(id,scope);}
   return native.call(self,{...params,item,actors});
  }
@@ -101,7 +69,7 @@ export function createDeflectionRepair({game,fromUuid=globalThis.fromUuid,onErro
    const actor=await fromUuid(input.actorUuid),weapon=await fromUuid(input.itemUuid);gm();
    if(!owner(actor,user)||card.actor?.uuid!==actor.uuid||card.speaker?.actor!==actor.id||weapon?.type!=='weapon')throw Error('修理卡来源或角色权限不符。');
    const previous=own(card).deflectionRepair;
-   if(previous){if(previous.id!==input.id||previous.cardId!==card.id||previous.itemUuid!==weapon.uuid||previous.brokenNonce!==input.brokenNonce)throw Error('修理回执已改变。');if(previous.state==='done')return previous.result;throw Error('本次修理结果不确定，不会重复恢复武器。');}
+   if(previous){if(previous.id!==input.id||previous.cardId!==card.id||previous.itemUuid!==weapon.uuid||previous.brokenNonce!==input.brokenNonce)throw Error('修理回执已改变。');if(previous.state==='done')return previous.result;throw new UserFacingError('本次修理结果不确定，不会重复恢复武器。');}
    let source;if(user.id===game.user.id)source=await scopeProof(card.id,user);else{const result=await socket?.executeAsUser('deflection-repair:scope',user.id,{cardId:card.id});gm();if(result?.ok)source=result.value;}
    if(!source||source.id!==input.id||source.itemUuid!==weapon.uuid||source.actorUuid!==actor.uuid||source.brokenNonce!==input.brokenNonce||source.userId!==user.id||source.rank!==input.rank)throw Error('修理卡没有确切的本次原生调用证明。');
    const captured=evidence(card);if(source.evidence!==await hash(captured)||captured!==evidence(card))throw Error('原生修理最终结果已经改变。');gm();
@@ -113,24 +81,38 @@ export function createDeflectionRepair({game,fromUuid=globalThis.fromUuid,onErro
    if(deflectionBroken(weapon)?.nonce!==input.brokenNonce)return finish('superseded');
    await card.update({[`flags.${MODULE_ID}.deflectionRepair`]:{...base,state:'applying'}});gm();
    if(deflectionBroken(weapon)?.nonce!==input.brokenNonce)return finish('superseded');
-   const hp=weapon.system.hp,after=hp.max>0?Math.min(hp.max,hp.value+target.amount):hp.value,cleared=hp.max===0||after>Math.floor(hp.max/2);
-   await weapon.update({'system.hp.value':after,...(cleared?{[`flags.${MODULE_ID}.transcendentDeflection.broken`]:null}:{})});gm();
-   return finish(cleared?'repaired':'still-broken');
+   if(weapon.system.hp.max!==0)return finish('superseded');
+   await weapon.update({[`flags.${MODULE_ID}.transcendentDeflection.broken`]:null});gm();
+   return finish('repaired');
   });
  }
  async function created(card,_options,userId){
   const input=own(card).deflectionRepairInput;if(!input||userId!==game.user.id||author(card)!==userId)return;
   const scope=scopes.get(input.id);if(!scope||!scope.draft||scope.cardId&&scope.cardId!==card.id||scope.actorUuid!==input.actorUuid||scope.itemUuid!==input.itemUuid||scope.brokenNonce!==input.brokenNonce||scope.userId!==userId)return;
   scope.cardId=card.id;delete scope.draft;
-  try{if(isActiveGM(game))return await processCard(card,game.user);const result=await socket?.executeAsUser('deflection-repair:process',game.users.activeGM?.id,{cardId:card.id});if(!result?.ok)throw Error(result?.error??'原生修理回执未能结算。');return result.value}catch(error){report(error)}
+  try{if(isActiveGM(game))return await processCard(card,game.user);const result=await socket?.executeAsUser('deflection-repair:process',game.users.activeGM?.id,{cardId:card.id});if(!result?.ok)throw replyError(result,'原生修理回执未能结算。');return result.value}catch(error){report(error)}
  }
  function register({Hooks,socket:api}={}){
   if(installation)return unregister;socket=api;const actions=game.pf2e.actions,native=actions.repair;
   if(typeof native!=='function')throw Error('缺少原生Repair入口。');
   const wrapped=function(params){return nativeUse(native,this,params)};actions.repair=wrapped;
   const ids=[['preCreateChatMessage',Hooks.on('preCreateChatMessage',preCreate)],['createChatMessage',Hooks.on('createChatMessage',created)],['renderChatMessageHTML',Hooks.on('renderChatMessageHTML',(card,html)=>{if(own(card).deflectionRepairInput||own(card).deflectionRepair?.state)for(const b of (html?.[0]??html)?.querySelectorAll?.('[data-repair="restore"]')??[]){b.hidden=true;b.disabled=true;b.removeAttribute?.('data-action');b.addEventListener?.('click',event=>{event.preventDefault();event.stopImmediatePropagation()},true)}})]];
-  socket?.register('deflection-repair:scope',async function(payload){try{if(this.socketdata.userId!==game.users.activeGM?.id)throw Error('只有当前主GM可验证修理来源。');return {ok:true,value:await scopeProof(payload?.cardId,game.user)}}catch(error){return {ok:false,error:error.message}}});
-  socket?.register('deflection-repair:process',async function(payload){try{return {ok:true,value:await processCard(game.messages.get(payload?.cardId),game.users.get(this.socketdata.userId))}}catch(error){return {ok:false,error:error.message}}});
+  socket?.register('deflection-repair:scope',async function(payload){try{if(this.socketdata.userId!==game.users.activeGM?.id)throw Error('只有当前主GM可验证修理来源。');return {ok:true,value:await scopeProof(payload?.cardId,game.user)}}catch(error){return failedReply(error)}});
+  socket?.register('deflection-repair:process',async function(payload){try{return {ok:true,value:await processCard(game.messages.get(payload?.cardId),game.users.get(this.socketdata.userId))}}catch(error){return failedReply(error)}});
+  ids.push(['preUpdateItem',Hooks.on('preUpdateItem',(item,changes)=>{
+   const broken=deflectionBroken(item),hp=item.system?.hp;
+   const restored=changes['system.hp.value']??changes.system?.hp?.value;
+   if(!broken||!hp?.max||!Number.isFinite(restored)||restored<=hp.value||restored<=Math.floor(hp.max/2))return;
+   if(Object.hasOwn(changes,'system.hp.value'))changes[`flags.${MODULE_ID}.transcendentDeflection.broken`]=null;
+   else {changes.flags??={};(changes.flags[MODULE_ID]??={}).transcendentDeflection={...changes.flags[MODULE_ID].transcendentDeflection,broken:null};}
+  })]);
+  for(const hook of ['renderItemSheetPF2e','renderItemSheetV2'])ids.push([hook,Hooks.on(hook,(app,html)=>{
+   const item=app.item??app.document,root=html?.[0]??html;
+   if(!deflectionBroken(item)||!item.isOwner||root?.querySelector?.('[data-deflection-repair]'))return;
+   const host=root?.querySelector?.('.window-content');if(!host)return;
+   const button=host.ownerDocument.createElement('button');button.type='button';button.dataset.deflectionRepair='';button.textContent='修理这把破损的武器';
+   button.addEventListener('click',()=>actions.repair({item}).catch(report));host.append(button);
+  })]);
   installation={actions,native,wrapped,Hooks,ids};return unregister;
  }
  function unregister(){if(installation){const {actions,native,wrapped,Hooks,ids}=installation;if(actions.repair===wrapped)actions.repair=native;for(const[name,id]of ids)Hooks.off(name,id)}installation=null;for(const scope of scopes.values())clearTimeout(scope.timer);scopes.clear()}

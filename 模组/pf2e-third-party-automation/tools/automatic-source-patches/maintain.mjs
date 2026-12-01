@@ -9,10 +9,14 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const run = promisify(execFile);
 const targets = {
  pf2e: {file: 'Data/systems/pf2e/pf2e.mjs', manifest: 'Data/systems/pf2e/system.json', id: 'pf2e'},
- toolbelt: {file: 'Data/modules/pf2e-toolbelt/scripts/main.js', manifest: 'Data/modules/pf2e-toolbelt/module.json', id: 'pf2e-toolbelt'},
- patreon: {file: 'Data/modules/patreon-v3/src/index.js', manifest: 'Data/modules/patreon-v3/module.json', id: 'patreon-v3'}
+ toolbelt: {file: 'Data/modules/pf2e-toolbelt/scripts/main.js', manifest: 'Data/modules/pf2e-toolbelt/module.json', id: 'pf2e-toolbelt'}
 };
-export const groups = {native: ['pf2e', 'toolbelt'], patreon: ['patreon']};
+// The exported groups also describe schema-1 journals and older offline callers.
+export const groups = {native: ['pf2e', 'toolbelt']};
+const activeRoles = {native: ['pf2e']};
+const capabilities = {
+ native: {id: 'native-damage-iwr', handoff: '按原伤害卡结算。需要读取抗免和硬度后的数值或在扣血前防伤的能力，由 GM 核对角色和盾牌的实际损伤。'}
+};
 const sameIdentity = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
 
 async function readRegular(filename, io) {
@@ -138,19 +142,13 @@ export async function buildGroup(group, snapshots, builders) {
  if (group === 'native') {
   const bridge = await builders.buildNativeBridge({source: bytes('pf2e'), version: version('pf2e')});
   assert(Buffer.isBuffer(bridge.buffer), 'PF2e builder did not return source bytes');
-  // Toolbelt is no longer patched. It stays a member of the group so that a
-  // pending record from an earlier release still recovers, and every member
-  // needs an output, so its bytes go back exactly as they were read.
-  return {pf2e: bridge.buffer, toolbelt: bytes('toolbelt')};
+  return snapshots.toolbelt ? {pf2e: bridge.buffer, toolbelt: bytes('toolbelt')} : {pf2e: bridge.buffer};
  }
- const paid = await builders.buildPatreonSource({source: bytes('patreon'), version: version('patreon'), pf2eVersion: snapshots.pf2eVersion});
- assert(Buffer.isBuffer(paid.buffer), 'Patreon builder did not return source bytes');
- return {patreon: paid.buffer};
+ throw Error(`Unknown source patch group: ${group}`);
 }
-async function defaultBuilders() {
- const [native, patreon] = await Promise.all([import('./native.mjs'), import('./patreon.mjs')]);
- return {buildNativeBridge: native.buildNativeBridge, buildPatreonSource: patreon.buildPatreonSource};
-}
+const defaultBuilders = {
+ async buildNativeBridge(options) { return (await import('./native.mjs')).buildNativeBridge(options); }
+};
 
 export async function maintainSourcePatches({dataPath, assertIdle, builders, io = fs, syntaxCheck = checkSyntax, report = value => console.log(JSON.stringify(value))} = {}) {
  assert(typeof assertIdle === 'function', 'An idle service guard is required');
@@ -158,12 +156,13 @@ export async function maintainSourcePatches({dataPath, assertIdle, builders, io 
  assert.equal(await io.realpath(dataPath), dataPath, 'dataPath must be canonical');
  const idle = async () => { const result = await assertIdle(); assert(result?.idle === true, 'Source maintenance requires an idle server'); return result; };
  await idle();
- builders ??= await defaultBuilders();
+ builders ??= defaultBuilders;
  const directory = path.join(dataPath, 'Backups/pf2e-third-party-patches'), results = [];
- for (const [group, roles] of Object.entries(groups)) {
+ for (const [group, roles] of Object.entries(activeRoles)) {
   let result, journalWritten = false, candidates = [];
   try {
-   await recoverPending({group, dataPath, directory, io, idle});
+   try { await recoverPending({group, dataPath, directory, io, idle}); }
+   catch (error) { throw new Error(`${group}.pending.json recovery: ${error.message}`, {cause: error}); }
    const snapshots = {};
    for (const role of roles) {
     const source = await readRegular(path.join(dataPath, targets[role].file), io);
@@ -171,11 +170,6 @@ export async function maintainSourcePatches({dataPath, assertIdle, builders, io 
     const module = JSON.parse(manifest.bytes);
     assert.equal(module.id, targets[role].id, `Unexpected installed package: ${role}`);
     snapshots[role] = {source, manifest, version: String(module.version ?? '')};
-   }
-   if (group === 'patreon') {
-    const manifest = await readRegular(path.join(dataPath, targets.pf2e.manifest), io);
-    const system = JSON.parse(manifest.bytes); assert.equal(system.id, 'pf2e');
-    snapshots.pf2eVersion = String(system.version ?? ''); snapshots.systemManifest = manifest;
    }
    let outputs;
    try { outputs = await buildGroup(group, snapshots, builders); }
@@ -194,7 +188,6 @@ export async function maintainSourcePatches({dataPath, assertIdle, builders, io 
     }
     await idle();
     for (const role of roles) { await unchanged(snapshots[role].source, io); await unchanged(snapshots[role].manifest, io); }
-    if (snapshots.systemManifest) await unchanged(snapshots.systemManifest, io);
     const entries = changed.map(role => ({role, before: snapshots[role].source.sha256, after: digest(outputs[role]), mode: snapshots[role].source.stat.mode & 0o777}));
     await publishExclusive(path.join(directory, `${group}.pending.json`), Buffer.from(JSON.stringify({schema: 1, group, entries})), 0o600, io);
     journalWritten = true;
@@ -211,11 +204,18 @@ export async function maintainSourcePatches({dataPath, assertIdle, builders, io 
     try { await recoverPending({group, dataPath, directory, io, idle}); }
     catch (recovery) { recoveryError = String(recovery.message ?? recovery); }
    }
-   result = {group, status: error.sourceSeamMismatch ? 'needs-adaptation' : error.code === 'ENOENT' && !journalWritten ? 'unavailable' : 'failed', files: roles.map(role => targets[role].file), reason: String(error.message ?? error), ...(recoveryError ? {recoveryError} : {})};
+   const unavailable=['ENOENT','ERR_MODULE_NOT_FOUND'].includes(error.code)&&!journalWritten;
+   result = {group, status: unavailable ? 'unavailable' : error.sourceSeamMismatch ? 'needs-adaptation' : 'failed', files: roles.map(role => targets[role].file), reason: String(error.message ?? error), ...(recoveryError ? {recoveryError} : {})};
   } finally {
    for (const {temp} of candidates) { try { await io.rm(temp, {force: true}); } catch {} }
   }
   results.push(result); report({component: 'pf2e-third-party-source-patches', ...result});
  }
- return {groups: results};
+ const observations = results.map(({group,status,reason}) => {
+  const {id,handoff} = capabilities[group];
+  const verified = status === 'patched' || status === 'unchanged';
+  return {id, file: targets[groups[group][0]].file, status: verified ? 'source-verified' : 'manual', ...(verified ? {} : {reason,handoff})};
+ });
+ report({component: 'pf2e-third-party-source-capabilities', capabilities: observations});
+ return {groups: results, capabilities: observations};
 }

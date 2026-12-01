@@ -43,7 +43,7 @@ test('activation buttons show what blocks them and why',()=>{
  assert.deepEqual(operationStatus(fan,'release',{now:0,leaves:3}),{label:'灵魂连携 ◆◆ · 金叶 3/3'});
  assert.deepEqual(operationStatus(withState(fan,{lastUse:{release:1000}}),'release',{now:2200,leaves:3}),{label:'灵魂连携 ◆◆ · 冷却 40 分钟',reason:'灵魂连携每小时只能使用一次。'});
  assert.deepEqual(operationStatus(withState(scarf,{spent:true}),'scarf',{now:0}),{label:'启动围巾 ◆ · 今日已用',reason:'今日已经启动；完成每日休息后恢复。'});
- assert.deepEqual(operationStatus(withState(scarf,{use:{status:'pending'}}),'scarf',{now:0}),{label:'启动围巾 ◆ · 待核对',reason:'上次启动尚待核对，请联系GM。'});
+ assert.deepEqual(operationStatus(withState(scarf,{use:{status:'pending'}}),'scarf',{now:0}),{label:'启动围巾 ◆ · 待 GM 确认',reason:'上次启动待 GM 确认，请联系 GM。'});
  assert.deepEqual(operationStatus({...scarf,system:{equipped:{carryType:'worn',invested:false}}},'scarf',{now:0}),{label:'启动围巾 ◆',reason:'请先佩戴并投资该物品。'});
  assert.deepEqual(operationStatus({...branch,system:{equipped:{carryType:'worn',handsHeld:0}}},'tree',{now:0}),{label:'余烬重生 ◆◆◆',reason:'请先持用该武器。'});
  assert.deepEqual(operationStatus(branch,'shift',{now:0,tree:true}),{label:'变型 ◆',reason:'请先将大杉枝恢复为武器。'});
@@ -96,7 +96,7 @@ test('hourly release and daily preparation have different recovery boundaries',(
  assert.doesNotThrow(()=>assertAvailable({spent:false},'storm',0));
 });
 test('uncertain previous side effects prevent a second activation',()=>{
- assert.throws(()=>assertAvailable({use:{status:'pending'}},'scarf',0),/核对/);
+ assert.throws(()=>assertAvailable({use:{status:'pending'}},'scarf',0),/待 GM 确认/);
  assert.doesNotThrow(()=>assertAvailable({use:{status:'done'},spent:false},'scarf',0));
 });
 
@@ -142,7 +142,7 @@ test('partial placement and unrelated cards cannot complete an uncertain activat
 });
 
 test('internal errors are kept out of player notices',()=>{
- assert.equal(playerError(Error('Item validation: source UUID and module path')), '启动未完成，请联系GM核对。');
+ assert.equal(playerError(Error('Item validation: source UUID and module path')), '启动未完成，请联系 GM。');
 });
 
 test('manual scarf effects include carried and stowed weapons while excluding dropped and wrong-rune weapons',()=>{

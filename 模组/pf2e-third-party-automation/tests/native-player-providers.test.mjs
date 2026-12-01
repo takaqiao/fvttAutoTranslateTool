@@ -37,12 +37,12 @@ test('Pointed Question routes its native check with the original source and targ
  const f=fixture();f.actor.update=async()=>{};f.message.flags.pf2e={context:{target:{token:f.target.uuid}}};let calls=0;
  const item={id:'pointed',uuid:'Actor.hero.Item.pointed',type:'action',actor:f.actor,sourceId:REACTION_CHECK_SOURCES.pointed};
  const provider=createReactionChecks({game:f.game,fromUuid:async uuid=>uuid===f.target.uuid?f.target:null,runNative:async(ctx,request)=>{calls++;assert.equal(ctx.user,f.player);assert.equal(request.statistic,'diplomacy');assert.equal(request.targetUuid,f.target.uuid);assert.equal(request.tokenUuid,f.origin.uuid);return {status:'cancelled'};}});
- const result=await provider.executeUsage({...f,item,user:f.player,action:'reaction-checks:pointed-question'});assert.match(result,/取消|未完成/);assert.equal(calls,1);
+ const result=await provider.executeUsage({...f,item,user:f.player,action:'reaction-checks:pointed-question'});assert.equal(result.status,'cancelled');assert.match(result.result,/取消|未完成/);assert.equal(calls,1);
 });
 
 test('Partial rest sends Survival to the source player and cancellation keeps recovery untouched',async t=>{
  const f=fixture(),old=globalThis.game;t.after(()=>globalThis.game=old);globalThis.game=f.game;const item={sourceId:SOURCES.circadian};f.actor.items=[item];f.actor.skills.survival={roll(){throw Error('GM rolled');}};let calls=0;
- const execute=createUsageExecutor({runNative:async(ctx,request)=>{calls++;assert.equal(ctx.user,f.player);assert.equal(request.statistic,'survival');return {status:'cancelled'};}});
+ const execute=createUsageExecutor({choose:async({user})=>{assert.equal(user,f.player);return 'rested';},runNative:async(ctx,request)=>{calls++;assert.equal(ctx.user,f.player);assert.equal(request.statistic,'survival');return {status:'cancelled'};}});
  assert.match(await execute({...f,item,user:f.player,action:'rest'}),/未完成|取消/);assert.equal(calls,1);
 });
 

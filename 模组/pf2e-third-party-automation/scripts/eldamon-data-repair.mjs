@@ -12,10 +12,16 @@ const sourceOf=item=>item?.sourceId??item?._stats?.compendiumSource??item?.flags
 const includes=(value,target)=>Array.isArray(value)?value.includes(target):value===target;
 const copy=value=>structuredClone(value);
 
+const legacyWiden=item=>item.system?.actionType?.value==='passive'&&item.system.actions?.value===null;
+export function widenRepairReview(actor){
+ return Array.from(actor?.items?.values?.()??actor?.items??[]).filter(item=>sourceOf(item)===sources.widen&&!legacyWiden(item)&&
+  !(item.system?.actionType?.value==='action'&&item.system.actions?.value===1)).map(item=>({name:item.name,actionType:item.system?.actionType?.value,actions:item.system?.actions?.value}));
+}
+
 /** Narrow, source-identified data omissions; never replace a customized rule. */
 export function buildEldamonDataRepairs(actor){
  if(actor?.type!=='character'||actor.flags?.[MODULE_ID]?.autoRepairDisabled)return [];
- const items=Array.from(actor.items??[]),has=key=>items.some(item=>sourceOf(item)===sources[key]),updates=[];
+ const items=Array.from(actor.items?.values?.()??actor.items??[]),has=key=>items.some(item=>sourceOf(item)===sources[key]),updates=[];
  for(const item of items){
   const source=sourceOf(item),system=item.system??{},patch={},before={};
   const change=(path,value,old)=>{patch[path]=copy(value);before[path]=copy(old)};
@@ -30,6 +36,9 @@ export function buildEldamonDataRepairs(actor){
    const old=system.description.value;
    const corrected=old.replace(/@Damage\[\(1\+@actor\.level\)d4\[electricity\]\]\{d8(s?)\}/g,'@Damage[(1+@actor.level)d8[electricity]]{d8$1}');
    if(corrected!==old)change('system.description.value',corrected,old);
+  }
+  if(source===sources.widen&&legacyWiden(item)){
+   change('system.actionType.value','action','passive');change('system.actions.value',1,null);
   }
   const addTraits=source===sources.voltage?['refresh']:[sources.siphon,sources.widen].includes(source)?['elemental-avatar','metapower']:[];
   const traits=Array.isArray(system.traits?.value)?system.traits.value:[];
