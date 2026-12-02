@@ -52,7 +52,7 @@ const GROUPS=[
   {key:'enableDesperatePrayer',sources:[PRAYER_SOURCES.prayer]},
   {key:'enableSunlitDawn',sources:[SUNLIT_DAWN_SOURCE]},
  ]],
- ['艾达蒙 Eldamon',[
+ ['爱达梦 Eldamon',[
   {key:'enableElectricitySettlement',sources:[ELECTRICITY_BASIC_SOURCES.element]},
   {key:'enableContingentShroud',sources:[CONTINGENT_SHROUD_SOURCE]},
  ]],

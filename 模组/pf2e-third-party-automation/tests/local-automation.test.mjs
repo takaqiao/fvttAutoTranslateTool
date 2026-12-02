@@ -34,7 +34,7 @@ async function start(t,{wrapper=false,socket=false,dailies=false,player=false,wo
  const classes=Object.fromEntries(['feat','action','spell'].map(type=>[type,class extends Item{toMessage(){return card(this,{actual:false});}}]));
  class ChatDocument {setFlag(){}}
  const game={modules:new Map([[ID,{id:ID,version:'candidate'}]]),pf2e:{Check:{roll(...args){return args;}},RuleElement:class{},RuleElements:{builtin:{},custom:{}},actions:{},rollItemMacro(){}},
-  user,users,actors:new Collection(),scenes:new Collection(),messages:new Collection(),world:{id:world},system:{id:'pf2e'},time:{worldTime:3600},
+  userId:user.id,user,users,actors:new Collection(),scenes:new Collection(),messages:new Collection(),world:{id:world},system:{id:'pf2e'},time:{worldTime:3600},
   settings:{settings,register(namespace,key,entry){settings.set(namespace+'.'+key,entry);},
    get(namespace,key){return stored.get(namespace+'.'+key)??settings.get(namespace+'.'+key)?.default;},
    set(namespace,key,value){stored.set(namespace+'.'+key,structuredClone(value));},registerMenu(ns,key,entry){menus.set(ns+'.'+key,entry);}}};
@@ -68,14 +68,21 @@ async function start(t,{wrapper=false,socket=false,dailies=false,player=false,wo
    const fields=path.split('.'),key=fields.pop(),obj=fields.reduce((at,k)=>at[k],globalThis),native=obj[key];
    assert.equal(typeof native,'function',path);obj[key]=function(...args){return fn.call(this,native.bind(this),...args);};
   }}:undefined,
-  socketlib:socket?{registerModule(){return {register(name,fn){methods.set(name,fn);},executeAsUser(){throw Error('unexpected remote request');}};}}:undefined,
+  socketlib:socket?{registerModule(){return {register(name,fn){methods.set(name,fn);},executeAsUser(name,userId,...args){
+   if(typeof socket!=='function')throw Error('unexpected remote request');
+   return socket({game,handler:methods.get(name),name,userId,args});
+  }};}}:undefined,
  };
  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
  Object.assign(globalThis,globals);
  t.after(()=>{for(const [key,descriptor] of previous){if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];}});
  await import('../scripts/main.mjs?test-local='+crypto.randomUUID());
- await Hooks.call('init');await Hooks.call('setup');
- if(socket)await Hooks.call('socketlib.ready');
+ await Hooks.call('init');
+ if(socket){
+  // socketlib fires during init. Foundry creates world User documents later.
+  game.user=null;await Hooks.call('socketlib.ready');game.user=user;
+ }
+ await Hooks.call('setup');
  beforeReady?.({game,actor,add});
  game.ready=true;await Hooks.call('ready');
  function card(item,{author=user,actual=true}={}){
@@ -176,6 +183,32 @@ test('socketlib without libWrapper registers Dailies once and uses the real rune
  const effects=[...h.actor.items].filter(i=>i.flags?.[ID]?.runeTransfer);
  assert.equal(effects.length,1);assert.equal(effects[0].flags[ID].runeTransfer.selectedWeaponId,weapon.id);
  assert.equal(card.flags[ID].usage.status,'done');assert.deepEqual(h.errors,[]);
+});
+
+test('a player who loses ownership during a remote rune choice gets the reason on the original usage card',async t=>{
+ const calls=[];
+ const h=await start(t,{socket:async({game,handler,name,userId,args})=>{
+  const sender=game.user;
+  calls.push([name,sender.id,userId]);game.user=game.users.get(userId);
+  try{
+   const result=await handler.call({socketdata:{userId:sender.id}},...structuredClone(args));
+   return JSON.parse(JSON.stringify({result})).result;
+  }catch{
+   // socketlib sends EXCEPTION without the handler's message or class.
+   throw Object.assign(Error('remote handler failed'),{name:'SocketlibRemoteException'});
+  }finally{game.user=sender;}
+ }});
+ const feat=h.add({id:'rune',type:'feat',sourceId:RUNE_TRANSFER_SOURCE,system:{}});
+ for(const id of ['sword','axe'])h.add({id,type:'weapon',name:id,isMelee:true,isEquipped:true,isHeld:true,hands:'1',handsHeld:1,system:{category:'martial',runes:{property:[]}}});
+ h.actor.testUserPermission=()=>h.game.user===h.gm;
+ const card=h.card(feat,{author:h.owner});
+ card.update=async changes=>update.call(card,changes);
+ await h.Hooks.call('createChatMessage',card,{},h.owner.id);
+ const usage=card.flags[ID].usage;
+ assert.deepEqual(calls,[['native-choice',h.gm.id,h.owner.id]]);
+ assert.equal(usage.status,'error');
+ assert.equal(usage.userFacing,true);
+ assert.match(usage.error,/所有者权限/);
 });
 
 test('local item-use wrappers settle the GM’s own native Use without a third-party action marker or socket',async t=>{

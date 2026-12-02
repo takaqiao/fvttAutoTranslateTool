@@ -38,7 +38,7 @@ export function createDisarmContext({game,processor,choose=showNativeChoice}={})
  const assertTokens=(actor,target)=>{
   const origin=tokenDocument(actor.getActiveTokens?.(false,true)?.[0]);
   const actualTarget=tokenDocument(target.actor?.getActiveTokens?.(true,true)?.find(t=>creature(t.actor)));
-  if(!origin||origin.actor?.uuid!==actor.uuid||!actualTarget||actualTarget.uuid!==target.uuid||origin.parent?.id!==target.parent?.id)throw new UserFacingError('卸武的来源或目标Token不唯一；请使用当前场景里对应的Token。');
+  if(!origin||origin.actor?.uuid!==actor.uuid||!actualTarget||actualTarget.uuid!==target.uuid||origin.parent?.id!==target.parent?.id)throw new UserFacingError('卸武的来源或目标指示物不唯一；请使用当前场景里对应的指示物。');
   return origin;
  };
  async function use(native,self,params={}){

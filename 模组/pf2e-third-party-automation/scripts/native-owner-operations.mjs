@@ -39,7 +39,7 @@ const pinnedTarget=token=>new Proxy(Object.create(Object.getPrototypeOf(token.ac
 
 /** Check.roll awaits this resolver. Payment follows the user's final native
  * acceptance, and a closed dialog leaves resources intact. */
-export async function beforeNativeRoll({Hooks,marker,showDialog,commit,native,assertLive,dialogKind='check',signal}){
+export async function beforeNativeRoll({Hooks,marker,showDialog,commit,native,assertLive,onDialogCancel,dialogKind='check',signal}){
  let commitTask,error;const wrapped=new WeakSet(),dialogs=new Set(),listeners=[];
  const validate=()=>{
   if(error)throw error;
@@ -64,7 +64,14 @@ export async function beforeNativeRoll({Hooks,marker,showDialog,commit,native,as
    settled=true;return resolve(value);
   };
   const dialog={cancel:()=>{settle(false);if(!closed){closed=true;void Promise.resolve(app.close?.()).catch(()=>{})}}};dialogs.add(dialog);
-  app.resolve=accepted=>{if(submitted||settled)return;submitted=true;if(!accepted)return settle(false);return once().then(()=>settle(true),caught=>{fail(caught);return settle(false)});};
+  app.resolve=accepted=>{
+   if(submitted||settled)return;submitted=true;
+   if(!accepted){
+    if(accepted===false&&onDialogCancel)try{validate();onDialogCancel();}catch(caught){fail(caught);return;}
+    return settle(false);
+   }
+   return once().then(()=>settle(true),caught=>{fail(caught);return settle(false)});
+  };
   checkLive();
  });
  checkLive();const nativeTask=Promise.resolve().then(()=>{validate();return native(once,validate);});
@@ -91,20 +98,24 @@ export function createNativeOwnerOperations({game,fromUuid=globalThis.fromUuid,s
   });
  };
  async function operationReply(message,nonce,invoke,{readDone=state=>state?.status==='done',assertLive=()=>authority(game.user)}={}){
-  const registrations=[];let complete;
+  const registrations=[];let complete,failureTimer;
   const saved=new Promise(resolve=>{complete=resolve;});
   const inspect=()=>{
    try{assertLive();}catch(error){complete({error});return;}
    const state=operations(message)[nonce];
    if(readDone(state))complete({persisted:true});
-   else if(state?.status==='uncertain')complete({error:Error(state.result?.reason==='preflight-audience'?'攻击前平检的受众与活动不相容，尚未开始平检。':'原生执行结果尚未确认；不能重复投骰。')});
+   else if(state?.status==='uncertain'){
+    if(state.result?.reason==='preflight-audience')complete({error:Error('攻击前平检的受众与活动不相容，尚未开始平检。')});
+    // The owner saves uncertainty before returning the cause over the private RPC.
+    else failureTimer??=setTimeout(()=>complete({error:Error('原生执行结果尚未确认；不能重复投骰。')}),syncTimeoutMs);
+   }
   };
   if(Hooks?.on)for(const event of ['updateChatMessage','updateUser','userConnected'])registrations.push([event,Hooks.on(event,inspect)]);
   const reply=Promise.resolve().then(invoke).then(response=>({response}),error=>({error}));
   // A saved native result is authoritative even if socketlib's pending reply
   // never settles. Native dialog time is not constrained by a timeout here.
   inspect();
-  try{return await Promise.race(Hooks?.on?[saved,reply]:[reply]);}finally{for(const[event,id]of registrations)Hooks.off(event,id);}
+  try{return await Promise.race(Hooks?.on?[saved,reply]:[reply]);}finally{clearTimeout(failureTimer);for(const[event,id]of registrations)Hooks.off(event,id);}
  }
  function live(message,operation,requester,actor){
   authority(requester);

@@ -8,13 +8,12 @@ const STOPPED_NOTICE='没能自动完成，已停下。请照卡上已有结果�
 const STOPPED_CARD='已停下，没有重复消耗或掷骰。请照本卡已有结果手动完成。';
 
 /**
- * Report a failure on the current client only. A UserFacingError is shown as
- * written; an AlreadyHandledError is only logged at debug level; anything else
- * goes to the console and the user sees a short notice.
+ * Show player-facing failures and cancelled choices on the current client.
+ * A repeated event is logged at debug level. Internal failures get a short notice.
  */
 export function reportError(error,{notify=message=>globalThis.ui?.notifications?.warn(message)}={}){
  if(isAlreadyHandled(error))return console.debug(MODULE_ID,error.message);
- if(isUserFacing(error))return notify(error.message);
+ if(isUserFacing(error)||isChoiceCancelled(error))return notify(error.message);
  console.error(MODULE_ID,error);
  notify(STOPPED_NOTICE);
 }

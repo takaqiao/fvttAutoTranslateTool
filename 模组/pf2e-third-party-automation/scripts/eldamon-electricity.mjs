@@ -209,7 +209,7 @@ export function createElectricityLedger({game,reactionRestriction,fromUuid,recei
   return {actor,receipt:r,message:m,item};
  }
  async function effectSource(source,flags,context){
-  const template=await fromUuid(source);if(!template||template.type!=='effect')throw new UserFacingError('无法取得电击元素效果，请检查艾达蒙规则包。');
+  const template=await fromUuid(source);if(!template||template.type!=='effect')throw new UserFacingError('无法取得电击元素效果，请检查爱达梦规则包。');
   const data=template.toObject();delete data._id;data._stats={...data._stats,compendiumSource:source};
   data.flags={...data.flags,[ID]:{...data.flags?.[ID],...flags}};data.system.context=context;return data;
  }

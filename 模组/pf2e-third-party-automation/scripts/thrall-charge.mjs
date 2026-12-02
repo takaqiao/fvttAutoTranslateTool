@@ -79,7 +79,7 @@ export function createThrallCharge({game,fromUuid=globalThis.fromUuid,choose,que
  async function applyCharge(message,{caster,user,rank}){
   if(!Number.isInteger(rank)||rank<1||rank>10)throw Error('奴仆冲锋：施法卡没有记录有效的施放环级。');
   const scene=game.scenes.get(message.speaker?.scene),source=scene?.tokens.get(message.speaker?.token);
-  if(source?.actor?.uuid!==caster.uuid)throw new UserFacingError('奴仆冲锋：施法卡没有记录施法者在场景中的Token。');
+  if(source?.actor?.uuid!==caster.uuid)throw new UserFacingError('奴仆冲锋：施法卡没有记录施法者在场景中的指示物。');
   if(!source.object)throw new UserFacingError('奴仆冲锋：主GM当前没有打开施法者所在的场景，无法测量30尺内的奴仆。');
   const candidates=values(scene.tokens).filter(token=>ownedLivingThrall(token,caster)&&inRange(source,token));
   if(!candidates.length)throw new UserFacingError('奴仆冲锋：施法者30尺内没有属于自己的存活奴仆（奴仆需由 PF2e Summons Assistant 召出）。');
@@ -126,7 +126,7 @@ export function createThrallCharge({game,fromUuid=globalThis.fromUuid,choose,que
   if(!isActiveGM(game)||token.parent.tokens.get(token.id)!==token||ownEffect(token.actor)!==effect)throw new UserFacingError('奴仆冲锋：奴仆或主 GM 已改变，请看施法卡。');
   await effect.delete();
   if(charge.destroy){
-   if(!isActiveGM(game)||token.parent.tokens.get(token.id)!==token)throw new UserFacingError('奴仆冲锋：效果已结束，棋子待 GM 确认。');
+   if(!isActiveGM(game)||token.parent.tokens.get(token.id)!==token)throw new UserFacingError('奴仆冲锋：效果已结束，指示物待 GM 确认。');
    await token.delete();
   }
   await cast.update({[PATH]:{...result,status:'done'}});
@@ -188,7 +188,7 @@ export function createThrallCharge({game,fromUuid=globalThis.fromUuid,choose,que
   const charge=marker(message);
   if(!charge||!root?.ownerDocument)return;
   const content=root.querySelector('.message-content')??root;
-  if(charge.status==='settling'){const info=root.ownerDocument.createElement('p');info.textContent='奴仆冲锋正在结算。如已中断，效果与棋子待 GM 确认。';content.append(info);return;}
+  if(charge.status==='settling'){const info=root.ownerDocument.createElement('p');info.textContent='奴仆冲锋正在结算。如已中断，效果与指示物待 GM 确认。';content.append(info);return;}
   if(charge.status!=='applied'||!game.user.isGM&&authorId(message)!==game.user.id)return;
   const help=root.ownerDocument.createElement('p');
   help.textContent=`移动奴仆并打击。从该攻击卡投伤害可加入 ${extraDice(charge.rank)}d6${charge.destroy?` 和 +${charge.rank} 状态加值`:''}。若手动掷伤害，请先加上加伤再在此确认。`;

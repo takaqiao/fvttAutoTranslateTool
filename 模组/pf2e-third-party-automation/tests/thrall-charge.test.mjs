@@ -260,6 +260,6 @@ test('a cast without the caster token on the GM canvas reports why',async()=>{
  await f.emit(f.castMessage('no-token',{speaker:{actor:'necro'}}));
  f.casterToken.object=null;
  await f.emit(f.castMessage('other-scene'));
- assert.equal(f.errors.length,2);assert.match(f.errors[0],/Token/);assert.match(f.errors[1],/场景/);
+ assert.equal(f.errors.length,2);assert.match(f.errors[0],/指示物/);assert.match(f.errors[1],/场景/);
  assert.equal(f.effects(token).length,0);assert.equal(f.state('no-token').status,'failed');
 });

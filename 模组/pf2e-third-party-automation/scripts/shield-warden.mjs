@@ -83,7 +83,7 @@ function renderShieldWarden(message,root,game){
  const doc=root.ownerDocument,block=doc.createElement('div');
  block.dataset.tpaShieldWarden='';
  const shieldDamage=damage===null?'回执未列出盾伤':`回执盾伤 ${damage}`;
- const shieldNote=applied?.isReverted&&damage!==0?`${actors.holder.name}的盾耐久待 GM 确认（${shieldDamage}），仅加回实际扣除的耐久。`:`${actors.holder.name}的盾：${shieldDamage}。`;
+ const shieldNote=applied?.isReverted&&damage!==0?`${actors.holder.name}的盾牌生命值待 GM 确认（${shieldDamage}），仅加回实际扣除的盾牌生命值。`:`${actors.holder.name}的盾：${shieldDamage}。`;
  block.append(cardStatusElement(doc,[{label:'盾牌戒卫',text:`${actors.target.name}${wardenHealth(applied)}。${shieldNote}${wardenReaction(actors.holder,message,game)}`}]));
  if(applied?.isReverted&&damage!==0){
   const shield=actors.holder.actor.items.get(receipt.shieldId);

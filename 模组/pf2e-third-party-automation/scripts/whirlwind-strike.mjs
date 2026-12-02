@@ -77,7 +77,7 @@ export function registerWhirlwindStrike({game,Hooks,canvas=globalThis.canvas,cho
   const targets=Array.from(game.user.targets,t=>({token:t.document,defender:t.document?.actor}));
   const origin=canvas?.scene?.tokens.get(message.speaker.token);
   const ctx={game,canvas,message,actor,origin};validate(ctx,targets);
-  if(new Set(targets.map(t=>t.defender.uuid)).size!==targets.length)throw new UserFacingError('同一敌人选中了多个 Token，请只保留一个。');
+  if(new Set(targets.map(t=>t.defender.uuid)).size!==targets.length)throw new UserFacingError('同一敌人选中了多个指示物，请只保留一个。');
   const weapons=Array.from(readyMeleeStrikes(actor),([value,strike])=>({value,label:nativeStrikeChoiceLabel(strike),maps:strikeAttackMaps(strike)}));
   if(!weapons.length)throw new UserFacingError('角色当前没有可用的近战打击。');
   // selectedTargetList renders an ordered list, which already numbers the strikes.

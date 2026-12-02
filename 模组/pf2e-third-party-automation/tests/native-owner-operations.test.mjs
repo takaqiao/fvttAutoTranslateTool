@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import {createNativeCastEvents} from '../scripts/amp-cast-events.mjs';
 let api={};try{api=await import('../scripts/native-owner-operations.mjs')}catch(error){if(error.code!=='ERR_MODULE_NOT_FOUND')throw error;}
 const ID='pf2e-third-party-automation';
 const set=(object,path,value)=>{const bits=path.split('.');let at=object;for(const bit of bits.slice(0,-1))at=at[bit]??={};at[bits.at(-1)]=value;};
-function fixture({cancel=false,offline=false}={}){
+function fixture({cancel=false,offline=false,syncTimeoutMs}={}){
  const gm={id:'gm',isGM:true,active:true},player={id:'player',active:!offline,settings:{showCheckDialogs:false,showDamageDialogs:false}},users=new Map([[gm.id,gm],[player.id,player]]);users.activeGM=gm;
  const messages=new Map(),calls=[],hookEntries=new Map();let nextHook=0;
  const hooks={on(event,fn){const id=++nextHook;hookEntries.set(id,{event,fn});return id;},off(_event,id){hookEntries.delete(id);},call(event,...args){for(const entry of hookEntries.values())if(entry.event===event)entry.fn(...args);}};
@@ -16,7 +17,7 @@ function fixture({cancel=false,offline=false}={}){
  const card={id:'activity',author:player,flags:{pf2e:{origin:{actor:actor.uuid}}},async update(changes){for(const[path,value]of Object.entries(changes))set(this,path,value);hooks.call('updateChatMessage',this);}};messages.set(card.id,card);
  const gmGame={user:gm,users,messages},ownerGame={user:player,users,messages},docs=new Map([[actor.uuid,actor],[target.uuid,target]]),handlers=new Map(),gmHandlers=new Map();
  const create=api.createNativeOwnerOperations;assert.equal(typeof create,'function');
- const owner=create({game:ownerGame,fromUuid:async uuid=>docs.get(uuid),scope:'test'}),root=create({game:gmGame,fromUuid:async uuid=>docs.get(uuid),scope:'test'});
+ const owner=create({game:ownerGame,fromUuid:async uuid=>docs.get(uuid),scope:'test',syncTimeoutMs}),root=create({game:gmGame,fromUuid:async uuid=>docs.get(uuid),scope:'test',syncTimeoutMs});
  const ownerSocket={register(name,handler){handlers.set(name,handler)},async executeAsUser(name,userId,payload){assert.equal(userId,'gm');const prior=current;current=gmGame;try{return await gmHandlers.get(name).call({socketdata:{userId:'player'}},payload);}finally{current=prior;}}};
  owner.register({Hooks:hooks,socket:ownerSocket});
  const socket={register(name,handler){gmHandlers.set(name,handler);},async executeAsUser(name,userId,payload){assert.equal(userId,'player');const prior=current;current=ownerGame;try{return await handlers.get(name).call({socketdata:{userId:'gm'}},payload);}finally{current=prior;}}};
@@ -66,6 +67,48 @@ test('a committed payment continues the real native roll even if the commit RPC 
  try{const result=await Promise.race([f.root.run({actor:f.actor,message:f.card,user:f.player},{type:'attack',weaponId:'weapon',map:0,targetUuid:f.target.uuid,options:[]},null,async()=>{payments++;}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('committed payment still blocked by lost reply')),100);})]);
   assert.equal(result.status,'rolled');assert.equal(payments,1);assert.equal(f.calls.length,1);assert.equal(f.hookEntries.size,0);
  }finally{clearTimeout(timer);}
+}));
+test('a rejected spell payment reaches the GM through the owner roll and commit without a second charge',()=>setup({},async f=>{
+ let charges=0,dice=0;
+ const {actor,card,player}=f;
+ const entry={id:'entry',uuid:actor.uuid+'.Item.entry',actor,type:'spellcastingEntry',consume:async()=>{charges++;return false;}};
+ const spell={id:'spell',uuid:actor.uuid+'.Item.spell',type:'spell',sourceId:'original',actor,rank:1,system:{location:{value:entry.id}}};
+ const activity={id:'action',uuid:actor.uuid+'.Item.action',actor,type:'action'};
+ const docs=new Map([actor,entry,spell,activity].map(doc=>[doc.uuid,doc]));
+ for(const item of [entry,spell,activity])actor.items.set(item.id,item);
+ card.flags.pf2e.origin.uuid=activity.uuid;
+ actor.update=async changes=>{for(const [path,value]of Object.entries(changes))set(actor,path,value);return actor;};
+ const casts=createNativeCastEvents({game:f.gmGame,fromUuid:async uuid=>docs.get(uuid)});
+ casts.addMatcher(item=>item===spell);casts.addActivityMatcher(item=>item===activity);
+ f.actor.system.actions[0].variants[0].roll=async options=>{
+  let accepted;
+  const dialog={context:{options:options.options},resolve:value=>{accepted=value;}};
+  f.hooks.call('renderCheckModifiersDialog',dialog);await dialog.resolve(true);
+  if(accepted)dice++;
+  return null;
+ };
+ const pay=()=>casts.payForActivity({actor,item:spell,message:card,user:player});
+ await assert.rejects(f.root.run({actor,message:card,user:player},{type:'attack',weaponId:'weapon',map:0,targetUuid:f.target.uuid},null,pay),{name:'UserFacingError',message:'法术资源不足，无法完成本次施法。'});
+ assert.equal(charges,1);assert.equal(dice,0);
+ assert.equal(actor.flags[ID].nativeCasts[0].state,'rejected');
+ const state=Object.values(card.flags[ID].nativeOwnerOperations)[0];
+ assert.equal(state.status,'uncertain');assert.equal(state.committed,undefined);
+ assert.ok(!JSON.stringify(card.flags).includes('法术资源不足'));assert.equal(f.hookEntries.size,0);
+}));
+test('an owner whose source spell disappeared reports the original failure privately',()=>setup({},async f=>{
+ const native=privateDamageFixture(f,'spell-damage');
+ const send=f.socket.executeAsUser;
+ f.socket.executeAsUser=(...args)=>{f.actor.items.delete('spell');return send(...args);};
+ await assert.rejects(f.root.run({actor:f.actor,message:f.card,user:f.player},native.request),{name:'UserFacingError',message:'原法术不存在。'});
+ assert.equal(native.rolls(),0);
+ assert.equal(Object.values(f.card.flags[ID].nativeOwnerOperations)[0].status,'uncertain');
+ assert.ok(!JSON.stringify(f.card.flags).includes('原法术不存在'));assert.equal(f.hookEntries.size,0);
+}));
+test('a saved owner failure releases the GM even when its private reply is lost',()=>setup({syncTimeoutMs:10},async f=>{
+ const send=f.socket.executeAsUser;
+ f.socket.executeAsUser=(...args)=>send(...args).catch(()=>new Promise(()=>{}));
+ await assert.rejects(f.root.run({actor:f.actor,message:f.card,user:f.player},{type:'spell-damage',spellId:'removed',targetUuid:f.target.uuid}),{name:'Error',message:/尚未确认/});
+ assert.equal(f.gmGame.messages.size,1);assert.equal(f.hookEntries.size,0);
 }));
 test('owner disconnect ends an unresolved GM operation and releases its hooks without replaying payment',()=>setup({},async f=>{
  let started,finishPreparation;const entered=new Promise(resolve=>{started=resolve;}),preparing=new Promise(resolve=>finishPreparation=resolve);let payments=0;

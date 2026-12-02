@@ -67,8 +67,8 @@ export function selectedRuneWeaponId(actor){
 }
 
 export function buildRuneTransferEffect({actor,feat,selectedWeaponId=null,revision=0}){
- if(!activeFeature(actor,feat)||!values(actor?.items).includes(feat))throw new UserFacingError('断天剑碎地拳需要角色实际持有的准确专长。');
- return {name:'断天剑·碎地拳：符文传递',type:'effect',img:feat.img??'icons/svg/aura.svg',system:{description:{value:'符文随当前投入的重拳缠手带自动更新；正常使用断天剑碎地拳可更换选定武器。'},level:{value:1},traits:{value:[],rarity:'common'},duration:{value:-1,unit:'unlimited',expiry:null,sustained:false},tokenIcon:{show:false},rules:[{key:RUNE_TRANSFER_KEY}]},flags:{[MODULE_ID]:{kind:KIND,runeTransfer:{version:1,source:RUNE_TRANSFER_SOURCE,featId:feat.id,selectedWeaponId,revision}}}};
+ if(!activeFeature(actor,feat)||!values(actor?.items).includes(feat))throw new UserFacingError('断天剑，碎地拳需要角色实际持有的准确专长。');
+ return {name:'断天剑，碎地拳：符文传递',type:'effect',img:feat.img??'icons/svg/aura.svg',system:{description:{value:'符文随当前投入的重拳缠手带自动更新；正常使用断天剑，碎地拳可更换选定武器。'},level:{value:1},traits:{value:[],rarity:'common'},duration:{value:-1,unit:'unlimited',expiry:null,sustained:false},tokenIcon:{show:false},rules:[{key:RUNE_TRANSFER_KEY}]},flags:{[MODULE_ID]:{kind:KIND,runeTransfer:{version:1,source:RUNE_TRANSFER_SOURCE,featId:feat.id,selectedWeaponId,revision}}}};
 }
 
 const registrations=new WeakMap();
@@ -141,7 +141,7 @@ export function createRuneTransfer({game,fromUuid,choose,onError=()=>{}}){
    const options=candidates(actor),key=fingerprint(actor);
    if(!force&&state.declined===key)return effect;
    if(!options.length)return effect;
-   const id=options.length===1?options[0].id:await choose?.({actor,user,title:'断天剑·碎地拳',prompt:'选择传递符文的武器',choices:options.map(i=>({value:i.id,label:i.name}))});
+   const id=options.length===1?options[0].id:await choose?.({actor,user,title:'断天剑，碎地拳',prompt:'选择传递符文的武器',choices:options.map(i=>({value:i.id,label:i.name}))});
    guard(actor,user);
    if(!id){await write(actor,effect,{[`flags.${MODULE_ID}.runeTransfer.declined`]:key},user);return effect}
    if(!options.some(i=>i.id===id)||!eligibleUsage(get(actor,id))||!feature(actor)||states(actor)[0]!==effect)throw new UserFacingError('选择期间武器或专长已经改变，请重新使用专长选择。');

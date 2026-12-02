@@ -74,9 +74,9 @@ function baseEffect(name,kind,rules=[],duration={value:-1,unit:'unlimited',expir
 }
 
 export function buildCuttingEffect({targetSignature,targetUuid,next,weaponIds=[],sourceMessageId,worldTime,initiative,rounds=1}){
- if(!targetSignature||!targetUuid||!['fist','weapon'].includes(next))throw new UserFacingError('断天剑碎地拳需要明确目标及下一次攻击类型。');
+ if(!targetSignature||!targetUuid||!['fist','weapon'].includes(next))throw new UserFacingError('断天剑，碎地拳需要明确目标及下一次攻击类型。');
  const predicate=[`target:signature:${targetSignature}`,...next==='fist'?['item:base:fist']:['item:type:weapon','item:melee',{not:'item:category:unarmed'},{or:['item:usage:hands:1','item:trait:agile','item:trait:finesse']}]];
- const data=baseEffect('断天剑·碎地拳：下一次攻击','campaign-cutting',[{key:'EphemeralEffect',selectors:['strike-attack-roll'],uuid:OFF_GUARD,predicate}],{value:rounds,unit:'rounds',expiry:'turn-end',sustained:false});
+ const data=baseEffect('断天剑，碎地拳：下一次攻击','campaign-cutting',[{key:'EphemeralEffect',selectors:['strike-attack-roll'],uuid:OFF_GUARD,predicate}],{value:rounds,unit:'rounds',expiry:'turn-end',sustained:false});
  data.system.start={value:worldTime,initiative};Object.assign(data.flags[MODULE_ID],{targetUuid,next,sourceMessageId});return data;
 }
 
@@ -196,7 +196,7 @@ export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,ru
     owner(actor,user);
     if(sourceBinding.actor!==actor||!sourceBinding.current())throw Error('竖起盾墙的原始Token与基础Actor已改变。');
     if(game.user!==originalGM||game.users.activeGM!==originalGM||game.users.get(originalGM.id)!==originalGM)throw Error('竖起盾墙的原始主GM文档已改变。');
-    if(game.users.get(user.id)!==user||actor.items.get(item.id)!==item||item.actor!==actor||!hasSource(item,CAMPAIGN_SOURCES.walls)||item.suppressed===true||item.isSuppressed||item.system?.suppressed||game.messages.get(message.id)!==message||(message.author?.id??message.author??message.user?.id??message.user)!==user.id||message.flags?.pf2e?.origin?.uuid!==item.uuid||message.flags.pf2e.origin.actor!==actor.uuid||JSON.stringify(message.flags.pf2e.origin)!==JSON.stringify(sourceOrigin)||JSON.stringify(message.speaker)!==JSON.stringify(speaker)||JSON.stringify(own(message).usageInput??{})!==JSON.stringify(input)||!source||!scene||game.scenes.get(scene.id)!==scene||scene.tokens.get(source.id)!==source||source.actor!==actor||!actor.isToken&&game.actors.get(actor.id)!==actor||!source.object)throw new UserFacingError('竖起盾墙的原始来源、权限或Token已改变。');
+    if(game.users.get(user.id)!==user||actor.items.get(item.id)!==item||item.actor!==actor||!hasSource(item,CAMPAIGN_SOURCES.walls)||item.suppressed===true||item.isSuppressed||item.system?.suppressed||game.messages.get(message.id)!==message||(message.author?.id??message.author??message.user?.id??message.user)!==user.id||message.flags?.pf2e?.origin?.uuid!==item.uuid||message.flags.pf2e.origin.actor!==actor.uuid||JSON.stringify(message.flags.pf2e.origin)!==JSON.stringify(sourceOrigin)||JSON.stringify(message.speaker)!==JSON.stringify(speaker)||JSON.stringify(own(message).usageInput??{})!==JSON.stringify(input)||!source||!scene||game.scenes.get(scene.id)!==scene||scene.tokens.get(source.id)!==source||source.actor!==actor||!actor.isToken&&game.actors.get(actor.id)!==actor||!source.object)throw new UserFacingError('竖起盾墙的原始来源、权限或指示物已改变。');
    };
    assertSource();
    return serial(`walls:${actor.uuid}`,async()=>{
@@ -331,12 +331,12 @@ export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,ru
  async function drinkFoes({actor,item,message,user}){
   return serial(`drink:${actor.uuid}`,async()=>{
    const last=own(actor).campaignLastStrike;
-   if(!feature(actor,'barrowsEdge')||!last||last.degree<2||last.activity!==last.messageId||last.consumed)throw new UserFacingError('上一动作不是尚未使用的墓刃成功打击，或已经结算。');
-   if(last.combatId&&(last.combatId!==game.combat?.id||last.round!==game.combat?.round||last.turn!==game.combat?.turn))throw new UserFacingError('墓刃打击已不是本次回合的上一动作。');
+   if(!feature(actor,'barrowsEdge')||!last||last.degree<2||last.activity!==last.messageId||last.consumed)throw new UserFacingError('上一动作不是尚未使用的荒冢神锋成功打击，或已经结算。');
+   if(last.combatId&&(last.combatId!==game.combat?.id||last.round!==game.combat?.round||last.turn!==game.combat?.turn))throw new UserFacingError('荒冢神锋打击已不是本次回合的上一动作。');
    const weapon=values(actor.items).find(i=>i.uuid===last.itemUuid);
    const tags=weapon?.system?.traits?.otherTags??[];
    const edge=feature(actor,'barrowsEdge'),selected=edge?.flags?.system?.rulesSelections?.existingIkon??edge?.system?.rules?.find(r=>r.key==='ChoiceSet'&&r.flag==='existingIkon')?.selection;
-   if(!weapon||!tags.includes('physical-ikon:barrows-edge')&&selected!==weapon.id)throw new UserFacingError('上次武器不是绑定的墓刃。');
+   if(!weapon||!tags.includes('physical-ikon:barrows-edge')&&selected!==weapon.id)throw new UserFacingError('上次武器不是绑定的荒冢神锋。');
    const attack=game.messages.get(last.messageId),receipts=own(attack).campaignDamage??[];
    const valid=receipts.filter(r=>r.targetUuid===last.targetUuid&&!r.reverted&&r.amount>0);
    if(!valid.length)throw new UserFacingError('这次打击的伤害还没应用；请先在伤害卡上应用伤害。');
@@ -347,7 +347,7 @@ export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,ru
     const bound=weapon.system?.traits?.otherTags?.includes('physical-ikon:barrows-edge')||(edge.flags?.system?.rulesSelections?.existingIkon??edge.system?.rules?.find(r=>r.key==='ChoiceSet'&&r.flag==='existingIkon')?.selection)===weapon.id;
     if(!bound||game.messages.get(attack.id)!==attack||game.messages.get(message.id)!==message||actor.items.get(weapon.id)!==weapon||actor.items.get(item.id)!==item||feature(actor,'barrowsEdge')!==edge||JSON.stringify(own(actor).campaignLastStrike)!==snapshot||JSON.stringify(current)!==receiptSnapshot||last.combatId&&(last.combatId!==game.combat?.id||last.round!==game.combat.round||last.turn!==game.combat.turn))throw new UserFacingError('原打击、回合或实际伤害已改变。');
    };
-   const confirmed=await choose({actor,user,title:'渴饮吾敌之血',prompt:'确认上一动作',choices:[{value:'heal',label:'确认墓刃打击后没有使用其他动作，恢复生命值'},{value:'cancel',label:'取消'}]});
+   const confirmed=await choose({actor,user,title:'渴饮吾敌之血',prompt:'确认上一动作',choices:[{value:'heal',label:'确认荒冢神锋打击后没有使用其他动作，恢复生命值'},{value:'cancel',label:'取消'}]});
    if(confirmed!=='heal')return {status:'cancelled',result:'已取消治疗。'};
    stillCurrent();
    const amount=Math.floor(valid.reduce((sum,r)=>sum+r.amount,0)/2);
@@ -644,7 +644,7 @@ export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,ru
      if(drink.revertedReceipts?.length)note.textContent+=' 那次伤害已撤销，本次治疗待 GM 确认。';
      details.append(note);
     }
-    link(drink.checkId,'原墓刃打击');link(drink.healingId,'治疗应用记录');
+    link(drink.checkId,'原荒冢神锋打击');link(drink.healingId,'治疗应用记录');
    }
    if(strike){link(strike.tripDamageId,'摔绊伤害骰');link(strike.tripReceiptId,'摔绊伤害应用／撤销');}
    if(medicine)link(medicine.checkId,'原战地医疗检定');

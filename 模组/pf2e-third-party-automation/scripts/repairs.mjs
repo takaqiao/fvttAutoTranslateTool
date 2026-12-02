@@ -157,5 +157,5 @@ export function repairReviewHTML(actor,plan=buildRepairPlan(actor.toObject())) {
  }
  rows.push(...plan.warnings.map(w=>`<li>${escape(w.message)}</li>`));
  const disabled=actor.flags?.[MODULE_ID]?.autoRepairDisabled;
- return `<fieldset><legend>角色卡维护</legend><p>当前角色的队伍维护${disabled?"已暂停":"已启用"}。回滚会暂停此角色的队伍批处理，包括动态虚能噬、艾达蒙资料、特殊效果规则、符文绑定与灵识等能力的定期检查。可在此面板手动修复或恢复队伍维护。</p>${rows.length?`<ul>${rows.join("")}</ul>`:"<p>没有待修复或已备份的条目。</p>"}</fieldset>`;
+ return `<fieldset><legend>角色卡维护</legend><p>当前角色的队伍维护${disabled?"已暂停":"已启用"}。回滚会暂停此角色的队伍批处理，包括动态虚能噬、爱达梦资料、特殊效果规则、符文绑定与灵识等能力的定期检查。可在此面板手动修复或恢复队伍维护。</p>${rows.length?`<ul>${rows.join("")}</ul>`:"<p>没有待修复或已备份的条目。</p>"}</fieldset>`;
 }

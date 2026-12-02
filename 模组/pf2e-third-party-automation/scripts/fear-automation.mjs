@@ -42,7 +42,7 @@ export function createFearAutomation({game,reactionRestriction,fromUuid=globalTh
  const fallbackExpired=item=>own(item).kind==='knowledge-immunity'&&own(item).expiresAt<=now()&&!nativeExpiry(item);
  const track=actor=>{if(!liveActor(actor)){forget(actor);return;}if(values(actor.items).some(i=>own(i).kind==='knowledge-immunity'))tracked.set(actor.uuid,actor);else forget(actor);};
  const resolveAction=item=>hasSource(item,FEAR_SOURCES.knowledge)?'fear:disturbing-knowledge':undefined;
- const sourceFor=(actor,message)=>{const t=game.scenes.get(message.speaker?.scene)?.tokens.get(message.speaker?.token);if(!t||t.actor?.uuid!==actor.uuid)throw new UserFacingError('请从场景中的角色Token使用此能力。');return t;};
+ const sourceFor=(actor,message)=>{const t=game.scenes.get(message.speaker?.scene)?.tokens.get(message.speaker?.token);if(!t||t.actor?.uuid!==actor.uuid)throw new UserFacingError('请从场景中的角色指示物使用此能力。');return t;};
  const mark=async(actor,key,data)=>{gm();const result=await upsertOwnedEffect(actor,key,data);track(actor);return result;};
  const frightened=async actor=>{gm();if((actor.getCondition?.('frightened')?.value??0)<1)await actor.increaseCondition('frightened',{value:1});};
  const immunity=actor=>values(actor.items).some(i=>own(i).kind==='knowledge-immunity'&&own(i).expiresAt>now());

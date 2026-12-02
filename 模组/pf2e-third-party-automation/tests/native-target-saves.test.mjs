@@ -45,6 +45,13 @@ function fixture({scope='spell-combination',cancel=false,hold=false,lostReply=fa
 async function setup(parameters,fn){const previous=globalThis.foundry;let nonce=0;globalThis.foundry={utils:{randomID:()=>`target-save-${++nonce}`}};try{await fn(fixture(parameters));}finally{globalThis.foundry=previous;}}
 const settled=()=>new Promise(resolve=>setImmediate(resolve));
 const lateStage=(f,changes={},user=f.player)=>f.root.handlers.get('native-target-save:'+f.state().scope+':stage').call({socketdata:{userId:user.id}},{messageId:f.root.source.id,nonce:f.state().binding.nonce,status:'done',messageIdResult:f.state().messageId,...changes});
+function loseStageReply(f,status){
+ const send=f.owner.socket.executeAsUser;
+ f.owner.socket.executeAsUser=async(...args)=>{
+  const response=await send(...args);
+  return args[2].status===status?new Promise(()=>{}):response;
+ };
+}
 
 test('a foreign-source PC save runs once on the bound target player and keeps the caster variant and native card',()=>setup({},async f=>{
  const result=await f.run();await settled();assert.equal(result.status,'rolled');assert.equal(result.messageId,'native-save');assert.equal(result.check.author.id,f.player.id);assert.equal(f.calls.dice,1);assert.equal(f.calls.native[0].user,f.player.id);assert.equal(f.calls.native[0].parameters.origin.uuid,f.context.sourceActor.uuid);assert.notEqual(f.calls.native[0].parameters.item,f.owner.item,'a rank variant is not the live base item');assert.equal(f.calls.native[0].parameters.item.rank,8);assert.deepEqual(f.calls.variants,[{user:f.player.id,castRank:8,overlayIds:['overlay']}]);assert.equal(f.state().status,'done');assert.equal(f.state().messageId,'native-save');assert.equal(f.remainingHooks(),0);
@@ -52,6 +59,21 @@ test('a foreign-source PC save runs once on the bound target player and keeps th
  const publicOperation=JSON.stringify(f.state());for(const secret of ['29','incapacitation','secret:rule-option','"dc"','"roll"','"total"'])assert.equal(publicOperation.includes(secret),false,secret+' is not in the source operation');
 }));
 test('closing the target player window produces no native result or replacement GM roll',()=>setup({cancel:true},async f=>{const result=await f.run();await settled();assert.deepEqual(result,{status:'cancelled'});assert.equal(f.calls.dice,0);assert.equal(f.root.game.messages.size,1);assert.equal(f.state().cancelled,true);assert.equal(f.remainingHooks(),0)}));
+for(const dialog of ['none','unrelated','submitted'])test(`an empty save remains uncertain (dialog: ${dialog})`,()=>setup({},async f=>{
+ let rolls=0;
+ f.owner.targetActor.getStatistic=()=>({check:{async roll(parameters){
+  rolls++;
+  if(dialog!=='none'){
+   const options=dialog==='submitted'?parameters.extraRollOptions:['other-roll'];
+   const app={context:{options},resolve(){}};
+   f.owner.Hooks.call('renderCheckModifiersDialog',app);await app.resolve(dialog==='submitted');
+  }
+  return null;
+ }}});
+ await assert.rejects(f.run(),/没有唯一保存结果/);
+ assert.equal(f.state().status,'uncertain');assert.equal(f.state().cancelled,undefined);
+ await assert.rejects(f.run(),/不能再次投骰/);assert.equal(rolls,1);assert.equal(f.remainingHooks(),0);
+}));
 test('re-entering the same saved target save never opens a second window or rolls again',()=>setup({},async f=>{const first=await f.run();const second=await f.run();await settled();assert.equal(second.messageId,first.messageId);assert.equal(f.calls.native.length,1);assert.equal(f.calls.dice,1);assert.equal(f.remainingHooks(),0)}));
 test('a blind source selects native blind mode before reactions or publication',()=>setup({blind:true},async f=>{await f.run();assert.equal(f.calls.native[0].parameters.messageMode,'blind')}));
 test('a matching save that loses its unique marker cannot publish an unproved default-public card',()=>setup({blind:true,wrongCard:card=>{card.flags.pf2e.context.options=card.flags.pf2e.context.options.filter(option=>!option.includes(':target-save:'));}},async f=>{await assert.rejects(f.run());await settled();assert.equal(f.root.game.messages.has('native-save'),false);assert.equal(f.remainingHooks(),0)}));
@@ -59,6 +81,26 @@ test('changing the public operation binding while the player window is open abor
 test('an offline target player fails before creating a public operation or opening any GM window',()=>setup({},async f=>{f.player.active=false;await assert.rejects(f.run(),/不在线/);assert.equal(f.calls.native.length,0);assert.equal(f.calls.updates.length,0)}));
 test('the target player can leave a window open beyond the document-sync timeout',()=>setup({hold:true},async f=>{const operation=f.run();await f.windowOpened;await new Promise(resolve=>setTimeout(resolve,30));assert.equal(f.calls.dice,0);await f.accept(true);assert.equal((await operation).status,'rolled');await settled();assert.equal(f.calls.dice,1);assert.equal(f.remainingHooks(),0)}));
 test('a saved exact native result wakes the GM when the owner socket reply is lost',()=>setup({lostReply:true},async f=>{let timer;try{const result=await Promise.race([f.run(),new Promise((_,reject)=>timer=setTimeout(()=>reject(Error('lost reply still blocks durable result')),200))]);assert.equal(result.messageId,'native-save');await settled();assert.equal(f.calls.dice,1);assert.equal(f.remainingHooks(),0)}finally{clearTimeout(timer)}}));
+test('a lost private failure leaves the save uncertain and releases its listeners',()=>setup({blind:true,mode:'self'},async f=>{
+ const send=f.root.socket.executeAsUser;
+ f.root.socket.executeAsUser=(...args)=>send(...args).catch(()=>new Promise(()=>{}));
+ await assert.rejects(f.run(),{name:'Error',message:/结果未确认/});
+ assert.equal(f.state().status,'uncertain');assert.equal(f.calls.dice,1);
+ await assert.rejects(f.run(),/不能再次投骰/);assert.equal(f.calls.native.length,1);
+ assert.equal(f.remainingHooks(),0);
+}));
+test('a lost stage acknowledgement does not keep the failed save open on the target player',()=>setup({blind:true,mode:'self'},async f=>{
+ loseStageReply(f,'uncertain');
+ await assert.rejects(f.run(),{name:'Error',message:/受众不相容/});
+ assert.equal(f.state().status,'uncertain');assert.equal(f.calls.dice,1);
+ assert.equal(f.remainingHooks(),0);
+}));
+test('a saved cancellation releases the owner when the cancellation acknowledgement is lost',()=>setup({cancel:true},async f=>{
+ loseStageReply(f,'cancelled');
+ assert.deepEqual(await f.run(),{status:'cancelled'});await settled();
+ assert.equal(f.state().cancelled,true);assert.equal(f.calls.dice,0);
+ assert.equal(f.remainingHooks(),0);
+}));
 test('the owner done RPC remains valid after the GM create-card observer finishes and the private request is cleaned',()=>setup({lagTerminal:true},async f=>{
  const result=await f.run();assert.equal(result.messageId,'native-save');assert.equal(f.state().status,'done');assert.equal(Object.values(f.owner.source.flags[ID].nativeTargetSaves)[0].status,'started','the owner has not received the GM terminal update');
  f.releaseTerminal();await f.ownerSettled;f.flushTerminal();await settled();assert.deepEqual(f.calls.rpcErrors,[]);assert.equal(f.calls.dice,1);assert.equal(f.remainingHooks(),0);
@@ -110,7 +152,10 @@ test('a GM-published paid spell uses the original activity caster as the owner f
  const result=await f.run();await settled();assert.equal(result.check.author.id,f.caster.id);assert.equal(f.root.source.author.id,f.gm.id);assert.equal(f.state().binding.sourceAuthorId,f.gm.id);assert.equal(f.calls.native[0].user,f.caster.id);assert.equal(f.remainingHooks(),0);
 }));
 for(const mode of ['public','self','blind'])test(`native ${mode} selection cannot widen a blind source audience`,()=>setup({blind:true,mode},async f=>{
- if(mode==='self'){await assert.rejects(f.run(),/受众|改变|确认/);assert.equal(f.root.game.messages.has('native-save'),false)}else{const result=await f.run();assert.equal(result.check.blind,true);assert.deepEqual(result.check.whisper,['gm']);assert.equal(result.check.flags.pf2e.context.messageMode,'blind')}
+ if(mode==='self'){
+  await assert.rejects(f.run(),{name:'Error',message:/受众不相容/});assert.equal(f.root.game.messages.has('native-save'),false);
+  assert.equal(f.state().status,'uncertain');assert.ok(!JSON.stringify(f.state()).includes('受众不相容'));
+ }else{const result=await f.run();assert.equal(result.check.blind,true);assert.deepEqual(result.check.whisper,['gm']);assert.equal(result.check.flags.pf2e.context.messageMode,'blind')}
  await settled();assert.equal(f.remainingHooks(),0);
 }));
 for(const wrong of ['origin','dc','type','degree','target'])test(`a native card with altered ${wrong} cannot confirm the target-save operation`,()=>setup({wrongCard:card=>{

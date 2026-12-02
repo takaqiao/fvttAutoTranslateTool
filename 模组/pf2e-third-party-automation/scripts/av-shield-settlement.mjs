@@ -173,7 +173,7 @@ export function createAvShieldSettlement({game,fromUuid,queue,loadEffect,immunit
   if(av(effect)?.kind!=='shield'||!params.shieldBlockRequest||params.final)return {params};
   const {damage}=params,options=Array.from(params.rollOptions??[]),sources=markers(options,sourcePrefix),token=params.token?.document??params.token;
   const match=sources.length===1&&/^([^:]+):(0|[1-9]\d*)$/.exec(sources[0].slice(sourcePrefix.length));
-  if(!match||!token?.uuid||!Number.isFinite(damage?.total)||damage.total<=0||markers(options,claimPrefix).length)throw new UserFacingError('动态护盾需要伤害卡与目标 Token。');
+  if(!match||!token?.uuid||!Number.isFinite(damage?.total)||damage.total<=0||markers(options,claimPrefix).length)throw new UserFacingError('动态护盾需要伤害卡与目标指示物。');
   const [,messageId,index]=match,rollIndex=Number(index),tracked=getRollContext?.(damage);
   if(tracked?tracked.messageId!==messageId||tracked.rollIndex!==rollIndex:game.messages.get(messageId)?.rolls?.[rollIndex]!==damage)throw Error('动态护盾的伤害掷骰与原卡不匹配。');
   const physical=damage.instances?.length&&damage.instances.every(i=>['bludgeoning','piercing','slashing','bleed'].includes(i.type));

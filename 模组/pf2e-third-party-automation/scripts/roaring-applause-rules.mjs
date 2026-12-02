@@ -29,8 +29,8 @@ export function assessRoaringCast({game,actor,item,entry,user=game?.user,options
 /** Bind the original public target; spatial and sensory legality belongs to the table. */
 export function validateRoaringTarget({game,actor,token,targets}={}){
  const scene=token?.parent;
- if(!scene||game.scenes?.get(scene.id)!==scene||scene.tokens?.get(token.id)!==token||token.documentName!=='Token'||token.actor!==actor||token.hidden||!token.object)throw new UserFacingError('需要当前场景中准确的公开施法者Token。');
- if(!Array.isArray(targets)||targets.length!==1)throw new UserFacingError('当前接入需要一个实际目标Token。');
+ if(!scene||game.scenes?.get(scene.id)!==scene||scene.tokens?.get(token.id)!==token||token.documentName!=='Token'||token.actor!==actor||token.hidden||!token.object)throw new UserFacingError('需要当前场景中准确的公开施法者指示物。');
+ if(!Array.isArray(targets)||targets.length!==1)throw new UserFacingError('当前接入需要一个实际目标指示物。');
  const target=targets[0];
  if(target?.documentName!=='Token'||target.parent!==scene||scene.tokens.get(target.id)!==target||!target.object||target.hidden||!['character','npc','familiar'].includes(target.actor?.type)||target.actor.isDead===true)throw new UserFacingError('目标已改变或不是可确认的公开生物目标。');
  return target;

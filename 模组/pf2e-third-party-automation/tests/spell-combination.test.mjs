@@ -8,6 +8,9 @@ import {createDualStrikeAutomation} from '../scripts/dual-strike-automation.mjs'
 import {createNativeCastEvents} from '../scripts/amp-cast-events.mjs';
 import {createBravery} from '../scripts/bravery.mjs';
 import {registerUsageEvents} from '../scripts/usage-events.mjs';
+import {createNativeTargetSaves,selectNativeTargetSaveOwner} from '../scripts/native-target-saves.mjs';
+import {UserFacingError} from '../scripts/errors.mjs';
+import {createNativeChooser} from '../scripts/native-context.mjs';
 import {createActivityResultLifecycle} from '../scripts/activity-result-lifecycle.mjs';
 let api={};try{api=await import('../scripts/spell-combination.mjs')}catch(e){if(e.code!=='ERR_MODULE_NOT_FOUND')throw e}
 const NS='pf2e-third-party-automation',S={strike:'Compendium.pf2e.actionspf2e.Item.QDW9H8XLIjuW2fE4',swipe:'Compendium.pf2e.feats-srd.Item.Fs88vjez9px2mmrC',combination:'Compendium.pf2e.actionspf2e.Item.zUWj4zmBNWOTzeFJ'};
@@ -68,7 +71,76 @@ const handoff=f=>{f.game.users.activeGM={id:'new-gm'}};
 test('a PC target save is dispatched to its owner and closing it never rolls on GM',()=>setup({spellSave:true},async f=>{
  f.targetDocs[0].actor.type='character';let requested=0;
  const use=runWith(f,{runTargetSave:async(context,request)=>{requested++;assert.equal(context.sourceItem.uuid,f.spell.uuid);assert.equal(context.target,f.targetDocs[0]);assert.equal(request.statistic,'reflex');return {status:'cancelled'};}});
- await assert.rejects(use(),/豁免|取消/);assert.equal(requested,1);assert.equal(f.calls.filter(c=>c.kind==='save').length,0);assert.equal(f.calls.filter(c=>c.kind==='payment').length,1);
+ const card=observeUsageCard(f,{resolveAction:f.provider.resolveAction,executeUsage:use});
+ await card.create();assert.equal(f.message.flags[NS].usage.status,'cancelled');assert.match(card.render(),/已取消.*手动/);assert.deepEqual(card.errors,[]);card.stop();
+ assert.equal(f.message.flags[NS].spellCombinationUse.state,'cancelled');await assert.rejects(use(),/重试/);
+ assert.equal(requested,1);assert.equal(f.calls.filter(c=>c.kind==='save').length,0);assert.equal(f.calls.filter(c=>c.kind==='payment').length,1);
+ assert.equal(f.calls.filter(c=>c.kind==='attack').length,1);assert.equal(f.calls.filter(c=>c.kind==='weapon-damage').length,0);
+}));
+for(const choice of [null,undefined,'unknown'])test(`GM target owner selection: ${choice===null?'close':String(choice)} on a paid Spellstrike card`,()=>setup({spellSave:true},async f=>{
+ const target=f.targetDocs[0].actor;target.type='character';
+ for(const id of ['owner1','owner2'])f.game.users.set(id,{id,active:true});
+ target.testUserPermission=user=>user.isGM||user.id.startsWith('owner');
+ const choose=createNativeChooser({game:f.game,show:async()=>choice});
+ const service=createNativeTargetSaves({game:f.game,scope:'spell-combination',choose});
+ service.register({Hooks:{},socket:{register(){},executeAsUser(){assert.fail('no owner was selected')}}});
+ const use=runWith(f,{runTargetSave:service.run}),card=observeUsageCard(f,{resolveAction:f.provider.resolveAction,executeUsage:use});
+ await card.create();const usage=f.message.flags[NS].usage;
+ assert.equal(usage.status,choice===null?'cancelled':'error');assert.equal(f.message.flags[NS].spellCombinationUse.state,usage.status);
+ if(choice===null){assert.match(card.render(),/手动/);assert.deepEqual(card.errors,[]);}else assert.match(card.errors[0],/无效/);
+ assert.equal(f.calls.filter(c=>c.kind==='payment').length,1);assert.equal(f.calls.filter(c=>c.kind==='attack').length,1);
+ assert.ok(f.messages.every(m=>!m.flags?.[NS]?.nativeTargetSaves));card.stop();
+}));
+test('closing a second Spell Swipe save preserves the first settlement and never repeats its die or either attack',()=>setup({kind:'swipe',spellSave:true,multi:true},async f=>{
+ f.targetDocs[1].actor.type='character';
+ const use=runWith(f,{runTargetSave:async()=>({status:'cancelled'})}),result=await use();
+ assert.equal(result.status,'cancelled');assert.match(result.result,/手动/);await assert.rejects(use(),/重试/);
+ assert.equal(f.calls.filter(c=>c.kind==='attack').length,2);assert.equal(f.calls.filter(c=>c.kind==='save').length,1);
+ assert.equal(f.calls.filter(c=>c.kind==='weapon-damage').length,1);assert.equal(f.calls.filter(c=>c.kind==='payment').length,1);
+ assert.deepEqual(f.messages.filter(m=>m.flags?.[NS]?.spellCombinationDamage).map(m=>m.flags[NS].spellCombinationDamage.targetUuid),[f.targetDocs[0].uuid]);
+}));
+test('uncertain PC target saves are errors and retain the paid spell',()=>setup({spellSave:true},async f=>{
+ f.targetDocs[0].actor.type='character';
+ const use=runWith(f,{runTargetSave:async()=>({status:'uncertain'})});
+ await assert.rejects(use(),/未确认|未完成/);assert.equal(f.message.flags[NS].spellCombinationUse.state,'error');
+ assert.equal(f.calls.filter(c=>c.kind==='payment').length,1);
+}));
+test('owner selection rejects a non-null value outside the offered list',async()=>{
+ const game={user:{id:'gm',isGM:true},users:new Map(['a','b'].map(id=>[id,{id,active:true}]))};
+ const actor={id:'pc',uuid:'Actor.pc',testUserPermission:()=>true};
+ await assert.rejects(selectNativeTargetSaveOwner({game,actor,choose:async()=>'unlisted'}),/无效/);
+});
+test('private target-owner error details stay off both public spell activity flags',()=>setup({spellSave:true},async f=>{
+ f.targetDocs[0].actor.type='character';
+ const use=runWith(f,{runTargetSave:async({sourceMessage,target})=>{
+  sourceMessage.flags[NS].nativeTargetSaves={request:{scope:'spell-combination',binding:{targetUuid:target.uuid},status:'uncertain'}};
+  throw new UserFacingError('hidden target, degree and DC');
+ }});
+ const card=observeUsageCard(f,{resolveAction:f.provider.resolveAction,executeUsage:use});
+ await card.create();assert.equal(f.message.flags[NS].usage.status,'error');assert.match(card.render(),/GM/);
+ assert.doesNotMatch(JSON.stringify(f.message.flags[NS]),/hidden target/);assert.doesNotMatch(card.render(),/hidden target/);card.stop();
+}));
+for(const hidden of ['blind Strike','hidden check results'])test(`closing a target save after ${hidden} gives only a private handoff on the public card`,()=>setup({spellSave:true},async f=>{
+ if(hidden==='blind Strike'){
+  const create=f.Message.create;f.Message.create=data=>create(data.flags?.[NS]?.spellCombinationAttack?{...data,blind:true,whisper:['gm']}:data);
+ }else f.game.pf2e={settings:{metagame:{results:false}}};
+ f.targetDocs[0].actor.type='character';const use=runWith(f,{runTargetSave:async()=>({status:'cancelled'})});
+ const card=observeUsageCard(f,{resolveAction:f.provider.resolveAction,executeUsage:use});
+ await card.create();assert.equal(f.message.flags[NS].usage.status,'cancelled');assert.match(card.render(),/能看到掷骰的人/);
+ assert.doesNotMatch(card.render(),/豁免|命中|失败|target0|伤害/);card.stop();
+}));
+test('an NPC native save returning null without a confirmed close remains a failure',()=>setup({spellSave:true},async f=>{
+ f.targetDocs[0].actor.getStatistic=()=>({check:{roll:async()=>null}});
+ await assert.rejects(f.use(),/未完成|未确认/);assert.equal(f.message.flags[NS].spellCombinationUse.state,'error');
+}));
+test('the GM closing the matching NPC save dialog keeps the paid Spellstrike on the original card',()=>setup({spellSave:true},async f=>{
+ const events=new Map(),Hooks={on(name,fn){events.set(name,fn);return name},off(name){events.delete(name)}};
+ f.targetDocs[0].actor.getStatistic=()=>({check:{async roll(opts){
+  const accepted=await new Promise(resolve=>{const app={context:{options:new Set(opts.extraRollOptions)},resolve};events.get('renderCheckModifiersDialog')?.(app);app.resolve(false)});
+  assert.equal(accepted,false);return null;
+ }}});
+ const use=runWith(f,{Hooks});assert.equal((await use()).status,'cancelled');
+ assert.equal(f.message.flags[NS].spellCombinationUse.state,'cancelled');assert.equal(events.size,0);
 }));
 test('a PC target native degree continues the already paid spell with its selected overlay and no GM save',()=>setup({spellSave:true,overlays:true},async f=>{
  f.targetDocs[0].actor.type='character';let requested=0;
@@ -711,6 +783,15 @@ test('a paid native Cast cancelling at the firearm choice remains a single recor
  const casts=paidBooming(f);f.actor.system.actions.push({...f.actor.system.actions[0],item:{...f.weapons[0],id:'otherGun'}});
  const use=runWith(f,{volatileSparkEnabled:true,nativeCasts:casts,chooseSetup:async()=>null});const result=await use();await assert.rejects(use(),/重试|未完成/);
  assert.equal(result.status,'cancelled');assert.equal(f.actor.system.resources.focus.value,2);assert.deepEqual(expended(f),[]);assert.equal(f.calls.filter(c=>c.kind==='attack').length,0);
+}));
+test('closing a later Booming Blast save keeps the shot, first frightened result, focus and recharge',()=>setup({targets:3,charged:false},async f=>{
+ const casts=paidBooming(f);let frightened=0,requested=0;
+ f.targetDocs[0].actor.increaseCondition=async()=>{frightened++};f.targetDocs[1].actor.type='character';
+ const use=runWith(f,{volatileSparkEnabled:true,nativeCasts:casts,runTargetSave:async()=>{requested++;return {status:'cancelled'}}});
+ const result=await use();assert.equal(result.status,'cancelled');assert.match(result.result,/已充能/);assert.match(result.result,/手动/);
+ await assert.rejects(use(),/重试/);assert.equal(frightened,1);assert.equal(requested,1);assert.equal(f.calls.filter(c=>c.kind==='attack').length,1);
+ assert.equal(f.calls.filter(c=>c.kind==='save').length,1);assert.equal(f.actor.system.resources.focus.value,2);assert.deepEqual(expended(f),[]);
+ assert.equal(f.message.flags[NS].spellCombinationUse.state,'cancelled');
 }));
 function observeUsageCard(f,provider){
  const hooks=new Map(),errors=[];

@@ -1,6 +1,7 @@
 import {MODULE_ID as M} from './rules.mjs';
 import {getSourceId,isActiveGM} from './native-context.mjs';
 import {SerialActions} from './runtime.mjs';
+import {requestTargetSaveForCard,rollNativeTargetSave} from './native-target-saves.mjs';
 import {SPIRITUAL_SCAR_SOURCE} from './spiritual-scar-native.mjs';
 import {SCAR_SLOWED,createSpiritualScarExpiry} from './spiritual-scar-expiry.mjs';
 import {SPIRITUAL_SCAR_WORLDS} from './world-gates.mjs';
@@ -38,12 +39,16 @@ export function createSpiritualScarFollowup({game,fromUuid=globalThis.fromUuid,H
    demand(result===damageMessage&&same(read(damageMessage),after),'后续认领没有保存');await check();return after;
   }
   let record=read(damageMessage);await check();
-  if(record){demand(matches(record),'后续认领范围不一致');demand(record.status==='done','已有未确认的检定或效果操作');return {status:'done',messageId:record.messageId,effectId:record.effectId??null}}
+  if(record){
+   demand(matches(record),'后续认领范围不一致');
+   if(record.status==='manual'&&record.reason==='save-cancelled')return {status:'manual',reason:record.reason};
+   demand(record.status==='done','已有未确认的检定或效果操作');return {status:'done',messageId:record.messageId,effectId:record.effectId??null};
+  }
   const ability=await check(),statistic=fiend.getStatistic?.('will');demand(typeof statistic?.roll==='function','魔族缺少原生意志检定');
   demand(claim.expiry?.actorUuid===actor.uuid&&claim.expiry?.tokenUuid===claim.tokenUuid&&Number.isFinite(claim.expiry?.startTime),'缺少原始一轮到期范围');
   record=await save(null,{...identity,privacy:privateCard,status:'rolling'});
   try{
-   let card,creations=0;
+   let card,creations=0,cancelled=false,publicationError;
    // Hook the final published native card, preserving check middleware that
    // stages drafts or modifies degrees before its original callback runs.
    const pc=fiend.type==='character';
@@ -53,7 +58,7 @@ export function createSpiritualScarFollowup({game,fromUuid=globalThis.fromUuid,H
     try{
      demand(isActiveGM(game)&&game.users.activeGM?.id===leader&&userId===game.user.id&&author(message)===game.user.id&&opts.includes(marker(claim.nonce))&&c.type==='saving-throw'&&pf.origin?.uuid===ability.uuid&&pf.origin.actor===actor.uuid&&creations===0,'原生豁免卡的范围或隐私无法验证');
      message.updateSource({...privateCard,[`flags.${M}.spiritualScarSave`]:{nonce:claim.nonce,damageMessageId:damageMessage.id}});creations++;return true;
-    }catch(error){onError(error);return false}
+    }catch(error){publicationError=error;onError(error);return false}
    });
    try{
     await check();
@@ -62,11 +67,23 @@ export function createSpiritualScarFollowup({game,fromUuid=globalThis.fromUuid,H
     if(pc){
      demand(typeof runTargetSave==='function'&&fiendToken,'缺少目标角色的玩家豁免连接');
      const dc=typeof actor.classDC.dc==='number'?actor.classDC.dc:actor.classDC.dc.value;
-     const result=await runTargetSave({sourceActor:actor,sourceItem:ability,sourceMessage:damageMessage,target:fiendToken},{statistic:'will',action:'spiritual-scar',dc:{slug:'class',value:dc},traits:[...ability.system.traits.value],options:['action:spiritual-scar',marker(claim.nonce),'inflicts:slowed'],messageMode:privateCard.blind?'blind':privateCard.whisper.length?'gm':'public',minimumPrivacy:privateCard});
-     demand(result.status==='rolled','目标玩家的原生豁免已取消');card=result.check;await card.update({[`flags.${M}.spiritualScarSave`]:{nonce:claim.nonce,damageMessageId:damageMessage.id}});creations=1;
-    }else await statistic.roll({token:fiendToken??undefined,origin:actor,item:ability,action:'spiritual-scar',dc:{slug:'class'},traits:[...ability.system.traits.value],extraRollOptions:['action:spiritual-scar',marker(claim.nonce),'inflicts:slowed'],messageMode:privateCard.blind?'blind':privateCard.whisper.length?'gm':'public',skipDialog:false,event:null,createMessage:true,callback:(_roll,_outcome,message)=>{demand(!card,'原生豁免回调重复');card=message}});
+     const result=await requestTargetSaveForCard(runTargetSave,{sourceActor:actor,sourceItem:ability,sourceMessage:damageMessage,target:fiendToken},{statistic:'will',action:'spiritual-scar',dc:{slug:'class',value:dc},traits:[...ability.system.traits.value],options:['action:spiritual-scar',marker(claim.nonce),'inflicts:slowed'],messageMode:privateCard.blind?'blind':privateCard.whisper.length?'gm':'public',minimumPrivacy:privateCard});
+     cancelled=result?.status==='cancelled';
+     if(!cancelled){
+      demand(result?.status==='rolled'&&result.check,'目标玩家的原生豁免未确认');card=result.check;
+      await card.update({[`flags.${M}.spiritualScarSave`]:{nonce:claim.nonce,damageMessageId:damageMessage.id}});creations=1;
+     }
+    }else{
+     const result=await rollNativeTargetSave({Hooks,marker:marker(claim.nonce),native:()=>statistic.roll({token:fiendToken??undefined,origin:actor,item:ability,action:'spiritual-scar',dc:{slug:'class'},traits:[...ability.system.traits.value],extraRollOptions:['action:spiritual-scar',marker(claim.nonce),'inflicts:slowed'],messageMode:privateCard.blind?'blind':privateCard.whisper.length?'gm':'public',skipDialog:false,event:null,createMessage:true,callback:(_roll,_outcome,message)=>{demand(!card,'原生豁免回调重复');card=message}})});
+     cancelled=result.cancelled;
+    }
    }finally{if(hook!==null)Hooks.off('preCreateChatMessage',hook)}
    await check();
+   if(publicationError)throw publicationError;
+   if(cancelled&&!card&&creations===0){
+    const manual={status:'manual',reason:'save-cancelled'};
+    await save(record,{...record,...manual});return manual;
+   }
    const pf=card?.flags?.pf2e,c=pf?.context,roll=card?.rolls?.[0],degree=OUTCOMES.indexOf(c?.outcome);
    demand(creations===1&&game.messages.get(card?.id)===card&&card?.isCheckRoll===true&&author(card)===(pc?card.flags?.[M]?.nativeTargetSave?.saveUserId:game.user.id)&&card.actor?.uuid===fiend.uuid&&card.speaker?.actor===fiend.id&&card.rolls.length===1&&c?.type==='saving-throw'&&c.action==='spiritual-scar'&&c.origin?.actor===actor.uuid&&c.target?.actor===fiend.uuid&&(!fiendToken||c.target.token===fiendToken.uuid&&`Scene.${card.speaker.scene}.Token.${card.speaker.token}`===fiendToken.uuid)&&pf.origin?.actor===actor.uuid&&pf.origin.uuid===ability.uuid&&c.dc?.slug==='class'&&Number.isFinite(c.dc.value)&&c.dc.value>0&&c.options?.includes(marker(claim.nonce))&&roll._evaluated===true&&roll.toJSON?.()?.evaluated===true&&Number.isFinite(roll.total)&&degree>=0&&roll.options?.degreeOfSuccess===degree&&same(privacy(card),privateCard)&&card.flags?.[M]?.spiritualScarSave?.nonce===claim.nonce,'最终原生意志结果不一致');
    record=await save(record,{...record,status:'rolled',messageId:card.id,...pc?{}:{degree,dc:c.dc.value}});
@@ -81,7 +98,7 @@ export function createSpiritualScarFollowup({game,fromUuid=globalThis.fromUuid,H
    }else record=await save(record,{...record,status:'done',effectId:null});
    return {status:'done',messageId:record.messageId,effectId:record.effectId};
   }catch(error){
-   if(record&&same(read(damageMessage),record))await save(record,{...record,status:'uncertain',reason:String(error.message??error).slice(0,500)}).catch(onError);
+   if(record&&same(read(damageMessage),record))await save(record,{...record,status:'uncertain'}).catch(onError);
    throw error;
   }
  })}

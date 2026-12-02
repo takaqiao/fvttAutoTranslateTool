@@ -4,10 +4,13 @@ import {fixture} from './glimpse-fixture.mjs';
 import {createGlimpseProvider} from '../scripts/glimpse-of-redemption.mjs';
 import {findGlimpseClaim,provenGlimpseReactionCard,resolveGlimpseSource} from '../scripts/glimpse-source.mjs';
 import {MODULE_ID as M} from '../scripts/rules.mjs';
-import {runDamagePipeline} from '../scripts/native-context.mjs';
+import {isUnappliedDamageError,runDamagePipeline} from '../scripts/native-context.mjs';
+import {isChoiceCancelled} from '../scripts/errors.mjs';
+import {registerUsageEvents,usageStatusHTML} from '../scripts/usage-events.mjs';
+import {submitDialog} from './eldamon-dialog-fixture.mjs';
 import {registerWorldFeatureSettings} from '../scripts/world-gates.mjs';
 function patch(doc,changes){for(const [path,value] of Object.entries(changes)){const keys=path.split('.');let at=doc;for(const k of keys.slice(0,-1))at=at[k]??={};at[keys.at(-1)]=structuredClone(value)}}
-function setup(decisions=['use','resist'],{nativePublisher=false,reactionRestriction,onUnsupported}={}){
+function setup(decisions=['use','resist'],{nativePublisher=false,reactionRestriction,onUnsupported,nativeChoice=false,show,socket}={}){
  const f=fixture();f.game.modules=new Map();f.game.world={id:'ujx5r8oipw7ercdr'};f.game.system={id:'pf2e',version:'8.5.1'};f.ally.attributes={resistances:[]};f.ally.getContextualClone=()=>({attributes:{resistances:[{type:'all-damage',value:7,test:()=>true,getDoubledValue:()=>7}]}});
  const callbacks=new Map(),Hooks={on:(k,fn)=>{const a=callbacks.get(k)??[];a.push(fn);callbacks.set(k,a);return fn},off:()=>{}},emit=(k,...args)=>{for(const fn of callbacks.get(k)??[])fn(...args)};
  const payments=[],calls=[],followups=[],choices=[],unsupported=[];
@@ -15,7 +18,7 @@ function setup(decisions=['use','resist'],{nativePublisher=false,reactionRestric
  const compat={ready:()=>true,template:()=>({type:'effect',system:{rules:[{key:'Resistance',type:'all-damage',value:'@item.origin.level+2'}]}}),apply:async context=>{assert.equal(await context.authorize(),true);followups.push(context.nonce);return {effectId:'condition'}}};
  const resources={snapshot:async c=>({combatant:c}),available:s=>s.combatant.flags['pf2e-reaction'].state,reserve:()=>({changes:{'flags.pf2e-reaction.state':false},proof:{key:'state',before:true,after:false,consumed:true}}),release:async()=>({'flags.pf2e-reaction.state':true})};
  const publishUse=async({ability,token,claim})=>{const message={id:`use${claim.nonce}`,uuid:`ChatMessage.use${claim.nonce}`,author:f.user,speaker:{actor:ability.actor.id,scene:token.parent.id,token:token.id},rolls:[],flags:{pf2e:{origin:{uuid:ability.uuid,actor:ability.actor.uuid,type:'action'}}},async update(data){patch(this,data)}};f.game.messages.set(message.id,message);return message};
- const provider=createGlimpseProvider({game:f.game,reactionRestriction,fromUuid:f.fromUuid,getRollContext:roll=>roll===f.roll?f.source:null,compat,reactionResources:resources,onUnsupported:onUnsupported??(context=>unsupported.push(context)),choose:async context=>{choices.push(context.actor.uuid);return typeof decisions==='function'?decisions(context):decisions.shift()},publishUse:nativePublisher?undefined:publishUse});provider.register({Hooks});
+ const provider=createGlimpseProvider({game:f.game,reactionRestriction,fromUuid:f.fromUuid,getRollContext:roll=>roll===f.roll?f.source:null,compat,reactionResources:resources,onUnsupported:onUnsupported??(context=>unsupported.push(context)),choose:nativeChoice?undefined:async context=>{choices.push(context.actor.uuid);return typeof decisions==='function'?decisions(context):decisions.shift()},show,publishUse:nativePublisher?undefined:publishUse});provider.register({Hooks,socket});
  async function apply({zero=false,fail=false,missing=false,foreign=false}={}){return runDamagePipeline({actor:f.ally,params:f.params,providers:[provider],apply:params=>provider.wrapNativeDamage(f.ally,params,async actual=>{
   calls.push(actual);if(!missing){const m={id:`receipt${calls.length}`,uuid:`ChatMessage.receipt${calls.length}`,author:f.user,speaker:{actor:f.ally.id,scene:f.scene.id,token:f.allyToken.id},flags:{pf2e:{origin:{actor:f.enemy.uuid,uuid:f.item.uuid,type:f.item.type},context:{type:'damage-taken',options:[...actual.rollOptions??[]]},appliedDamage:zero||actual.damage===0?null:{uuid:f.ally.uuid,isHealing:false,updates:[{path:'system.attributes.hp.value',value:1}],persistent:[]}}},updateSource(data){patch(this,data)}};if(foreign)m.flags.pf2e.origin.uuid='wrong';emit('preCreateChatMessage',m,{}, {},f.user.id);f.game.messages.set(m.id,m);emit('createChatMessage',m,{},f.user.id)}if(fail)throw Error('native reply lost');return 'native result';}),onError:e=>f.errors.push(e.message)})}
  f.errors=[];return {...f,provider,compat,resources,apply,payments,calls,followups,choices,unsupported,emit};
@@ -54,7 +57,16 @@ test('Resist pays real generic resource and ledger together; true zero receipt s
 test('Repent enters native exactly once as zero final and disables shield; no Enfeebled',async()=>{const f=setup(['use','repent']);f.params.shieldBlockRequest=true;await f.apply();assert.equal(f.calls.length,1);assert.equal(f.calls[0].damage,0);assert.equal(f.calls[0].final,true);assert.equal(f.calls[0].shieldBlockRequest,false);assert.deepEqual(f.followups,[])});
 test('decline keeps original native damage and spends nothing',async()=>{const f=setup(['decline']);await f.apply();assert.equal(f.calls[0].damage,f.roll);assert.equal(f.payments.length,0)});
 test('mindless enemy forces Resist without asking enemy; other immunities do not',async()=>{const f=setup(['use']);f.enemy.system.traits.value=['mindless'];await f.apply();assert.deepEqual(f.choices,[f.champion.uuid]);assert.equal(f.followups.length,1)});
-test('closed enemy choice stops before native with no payment',async()=>{const f=setup(['use',null]);await assert.rejects(f.apply(),/选择/);assert.equal(f.calls.length,0);assert.equal(f.payments.length,0)});
+test('closing the champion dialog passes the original damage to the next step',async t=>{
+ const f=setup(undefined,{nativeChoice:true}),previous=globalThis.foundry;
+ t.after(()=>globalThis.foundry=previous);
+ globalThis.foundry={applications:{api:{DialogV2:{wait:submitDialog('close')}}}};
+ assert.equal(await f.apply(),'native result');assert.equal(f.calls.length,1);assert.equal(f.calls[0],f.params);assert.equal(f.payments.length,0);
+});
+test('closed enemy choice stops before native with no payment',async()=>{
+ const f=setup(['use',null]);await assert.rejects(f.apply(),isChoiceCancelled);
+ assert.equal(f.calls.length,0);assert.equal(f.payments.length,0);
+});
 for(const [name,options]of[['missing receipt',{missing:true}],['foreign origin',{foreign:true}],['native transport failed',{fail:true}]])test(`${name} stays uncertain and does not grant a condition`,async()=>{const f=setup();try{await f.apply(options)}catch{}assert.equal(f.calls.length,1);assert.equal(f.followups.length,0);assert.equal(f.combat.turns[1].flags['pf2e-reaction'].state,false);assert.ok(f.errors.length||options.fail);await assert.rejects(f.apply(),/已处理|重复/)});
 test('unknown unbound source near an aura skips automation and leaves native damage intact',async()=>{const f=setup();f.source.messageId='unknown';assert.equal(await f.apply(),'native result');assert.equal(f.calls.length,1);assert.equal(f.calls[0],f.params);assert.equal(f.payments.length,0);assert.equal(f.choices.length,0);assert.equal(f.unsupported.length,1)});
 for(const format of ['inline','macro'])test(`Risky Surgery ${format} damage applies once without a reaction scope or payment`,async()=>{
@@ -161,6 +173,63 @@ function originalCardText(f){
  f.emit('renderChatMessageHTML',f.message,root);
  return root.children.flatMap(section=>section.children.map(p=>p.textContent)).join('\n');
 }
+function manualUsage(f){
+ const hooks=new Map(),errors=[];
+ registerUsageEvents({game:f.game,Hooks:{on:(name,fn)=>hooks.set(name,fn),off(){}},fromUuid:f.fromUuid,
+  resolveAction:f.provider.resolveAction,requiresActualUse:f.provider.requiresActualUse,executeUsage:f.provider.executeUsage,
+  tracksFrequency:null,onError:error=>errors.push(error)});
+ const message={id:'manual-use',author:f.user,speaker:{actor:f.champion.id,scene:f.scene.id,token:f.championToken.id},rolls:[],
+  flags:{pf2e:{origin:{type:'action',actor:f.champion.uuid,uuid:f.ability.uuid}},[M]:{usageInput:{actualUse:true}}},
+  async update(changes){patch(this,changes)}};
+ f.game.messages.set(message.id,message);
+ return {message,errors,process:()=>hooks.get('createChatMessage')(message,{},f.user.id)};
+}
+for(const outcome of ['closed','resist','missing value','invalid value','timeout','disconnected'])test(`a manual Glimpse card follows the enemy decision on the damage card: ${outcome}`,async t=>{
+ const championDialog=Promise.withResolvers(),championOpened=Promise.withResolvers(),enemyOpened=Promise.withResolvers(),enemyDialog=Promise.withResolvers();
+ const previous=globalThis.foundry,remoteHandlers=new Map();
+ t.after(()=>globalThis.foundry=previous);
+ globalThis.foundry={applications:{api:{DialogV2:{wait:submitDialog(outcome==='closed'?'close':'choice-1')}}}};
+ const socket={register(){},async executeAsUser(route,userId,payload){
+  if(route==='glimpse:status')return {ok:true};
+  assert.equal(route,'glimpse:choice');assert.equal(userId,enemyOwner.id);enemyOpened.resolve();
+  const value=await enemyDialog.promise;
+  if(['closed','resist'].includes(outcome))return remoteHandlers.get(route).call({socketdata:{userId:f.user.id}},payload);
+  return value===undefined?{ok:true}:{ok:true,value};
+ }};
+ const show=()=>{championOpened.resolve();return championDialog.promise};
+ const f=setup(undefined,{nativeChoice:true,show,socket});f.message.isContentVisible=true;
+ const enemyOwner={id:'enemy-owner',active:true,isGM:false};f.game.users.set(enemyOwner.id,enemyOwner);f.enemy.testUserPermission=user=>user===f.user||user===enemyOwner;
+ const peer=createGlimpseProvider({game:{...f.game,user:enemyOwner},fromUuid:f.fromUuid});
+ peer.register({Hooks:{on(){}},socket:{register:(name,handler)=>remoteHandlers.set(name,handler)}});
+ const usage=manualUsage(f),work=f.apply();await championOpened.promise;
+ const processed=usage.process();await enemyOpened.promise;
+ await assert.rejects(f.apply(),/等待中/);
+ assert.match(originalCardText(f),/选择忏悔或抗拒/);
+ const whileWaiting=usage.message.flags[M].usage.status;
+ if(outcome==='timeout'||outcome==='disconnected')enemyDialog.reject(Error(outcome));
+ else enemyDialog.resolve(outcome==='invalid value'?'other':undefined);
+ const [result,card]=await Promise.allSettled([work,processed]);assert.equal(card.status,'fulfilled');
+ championDialog.resolve(null);
+ assert.equal(whileWaiting,'pending');
+ const flag=usage.message.flags[M].usage;
+ if(outcome==='resist'){
+  assert.equal(result.status,'fulfilled');assert.equal(flag.status,'done');assert.doesNotMatch(flag.result,/正在等待/);
+  assert.ok(provenGlimpseReactionCard(usage.message,f.champion,f.game));assert.equal(f.calls.length,1);
+  return;
+ }
+ assert.equal(result.status,'rejected');assert.ok(isUnappliedDamageError(result.reason));
+ assert.equal(f.calls.length,0);assert.equal(f.payments.length,0);assert.equal(f.followups.length,0);
+ assert.equal(usage.message.flags[M].glimpseUse,undefined);
+ if(outcome==='closed'){
+  assert.ok(isChoiceCancelled(result.reason));assert.equal(flag.status,'cancelled');assert.match(flag.result,/未扣.*伤害.*未应用/);
+  assert.match(originalCardText(f),/未扣反应.*伤害尚未应用/);assert.deepEqual(usage.errors,[]);
+ }else{
+  assert.equal(isChoiceCancelled(result.reason),false);assert.equal(flag.status,'error');assert.equal(flag.userFacing,false);
+  assert.match(originalCardText(f),/中断/);assert.doesNotMatch(usageStatusHTML(flag),/timeout|disconnected|未经证明/);
+ }
+ // A fresh attempt on the same damage card is allowed after this unpaid attempt.
+ assert.equal(await f.apply(),'native result');assert.equal(f.calls.length,1);assert.equal(f.payments.length,0);
+});
 test('the original damage card names each waiting operator before spending and reads the final payment from the ledger',async()=>{
  const waiting=[];
  const f=setup(context=>{
@@ -182,6 +251,22 @@ test('closed enemy decision, refund and uncertain payment have distinct original
  const refund=setup();refund.message.isContentVisible=true;refund.ally.getContextualClone=()=>({attributes:{resistances:[]}});
  await assert.rejects(refund.apply(),/抗力/);assert.match(originalCardText(refund),/反应已退回/);
  const unknown=setup();unknown.message.isContentVisible=true;await unknown.apply({missing:true});assert.match(originalCardText(unknown),/已扣普通反应.*GM 确认/);
+});
+test('a paid reaction whose remote Use card never syncs stays uncertain after the receipt timeout',async t=>{
+ const published=Promise.withResolvers();
+ const socket={register(){},async executeAsUser(route){
+  if(route==='glimpse:status')return {ok:true};
+  assert.equal(route,'glimpse:card');published.resolve();return {ok:true,value:'missing-use-card'};
+ }};
+ const f=setup(['use','resist'],{nativePublisher:true,socket});f.message.isContentVisible=true;
+ const owner={id:'champion-owner',active:true,isGM:false};f.game.users.set(owner.id,owner);f.champion.testUserPermission=user=>user===f.user||user===owner;
+ t.mock.timers.enable({apis:['setTimeout']});
+ const work=f.apply();await published.promise;await new Promise(resolve=>setImmediate(resolve));
+ t.mock.timers.tick(15000);
+ await assert.rejects(work,error=>isUnappliedDamageError(error)&&!isChoiceCancelled(error)&&/消息同步超时/.test(error.message));
+ assert.equal(f.calls.length,0);assert.equal(f.combat.turns[1].flags['pf2e-reaction'].state,false);
+ assert.match(originalCardText(f),/已扣普通反应.*GM 确认/);
+ await assert.rejects(f.apply(),/不能重复执行/);
 });
 test('the GM sees level and merged-attack limits on the original damage card without spending',async()=>{
  const f=setup();f.message.isContentVisible=true;f.champion.level=9;

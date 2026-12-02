@@ -6,7 +6,7 @@ import {salubriousFeat,unsupportedTreatmentFeat,treatmentTiers,treatmentOutcome,
 import {assertSource,assertPatient,assertClaimPrivacy,currentToken,contextFor,claimOf,fail} from './salubrious-kiss-context.mjs';
 
 const finished=state=>['done','declined','manual'].includes(state);
-const audienceLabels={public:'公开',gm:'私密给 GM',blind:'暗骰给 GM',self:'仅自己可见'};
+const audienceLabels={public:'公开',gm:'暗骰（掷骰者和 GM 可见）',blind:'盲骰（仅 GM 可见）',self:'仅自己可见'};
 
 /** Optional treatment starts from the committed Refocus receipt. */
 export function createSalubriousKiss({game,fromUuid=globalThis.fromUuid,choose,executor,validateRefocusNote,runExclusive}={}){
@@ -53,7 +53,7 @@ export function createSalubriousKiss({game,fromUuid=globalThis.fromUuid,choose,e
     validateTarget();assertPatient({game,actor,token,target,user});
     const mode=audienceLabels[claim.privacy?.mode??'public'],patient=publicTargetName(target,{game,user});
     const selected=await choose({kind:'manual-treatment',actor,user,title:'仙露三吻',prompt:`同段十分钟的再聚能已完成。${detail}`,cancel:'only-refocus',choices:[
-     {value:'manual',label:`手动为${patient}施治：先确认免疫和掷骰可见范围（原为「${mode}」，保留暗骰限制），掷神秘${claim.dc?`（DC ${claim.dc}）`:''}，应用结果并登记免疫，从本段开始计时`},
+     {value:'manual',label:`手动为${patient}施治：先确认免疫，按原可见范围「${mode}」掷神秘${claim.dc?`（DC ${claim.dc}）`:''}，应用结果并登记免疫，从本段开始计时`},
      {value:'only-refocus',label:'仅保留本次再聚能'},
     ]});
     const priorState=claim.state;

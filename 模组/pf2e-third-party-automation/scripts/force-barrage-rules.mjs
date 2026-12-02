@@ -39,10 +39,10 @@ export function assessForceBarrageCard({game,message}={}){
  * GM and player canvases need not render the same lighting, floor or token. */
 export function validateForceBarrageTargets({game,actor,token,targets}={}){
  const scene=token?.parent;
- if(!scene||game.scenes?.get(scene.id)!==scene||scene.tokens?.get(token.id)!==token||token.documentName!=='Token'||token.actor!==actor)throw new UserFacingError('需要当前场景中本角色的原始来源 Token。');
- if(!Array.isArray(targets)||targets.length<1||targets.length>15||new Set(targets.map(t=>t?.uuid)).size!==targets.length)throw new UserFacingError('请选择 1 至 15 个不同的目标 Token。');
+ if(!scene||game.scenes?.get(scene.id)!==scene||scene.tokens?.get(token.id)!==token||token.documentName!=='Token'||token.actor!==actor)throw new UserFacingError('需要当前场景中本角色的原始来源指示物。');
+ if(!Array.isArray(targets)||targets.length<1||targets.length>15||new Set(targets.map(t=>t?.uuid)).size!==targets.length)throw new UserFacingError('请选择 1 至 15 个不同的目标指示物。');
  for(const target of targets){
-  if(target?.documentName!=='Token'||target.parent!==scene||scene.tokens.get(target.id)!==target||!['character','npc','familiar'].includes(target.actor?.type))throw new UserFacingError('分弹目标需要是同一场景中仍存在的生物 Token。');
+  if(target?.documentName!=='Token'||target.parent!==scene||scene.tokens.get(target.id)!==target||!['character','npc','familiar'].includes(target.actor?.type))throw new UserFacingError('分弹目标需要是同一场景中仍存在的生物指示物。');
  }
  return targets;
 }

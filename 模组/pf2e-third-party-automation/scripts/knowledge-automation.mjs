@@ -359,7 +359,7 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
     }else await stat.check.roll({dc:{value:dc,visible:true},skipDialog:false,event:null,extraRollOptions:['action:strategist-stance'],callback:settle});return result;
    }
    let allocated=!!frequencyReceipt,safeRefund=true;try{
-   const targets=await resolveMessageTargets(message,{fromUuid});if(targets.length!==1||!targets[0].object||targets[0].actor.uuid===actor.uuid)throw new UserFacingError('请为本次动作选中一个可见的生物Token。');const target=targets[0];
+   const targets=await resolveMessageTargets(message,{fromUuid});if(targets.length!==1||!targets[0].object||targets[0].actor.uuid===actor.uuid)throw new UserFacingError('请为本次动作选中一个可见的生物指示物。');const target=targets[0];
    if(!game.combat?.started||!timing(actor))throw new UserFacingError('出谋划策需要角色已加入遭遇。');
     const uses=item.system.frequency?.value??item.system.frequency?.max??1;if(!frequencyReceipt&&uses<1)throw new UserFacingError('出谋划策本轮次数已用尽。');
     if(!allocated&&item.system.frequency){
@@ -524,7 +524,16 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
    }
    if(!state?.paid||state.applied||state.userId!==game.user.id||expired(state.timing)||!root?.ownerDocument)return;
    const button=root.ownerDocument.createElement('button');button.type='button';button.textContent=`继续选择策略（d20 = ${state.die}）`;
-   button.addEventListener('click',()=>Promise.resolve(isActiveGM(game)?resumeDevise(message,game.user):socket.executeAsUser('knowledge-devise-resume',game.users.activeGM.id,{messageId:message.id})).catch(report));
+   button.addEventListener('click',async()=>{
+    try{
+     if(isActiveGM(game))await resumeDevise(message,game.user);
+     else{
+      const gm=game.users.activeGM;
+      if(!gm||!socket)throw new UserFacingError('策略骰已保留，请等主 GM 上线后再继续选择。');
+      await socket.executeAsUser('knowledge-devise-resume',gm.id,{messageId:message.id});
+     }
+    }catch(error){report(error);}
+   });
    (root.querySelector?.('.message-content')??root).append(button);
   });
   if(socket)for(const method of ['claim','complete'])socket.register(`knowledge-${method}`,async function(payload){try{const user=game.users.get(this.socketdata.userId);return {ok:true,value:method==='claim'?await claimAttack(payload,user):await completeAttack(payload.receipt,payload.result,user)}}catch(e){return failedReply(e)}});

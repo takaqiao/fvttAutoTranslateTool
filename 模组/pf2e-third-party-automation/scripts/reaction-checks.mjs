@@ -285,7 +285,7 @@ export function createReactionChecks({game,reactionRestriction,fromUuid=globalTh
   const checkTarget=()=>{
    requireReactionGM();
    if(target?(target.parent?.tokens?.get(target.id)!==target||target.actor!==recipient):game.actors.get(recipient.id)!==recipient)throw new UserFacingError('针对讯问的原目标已改变。');
-   if(origin&&(origin.parent?.tokens?.get(origin.id)!==origin||origin.actor?.uuid!==actor.uuid))throw new UserFacingError('针对讯问的原棋子已改变。');
+   if(origin&&(origin.parent?.tokens?.get(origin.id)!==origin||origin.actor?.uuid!==actor.uuid))throw new UserFacingError('针对讯问的原指示物已改变。');
   };
   checkTarget();
   if(recipient.uuid===actor.uuid||recipient.isAllyOf?.(actor))throw new UserFacingError('针对讯问的目标必须是非盟友生物。');

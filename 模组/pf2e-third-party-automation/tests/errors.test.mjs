@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {AlreadyHandledError,ChoiceCancelled,UserFacingError,failedReply,isAlreadyHandled,isChoiceCancelled,isUserFacing,replyError} from '../scripts/errors.mjs';
+import {readFileSync} from 'node:fs';
+import {dirname,join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {AlreadyHandledError,ChoiceCancelled,UserFacingError,createModuleSocket,failedReply,isAlreadyHandled,isChoiceCancelled,isUserFacing,replyError} from '../scripts/errors.mjs';
 import * as context from '../scripts/native-context.mjs';
 import * as usage from '../scripts/usage-events.mjs';
 
@@ -43,4 +46,52 @@ test('a closed choice is its own kind, survives a socket reply, and ends the usa
  const rebuilt=replyError(failedReply(closed),'没有回复。');assert.equal(isChoiceCancelled(rebuilt),true);assert.equal(rebuilt.message,'已取消吞噬奴仆。');
  assert.deepEqual(context.cancelledUsage(closed),{status:'cancelled',result:'已取消吞噬奴仆。'});
  assert.throws(()=>context.cancelledUsage(new UserFacingError('请先举盾。')),/请先举盾/);
+});
+
+test('socketlib delivers classified failures to their caller and preserves existing reply formats',async()=>{
+ const path=process.env.FVTT_SOCKETLIB_SOURCE;
+ assert.ok(path,'FVTT_SOCKETLIB_SOURCE must point to socketlib');
+ const source=readFileSync(path,'utf8'),errors=await import(pathToFileURL(join(dirname(path),'errors.js')));
+ const instantiate=Function('game','foundry','errors','console','Hooks',
+  source.slice(source.indexOf('const RECIPIENT_TYPES'))+'\nreturn new SocketlibSocket("tpa","module");');
+ const peers=new Map(),remoteErrors=[],users=new Map(['gm','player'].map(id=>[id,{id,name:id,active:true}]));
+ function connect(id,other){
+  const game={userId:id,user:users.get(id),users,socket:{on(){},emit(_name,packet){
+   const data=JSON.parse(JSON.stringify(packet)),peer=peers.get(other);
+   if(data.handlerName)peer._handleRequest(data,id).catch(error=>remoteErrors.push(error));
+   else peer._handleResponse(data,id);
+  }}};
+  const connection=instantiate(game,{utils:{randomID:()=>crypto.randomUUID()}},errors,{error(){}},{once(){},on(){}});
+  peers.set(id,connection);return createModuleSocket(connection,id);
+ }
+ const gm=connect('gm','player'),player=connect('player','gm');
+ const reasons={user:new UserFacingError('请先选择角色。'),quiet:new AlreadyHandledError('已经处理。'),close:new ChoiceCancelled('已取消选择。'),internal:Error('private details')};
+ function choose(key,...args){
+  if(Object.hasOwn(reasons,key))throw reasons[key];
+  if(key==='arguments')return {sender:this.socketdata.userId,args};
+  return args[0];
+ }
+ for(const socket of [gm,player])socket.register('choose',choose);
+ for(const key of ['user','quiet','close']){
+  const original=reasons[key];
+  await assert.rejects(gm.executeAsUser('choose','player',key),e=>e!==original&&e.constructor===original.constructor&&e.message===original.message);
+ }
+ assert.deepEqual(await gm.executeAsUser('choose','player','arguments',false,0,'x'),{sender:'gm',args:[false,0,'x']});
+ for(const value of [null,false,0,{status:'cancelled'},{ok:false,userFacing:true,code:'existing'},{ok:true,value:'existing'}])
+  assert.deepEqual(await gm.executeAsUser('choose','player','value',value),value);
+ assert.equal(await gm.executeAsUser('choose','player','value'),undefined);
+ await assert.rejects(gm.executeAsUser('choose','gm','user'),e=>e===reasons.user);
+ await assert.rejects(gm.executeAsUser('choose','player','internal'),errors.SocketlibRemoteException);
+ // An older caller cannot decode a structured failure, and an older callee returns raw values.
+ await assert.rejects(peers.get('gm').executeAsUser('choose','player','user'),errors.SocketlibRemoteException);
+ assert.deepEqual(remoteErrors,[reasons.internal,reasons.user]);
+ peers.get('player').register('legacy',function(value){return {value,userId:this.socketdata.userId};});
+ gm.register('legacy',()=>{});
+ assert.deepEqual(await gm.executeAsUser('legacy','player',false),{value:false,userId:'gm'});
+ const notices=[];
+ for(const socket of [gm,player])socket.register('notice',function(...args){notices.push([this.socketdata.userId,...args]);});
+ await gm.executeForEveryone('notice','complete');
+ assert.deepEqual(notices,[['gm','complete'],['gm','complete']]);
+ users.get('player').active=false;
+ await assert.rejects(gm.executeAsUser('choose','player','close'),errors.SocketlibInvalidUserError);
 });

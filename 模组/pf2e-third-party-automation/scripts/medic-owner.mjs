@@ -29,7 +29,7 @@ export function createMedicOwner({game,fromUuid,context,execute,syncTimeoutMs=15
   const state=await waitFor(()=>{authority(requester);const state=activity(card);return state?.nativeKind?state:null;},['updateChatMessage']);
   if(state.nonce!==payload.nonce||state.userId!==game.user.id)throw Error('本客户端不是原医疗操作者。');
   const ctx=await context(card),healer=await fromUuid(state.healerUuid),target=await fromUuid(state.targetUuid);
-  if(healer?.actor!==ctx.actor||!target?.actor||state.targetActorUuid&&target.actor.uuid!==state.targetActorUuid)throw new UserFacingError('原医疗Token不存在。');
+  if(healer?.actor!==ctx.actor||!target?.actor||state.targetActorUuid&&target.actor.uuid!==state.targetActorUuid)throw new UserFacingError('原医疗指示物不存在。');
   const guard=()=>{
    authority(requester);const current=activity(card);
    if(game.messages.get(card.id)!==card||game.user!==ctx.user||!ctx.user.active||!ctx.actor.testUserPermission(ctx.user,'OWNER')||ctx.actor.items.get(ctx.item.id)!==ctx.item||ctx.actor.flags?.[MODULE_ID]?.medicUses?.[state.nonce]!==card.id||current?.nonce!==state.nonce||current.nativeKind!==state.nativeKind||current.healerUuid!==healer.uuid||current.targetUuid!==target.uuid||state.targetActorUuid&&target.actor?.uuid!==state.targetActorUuid||current.userId!==ctx.user.id||!['rolling','treatment'].includes(current.status))throw Error('原医疗执行身份或状态已变化，不能重复执行。');

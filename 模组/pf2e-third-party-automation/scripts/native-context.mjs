@@ -163,7 +163,7 @@ export function createNativeChooser({game,send,show=showNativeChoice}){
   if(typeof cancel==='string')payload.cancel=cancel;
   if(mode==='communalHealing')payload.mode=mode;
   const selected=user.id===game.user.id?await show(payload):await send(user.id,payload);
-  if(selected===null||selected===undefined||selected===false)return null;
+  if(selected===null||selected===false)return null;
   if(!options.some(option=>option.value===selected))throw Error('收到无效的规则选择。');
   return selected;
  };

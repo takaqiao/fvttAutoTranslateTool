@@ -25,7 +25,7 @@ export function createGlimpseExpiry({game,onError=reportError}={}){
  async function settle(effect){return queue.run(effect.uuid??`${effect.actor?.uuid}.${effect.id}`,async()=>{
   const record=effect.flags?.[M]?.glimpseExpiry;if(!isActiveGM(game)||!present(effect)||record?.status!=='armed'||!exact(effect,record))return;
   const {combat,combatant,token}=scope(record);
-  if(!combat?.started||!combatant||combatant.actor?.uuid!==record.actorUuid||combatant.token?.uuid!==record.tokenUuid||token?.actor?.uuid!==record.actorUuid)return finite(effect,record,'原遭遇、参战者或 token 不再存在');
+  if(!combat?.started||!combatant||combatant.actor?.uuid!==record.actorUuid||combatant.token?.uuid!==record.tokenUuid||token?.actor?.uuid!==record.actorUuid)return finite(effect,record,'原遭遇、参战者或指示物不再存在');
   if(JSON.stringify(order(combat))!==JSON.stringify(record.order))return finite(effect,record,'先攻顺序或数值已改变');
   if(combat.round<record.startRound||combat.round===record.startRound&&combat.turn<record.startTurn)return finite(effect,record,'遭遇轮次回退');
   const ended=combatant.flags?.pf2e?.roundOfLastTurnEnd;

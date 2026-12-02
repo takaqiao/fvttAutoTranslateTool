@@ -169,7 +169,7 @@ export function startLocalAutomation({game,Hooks,fromUuid,libWrapper,socket,onEr
  }):Promise.resolve(panelActions);
  const manual=[
   '组合施法、消耗次数的活动和伤害反应请从动作或伤害卡继续。先看卡上已扣的次数、法术位、反应和已应用的伤害，再处理附加效果。',
-  '使用断天剑·碎地拳时，带实际使用标记的动作卡可用于选定武器。',
+  '使用断天剑，碎地拳时，带实际使用标记的动作卡可用于选定武器。',
  ];
  if(!native.checkRoll)manual.push('PF2e 的 Check.roll 接口不可用。昼夜规律师、肝胆俱裂和无需惊慌的检定请手动掷骰，结果待 GM 确认。');
  else if(ownerChecks)manual.push('昼夜规律师、肝胆俱裂和无需惊慌可从实际使用卡发起，由原操作者投骰。');

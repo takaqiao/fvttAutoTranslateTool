@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {MODULE_ID,SOURCES} from '../scripts/rules.mjs';
+import {ChoiceCancelled} from '../scripts/errors.mjs';
 let usage={};try{usage=await import('../scripts/usage-events.mjs')}catch(e){if(e.code!=='ERR_MODULE_NOT_FOUND')throw e;}
 const fn=name=>{assert.equal(typeof usage[name],'function',`${name} is implemented`);return usage[name]};
 const actor={id:'actor',uuid:'Actor.actor',type:'character',testUserPermission:u=>u.id==='player'};
@@ -174,6 +175,12 @@ test('reportError keeps an already-handled event to a debug line',t=>{
  assert.equal(error.name,'AlreadyHandledError');assert.equal(fn('isAlreadyHandled')(error),true);assert.equal(fn('isUserFacing')(error),false);
  reportError(error,{notify:text=>notices.push(text)});
  assert.deepEqual(notices,[]);assert.equal(logged.mock.callCount(),0);assert.deepEqual(debug.mock.calls[0].arguments,[MODULE_ID,'另一窗口正在处理这张卡。']);
+});
+test('a cancellation outside a usage card reports its instructions once',t=>{
+ const logged=t.mock.method(console,'error',()=>{}),notices=[];
+ fn('reportError')(new ChoiceCancelled('未扣反应。可在伤害卡上重试。'),{notify:text=>notices.push(text)});
+ assert.deepEqual(notices,['未扣反应。可在伤害卡上重试。']);
+ assert.equal(logged.mock.callCount(),0);
 });
 test('an already-handled usage closes its own pending card as not repeated and reports nothing',async t=>{
  const h=harness({executeUsage:async()=>{throw new usage.AlreadyHandledError('这条消息已经结算。')}});h.m.flags[MODULE_ID]={usageInput:{actualUse:true}};

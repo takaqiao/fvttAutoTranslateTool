@@ -38,7 +38,7 @@ export function checkMeleeTargets({game,canvas,message,actor,origin},targets,sou
  if(game.messages.get(message.id)!==message||originalFeatCardActor(game,message,source)!==actor||actor.canAct===false||actor.isDead)throw new UserFacingError('专长卡、角色所有权或行动能力已改变。');
  // Character Strike passes only its actor to PF2e RollContext, which prefers the first controlled linked token.
  const linked=actor.getActiveTokens(true,true),nativeOrigin=linked.find(t=>t.object?.controlled)??linked[0];
- if(!isCurrentSceneToken(origin,game)||origin.parent!==canvas?.scene||origin.parent.id!==message.speaker.scene||origin.actor!==actor||nativeOrigin!==origin)throw new UserFacingError(`请控制专长卡上发起者的 Token，再使用${ability}。`);
+ if(!isCurrentSceneToken(origin,game)||origin.parent!==canvas?.scene||origin.parent.id!==message.speaker.scene||origin.actor!==actor||nativeOrigin!==origin)throw new UserFacingError(`请控制专长卡上发起者的指示物，再使用${ability}。`);
  if(!targets.length)throw new UserFacingError('请用 T 选定所选武器触及内的敌人。');
  for(const {token,defender} of targets){
   if(!isCurrentSceneToken(token,game)||token.parent!==origin.parent||token.actor!==defender||!defender.isOfType('creature')||

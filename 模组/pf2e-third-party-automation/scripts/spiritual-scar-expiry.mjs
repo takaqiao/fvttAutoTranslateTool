@@ -59,7 +59,7 @@ export function createSpiritualScarExpiry({game,onError=reportError}={}){
   if(!receipt||receipt.flags?.pf2e?.appliedDamage?.isReverted||!combat?.started)return remove(effect);
   if(r.status==='fallback')return;
   const combatant=combat.turns.find(c=>c.id===r.combatantId),parts=r.tokenUuid?.split('.'),token=parts?.length===4&&parts[0]==='Scene'&&parts[2]==='Token'?game.scenes.get(parts[1])?.tokens.get(parts[3]):null;
-  if(!combatant||combatant.actor?.uuid!==r.actorUuid||combatant.token!==token||token?.actor?.uuid!==r.actorUuid)return fallback(effect,r,'来源参战者或 token 已改变');
+  if(!combatant||combatant.actor?.uuid!==r.actorUuid||combatant.token!==token||token?.actor?.uuid!==r.actorUuid)return fallback(effect,r,'来源参战者或指示物已改变');
   if(!same(order(combat),r.order))return fallback(effect,r,'先攻顺序或数值已改变');
   if(combat.round<r.startRound||combat.round===r.startRound&&combat.turn<r.startTurn)return fallback(effect,r,'遭遇轮次回退');
   const started=combatant.flags?.pf2e?.roundOfLastTurn;

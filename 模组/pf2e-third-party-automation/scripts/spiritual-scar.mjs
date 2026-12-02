@@ -1,5 +1,6 @@
 import {MODULE_ID as M} from './rules.mjs';
 import {SerialActions} from './runtime.mjs';
+import {cardStatusHTML} from './card-markup.mjs';
 import {getSourceId,isActiveGM,showNativeChoice,validateNativeChoices,markUnappliedDamageError} from './native-context.mjs';
 import {reactionPermitted,requireReactionPermitted} from './reaction-restriction.mjs';
 import {withReactionReservation,genericReactionAvailable,genericReactionSpent,shieldEncounter} from './reaction-budget.mjs';
@@ -19,6 +20,7 @@ const owned=(actor,user)=>user?.active===true&&actor?.testUserPermission?.(user,
 const receiptField=snapshot=>key(snapshot).replaceAll('.',':');
 const receiptPath=snapshot=>`flags.${M}.spiritualScarApplications.${receiptField(snapshot)}`;
 const receipt=(actor,snapshot)=>actor?.flags?.[M]?.spiritualScarApplications?.[receiptField(snapshot)];
+const cancelledSaveNotice='本次反应与每日次数已消耗。请手动完成精神伤痕的意志豁免，并按结果处理缓慢。';
 const alreadyApplied=()=>markUnappliedDamageError(new UserFacingError('本次原伤害已有精神伤痕结算记录，不能重复执行。'));
 function applicationSource(actor,params,source){
  const token=params.token?.document??params.token;
@@ -59,7 +61,7 @@ export function createSpiritualScarReceiptGuard({game,getRollContext}){
  * no public resource grant. A verified follow-up implementation is required. */
 export function createSpiritualScarProvider({game,fromUuid=globalThis.fromUuid,getRollContext,nativeAdapter,followup,reactionRestriction,
  reactionResources=createShieldReactionResources({game,reactionRestriction}),useLedger=createSpiritualScarUseLedger({game,fromUuid}),choose,show=showNativeChoice,originalUse,
- compileResistance=compileSpiritualScarResistance,withResistance=withSpiritualScarResistance,onError=console.error,onManual=()=>globalThis.ui?.notifications?.warn?.('精神伤痕本次抗力来源无法区分，后续意志豁免请手动处理。'),onUnsupported=()=>globalThis.ui?.notifications?.warn?.('合并伤害照常结算；本次精神伤痕请手动处理，没有消耗反应或每日次数。')}={}){
+ compileResistance=compileSpiritualScarResistance,withResistance=withSpiritualScarResistance,onError=console.error,onManual=({reason})=>globalThis.ui?.notifications?.warn?.(reason==='save-cancelled'?cancelledSaveNotice:'精神伤痕本次抗力来源无法区分，后续意志豁免请手动处理。'),onUnsupported=()=>globalThis.ui?.notifications?.warn?.('合并伤害照常结算；本次精神伤痕请手动处理，没有消耗反应或每日次数。')}={}){
  const live=new Map(),plans=new WeakSet(),authorizations=new Map(),pendingWaits=new Set(),queue=new SerialActions();let socket,installation,disposeObserver,closed=false;
  const ready=()=>!closed&&SPIRITUAL_SCAR_WORLDS.has(game.world?.id)&&game.system?.id==='pf2e'&&nativeAdapter?.nativeBridgeDiagnostic?.().ready===true&&followup?.ready?.()===true&&game.pf2e?.settings?.iwr!==false&&!game.modules?.get('pf2e-auto-action-tracker')?.active;
  const {hasReceipt,indexClaims}=createScarReceiptIndex(game);
@@ -252,7 +254,13 @@ export function createSpiritualScarProvider({game,fromUuid=globalThis.fromUuid,g
     if(followed.status==='manual'){result.status='manual';result.reason=followed.reason??'followup-manual';}
    }
    if(result.status==='manual')onManual({claim,message,reason:result.reason});
-   await updateClaim(claim.nonce,{status:'done',receiptId:message.id,followup:result.status,manualReason:result.reason??null});return true;
+   await updateClaim(claim.nonce,{status:'done',receiptId:message.id,followup:result.status,manualReason:result.reason??null});
+   if(result.reason==='save-cancelled'){
+    const use=game.messages.get(claim.messageId),flags=use?.flags?.[M];
+    if(flags?.spiritualScarInput?.nonce===claim.nonce&&flags.usage?.action==='spiritual-scar:use')
+     await use.update({[`flags.${M}.usage.status`]:'waiting',[`flags.${M}.usage.result`]:cancelledSaveNotice}).catch(onError);
+   }
+   return true;
   }catch(error){await uncertain(claim,error);throw error;}
  }
  async function rpc(method,payload){
@@ -323,6 +331,12 @@ export function createSpiritualScarProvider({game,fromUuid=globalThis.fromUuid,g
   if(installation)return;closed=false;socket=api;const ids=[];const on=(event,fn)=>ids.push([event,Hooks.on(event,fn)]);installation={Hooks,ids};
   on('preUpdateItem',(item,changes,options,userId)=>useLedger.preparePayment(item,changes,options,userId));on('updateItem',(item,changes,options,userId)=>useLedger.observePayment(item,changes,options,userId));on('preCreateChatMessage',(...args)=>{try{return decorateUse(...args)}catch(error){onError(error);return false}});on('preCreateChatMessage',decorateDamage);on('createChatMessage',capture);
   on('createCombatant',indexClaims);on('updateCombatant',indexClaims);
+  on('renderChatMessageHTML',(message,html)=>{
+   const followup=message.flags?.[M]?.spiritualScarFollowup,el=html?.[0]??html;
+   el?.querySelector?.('.tpa-spiritual-scar-manual')?.remove();
+   if(followup?.status==='manual'&&followup.reason==='save-cancelled'&&message.isContentVisible)
+    (el?.querySelector?.('.message-content')??el)?.insertAdjacentHTML?.('beforeend',cardStatusHTML([{label:'下一步',text:cancelledSaveNotice}],{className:'tpa-spiritual-scar-manual'}));
+  });
   disposeObserver=nativeAdapter.addNativeObserver(observe,{matches:(_actor,params)=>plans.has(params?.[brand])});
   const handle=(name,fn)=>socket?.register(`scar:${name}`,async function(payload){try{return {ok:true,value:await fn(payload,game.users.get(this.socketdata.userId))}}catch(error){return failedReply(error)}});
   for(const[name,fn]of [['request',request],['native',beginNative],['complete',complete],['pay',payLocal]])handle(name,fn);

@@ -113,6 +113,21 @@ test('a no-op reaction resource write cannot authorize original daily Use merely
 test('a failed follow-up result is not marked as fully completed',async()=>{
  const f=await fixture();f.followup.apply=async()=>undefined;await assert.rejects(f.run());assert.equal(f.combatant.flags[M].spiritualScarClaims[0].status,'uncertain');assert.equal(f.calls.uses,1);
 });
+test('a closed follow-up save keeps the reaction paid and the manual Will instruction visible on the damage card',async()=>{
+ const f=await fixture();f.followup.apply=async({claim,damageMessage})=>{
+  const use=f.game.messages.get(claim.messageId);
+  await use.update({[`flags.${M}.usage`]:{action:'spiritual-scar:use',status:'done',result:'等待本次伤害结算。',frequencyReceipt:{id:'paid'}}});
+  await damageMessage.update({[`flags.${M}.spiritualScarFollowup`]:{status:'manual',reason:'save-cancelled'}});
+  return {status:'manual',reason:'save-cancelled'};
+ };
+ await f.run();const claim=f.combatant.flags[M].spiritualScarClaims[0],damage=f.game.messages.get(claim.receiptId);
+ assert.equal(claim.status,'done');assert.equal(claim.followup,'manual');assert.equal(claim.manualReason,'save-cancelled');
+ const use=f.game.messages.get(claim.messageId).flags[M].usage;assert.equal(use.status,'waiting');assert.match(use.result,/手动.*意志豁免/);assert.deepEqual(use.frequencyReceipt,{id:'paid'});
+ assert.equal(f.ability.system.frequency.value,0);assert.equal(f.combatant.flags['pf2e-reaction'].state,false);assert.equal(f.calls.manual[0].reason,'save-cancelled');
+ const render=()=>{let html='';f.Hooks.call('renderChatMessageHTML',damage,{insertAdjacentHTML:(_position,value)=>{html+=value}});return html};
+ damage.isContentVisible=true;assert.match(render(),/手动.*意志豁免/);damage.isContentVisible=false;assert.equal(render(),'');
+ await assert.rejects(f.run(),/重复/);assert.equal(f.calls.uses,1);assert.equal(f.calls.native,1);
+});
 test('same-label and mixed-prevention ambiguity retain the valid resistance use and explicitly defer only the follow-up',async()=>{
  const f=await fixture(),other={applicationLabel:'Spirit from Fiends',value:30};f.actor.attributes.resistances.push(other);await f.run();assert.equal(f.calls.uses,1);assert.equal(f.calls.followups.length,0);assert.equal(f.calls.manual[0].reason,'same-label-resistance');assert.deepEqual(f.actor.attributes.resistances,[other]);
  const g=await fixture();await g.run({applications:[{category:'immunity',type:'Fire',adjustment:-3},{category:'resistance',type:'Spirit from Fiends',adjustment:-7,ignored:false}]});assert.equal(g.calls.manual[0].reason,'combined-damage-prevention');assert.equal(g.calls.followups.length,0);assert.equal(g.calls.uses,1);

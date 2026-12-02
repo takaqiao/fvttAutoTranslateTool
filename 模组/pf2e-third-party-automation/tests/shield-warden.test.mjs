@@ -89,7 +89,7 @@ test('a recipient-only player hands the original damage back to the GM before he
 test('native Undo shows the check on the original card after the effect is gone, without saving private names to its content',async()=>{
  const f=fixture(),message=await f.budget.applyDamage(f.target.actor,f.params,f.apply);
  message.flags.pf2e.appliedDamage.isReverted=true;
- assert.match(f.render(message).text,/罗格斯.*11.*HP.*武罗.*耐久待 GM 确认.*反应已用/);
+ assert.match(f.render(message).text,/罗格斯.*11.*HP.*武罗.*盾牌生命值待 GM 确认.*反应已用/);
  assert.match(f.render(message).text,/确认.*实际.*扣/);assert.equal(f.render(message).saved,'');
  f.shield.sheet={opened:0,render(){this.opened++}};f.shield.testUserPermission=user=>user.isGM;
  const [status,buttons]=f.render(message).nodes[0].children;
@@ -185,7 +185,7 @@ test('a historical borrowed shield receipt without a combatant outcome still exp
  const f=fixture(),message=await f.budget.applyDamage(f.target.actor,f.params,f.apply);
  f.holder.token.combatant=null;message.flags.pf2e.appliedDamage.isReverted=true;
  const {text}=f.render(message);
- assert.match(text,/11.*HP/);assert.match(text,/武罗.*耐久待 GM 确认/);
+ assert.match(text,/11.*HP/);assert.match(text,/武罗.*盾牌生命值待 GM 确认/);
  assert.match(text,/撤销伤害不会返还.*反应/);assert.doesNotMatch(text,/反应已用/);
  message.flags.pf2e.appliedDamage.updates=[{path:'system.attributes.hp.temp',value:3}];
  assert.match(f.render(message).text,/3.*临时 HP/);assert.doesNotMatch(f.render(message).text,/恢复了? 11/);

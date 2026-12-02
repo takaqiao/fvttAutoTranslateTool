@@ -22,16 +22,16 @@ function checkTargets({game,canvas,message,actor,targets}){
  if(game.messages.get(message.id)!==message||originalActor(game,message)!==actor)throw new UserFacingError('专长卡、角色或所有权已改变。');
  if(actor.canAct===false||!actor.itemTypes.weapon.some(w=>w.isEquipped&&w.isMelee&&w.handsHeld===2))throw new UserFacingError('猪突猛进需要能够行动，并且正双手持用一件近战武器。');
  const scene=canvas?.scene,origin=scene?.tokens.get(message.speaker.token);
- if(scene?.id!==message.speaker.scene||origin?.actor!==actor)throw new UserFacingError('请在专长卡对应的场景和角色 Token 上使用猪突猛进。');
+ if(scene?.id!==message.speaker.scene||origin?.actor!==actor)throw new UserFacingError('请在专长卡对应的场景和角色指示物上使用猪突猛进。');
  if(!targets.length||targets.length>5)throw new UserFacingError('请用 T 选定一至五个相邻生物，再点这张卡上的推撞按钮。');
  if(game.modules?.get('pf2e-multi-target-checks')?.active&&game.user.targets.size>1)throw new UserFacingError('Multi-Target Checks 会对当前多选目标重复处理检定。请逐次只选一个目标，手动推撞，每次都用同一个 MAP。');
  // Shove takes the actor's first active origin. StatisticCheck reselects its target from the actor as well.
  const origins=actor.getActiveTokens(false,true);
- if(origins.length!==1||origins[0]!==origin)throw new UserFacingError('推撞无法确定发起者 Token。请按正确的 Token、强韧 DC 和修正手动掷运动。');
+ if(origins.length!==1||origins[0]!==origin)throw new UserFacingError('推撞无法确定发起者的指示物。请按正确的指示物、强韧 DC 和修正手动掷运动。');
  for(const token of targets){
-  if(!token||scene.tokens.get(token.id)!==token||token.object?.document!==token||token.actor===actor||!token.actor?.isOfType('creature'))throw new UserFacingError('目标必须是本场景中其他生物的 Token。');
+  if(!token||scene.tokens.get(token.id)!==token||token.object?.document!==token||token.actor===actor||!token.actor?.isOfType('creature'))throw new UserFacingError('目标必须是本场景中其他生物的指示物。');
   const active=token.actor.getActiveTokens(true,true);
-  if(active.length!==1||active[0]!==token)throw new UserFacingError('推撞无法确定目标 Token。请按正确的 Token、强韧 DC 和修正手动掷运动。');
+  if(active.length!==1||active[0]!==token)throw new UserFacingError('推撞无法确定目标指示物。请按正确的指示物、强韧 DC 和修正手动掷运动。');
   if(!Number.isFinite(token.actor.getStatistic('fortitude')?.dc?.value))throw new UserFacingError('目标没有可用的强韧 DC，请手动掷运动。');
  }
  return origin;

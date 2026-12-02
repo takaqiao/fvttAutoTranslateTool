@@ -5,7 +5,7 @@ import {UserFacingError} from './errors.mjs';
 const values=c=>Array.from(c?.values?.()??c??[]);
 
 export function defensiveAdvanceContext({game,actor,token}){
- if(actor?.type!=='character'||actor.canAct===false||actor.isDead||actor.hasCondition?.('unconscious')||!isCurrentSceneToken(token,game)||token.actor!==actor)throw new UserFacingError('列盾突进的角色或原Token现在不能行动。');
+ if(actor?.type!=='character'||actor.canAct===false||actor.isDead||actor.hasCondition?.('unconscious')||!isCurrentSceneToken(token,game)||token.actor!==actor)throw new UserFacingError('列盾突进的角色或原指示物现在不能行动。');
  const encounter=shieldEncounter(actor,token,game);
  if(encounter&&encounter.index!==encounter.combat.turn)throw new UserFacingError('列盾突进需要角色自己的回合。');
  return {turn:encounter?`${encounter.combat.id}:${encounter.combat.round}:${encounter.combat.turn}`:null};

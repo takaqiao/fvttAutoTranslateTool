@@ -57,7 +57,7 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
  function liveEnrollment(scope){
   const item=scope.item,actor=item.actor,original=item.original??item;
   if(enrollments.get(scope.castNonce)!==scope||scope.closed||scope.user!==game.user||scope.user.active!==true||game.users.activeGM?.id!==scope.invocation.gmId||game.actors?.get(actor.id)!==actor||actor.items.get(original.id)!==original||actor.items.get(scope.entry.id)!==scope.entry||!actor.testUserPermission(scope.user,'OWNER')||!sameInput(scope.input,input(item,scope.options))||scope.options.messageMode!=='public')throw Error('本次原生施法的调用能力已失效。');
-  const token=sourceToken(actor);if(token.tokenUuid!==scope.tokenContext.tokenUuid||token.token!==scope.tokenContext.token)throw new UserFacingError('本次施法的准确来源Token已改变。');
+  const token=sourceToken(actor);if(token.tokenUuid!==scope.tokenContext.tokenUuid||token.token!==scope.tokenContext.token)throw new UserFacingError('本次施法的来源指示物已改变。');
  }
  function invocationProof(payload,sender){
   const scope=enrollments.get(payload?.id);

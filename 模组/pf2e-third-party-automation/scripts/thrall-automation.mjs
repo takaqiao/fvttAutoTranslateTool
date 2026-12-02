@@ -54,10 +54,10 @@ export function createThrallAutomation({game,fromUuid=globalThis.fromUuid,choose
  const remaining=item=>item.system.frequency?.value??item.system.frequency?.max??0;
  async function sourceFor(actor,message,user){
   const {scene,token}=message.speaker??{};
-  if(scene&&token){const source=await fromUuid(`Scene.${scene}.Token.${token}`);if(source?.actor?.uuid!==actor.uuid)throw new UserFacingError('吞噬奴仆的使用者Token已改变。');return source;}
+  if(scene&&token){const source=await fromUuid(`Scene.${scene}.Token.${token}`);if(source?.actor?.uuid!==actor.uuid)throw new UserFacingError('吞噬奴仆使用者的指示物已改变。');return source;}
   const tokens=values(actor.getActiveTokens?.(true,true)).map(tokenDocument).filter(t=>t?.actor?.uuid===actor.uuid);
-  if(!tokens.length)throw new UserFacingError('吞噬奴仆需要场景中的使用者Token。');
-  const uuid=await pick(actor,user,'吞噬奴仆','选择使用者Token',tokens.map(t=>({value:t.uuid,label:t.name??actor.name})));
+  if(!tokens.length)throw new UserFacingError('吞噬奴仆需要场景中使用者的指示物。');
+  const uuid=await pick(actor,user,'吞噬奴仆','选择使用者的指示物',tokens.map(t=>({value:t.uuid,label:t.name??actor.name})));
   return tokens.find(t=>t.uuid===uuid);
  }
  async function executeUsage(context){
@@ -94,7 +94,7 @@ export function createThrallAutomation({game,fromUuid=globalThis.fromUuid,choose
      const scene=source?.parent,sourceActor=source?.actor;
      const assertSource=()=>{
       assertBase();
-      if(sourceActors.get(source)!==actor||sourceActor!==actor||!sourceBindings.get(source)?.current()||!scene||game.scenes.get(scene.id)!==scene||scene.tokens.get(source.id)!==source)throw new UserFacingError('吞噬奴仆的原始使用者Token已改变。');
+      if(sourceActors.get(source)!==actor||sourceActor!==actor||!sourceBindings.get(source)?.current()||!scene||game.scenes.get(scene.id)!==scene||scene.tokens.get(source.id)!==source)throw new UserFacingError('吞噬奴仆的原使用者的指示物已改变。');
      };
      assertSource();const targets=await resolveMessageTargets(message,{fromUuid});assertSource();
     const specified=message.flags?.[MODULE_ID]?.usageInput?.targetUuids??[];

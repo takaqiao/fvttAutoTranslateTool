@@ -94,7 +94,7 @@ import {BOB2_AUTOMATION_WORLDS,DEFENSIVE_ADVANCE_WORLDS,DESPERATE_PRAYER_WORLDS,
 import {registerWorldAutomationSettings} from './world-automation-settings.mjs';
 import {hasMaintenanceGap} from './maintenance-gap.mjs';
 import {startLocalAutomation,hasFullAutomationEntrypoints} from './local-automation.mjs';
-import {UserFacingError,failedReply,replyError} from './errors.mjs';
+import {UserFacingError,createModuleSocket,failedReply,replyError} from './errors.mjs';
 let socket,coordinator,cycle,maintenance,configuration,providers=[];
 let localAutomation,cycleRollAvailable=false;
 const report=error=>reportError(error);
@@ -123,7 +123,7 @@ Hooks.once('socketlib.ready',()=>{
  if(typeof globalThis.socketlib?.registerModule!=='function')return;
  const connection=globalThis.socketlib.registerModule(MODULE_ID);
  if(typeof connection?.register!=='function'||typeof connection.executeAsUser!=='function')return;
- socket=connection;
+ socket=createModuleSocket(connection,game.userId);
  damageUndo.register({socket});
  socket.register('native-choice',async function(payload){
   if(this.socketdata.userId!==game.users.activeGM?.id)throw Error('只有当前主GM可以请求规则选择。');

@@ -3,7 +3,7 @@ import {isActiveGM,getSourceId} from './native-context.mjs';
 import {VOLATILE_SPARK_SOURCES} from './volatile-spark.mjs';
 import {beforeNativeRoll} from './native-owner-operations.mjs';
 import {restrictNativePrivacy} from './manual-native-roll.mjs';
-import {UserFacingError} from './errors.mjs';
+import {UserFacingError,isUserFacing} from './errors.mjs';
 
 const values=c=>Array.from(c?.values?.()??c??[]),author=m=>m?.author?.id??m?.user?.id??m?.user;
 const states=m=>m?.flags?.[ID]?.nativeTargetSaves??{},copy=x=>structuredClone(x);
@@ -11,6 +11,24 @@ const outcomes=['criticalFailure','failure','success','criticalSuccess'];
 const sameBinding=(one,two)=>!!one&&!!two&&Object.entries(two).every(([key,value])=>one[key]===value);
 const failure=()=>Error('原生目标豁免的来源、拥有者或主GM已改变；结果未确认，不能自动重掷。');
 const owns=(actor,user)=>!!user?.active&&!user.isGM&&actor.testUserPermission?.(user,'OWNER')===true;
+
+/** PF2e can also return null before it opens a check dialog. */
+export async function rollNativeTargetSave({Hooks,marker,native,assertLive}){
+ let closed=false;
+ const roll=Hooks?.on?await beforeNativeRoll({Hooks,marker,native,assertLive,showDialog:true,commit:async()=>{},onDialogCancel:()=>{closed=true}}):await native();
+ return {roll,cancelled:closed&&roll===null};
+}
+
+/** After dispatch the player's error can describe a private roll. Keep those details off the source card. */
+export async function requestTargetSaveForCard(run,context,request,{hideResult=false}={}){
+ try{return await run(context,request)}catch(error){
+  const sent=Object.values(states(context.sourceMessage)).some(state=>state.binding?.targetUuid===context.target.uuid);
+  if(!sent&&!hideResult)throw error;
+  const Failure=isUserFacing(error)?UserFacingError:Error;
+  const message=hideResult?'请由能看到掷骰的人核对已有结果，再手动继续处理。':'目标豁免未确认。请 GM 核对投骰者和已有的豁免卡，再手动继续处理。';
+  throw new Failure(message,{cause:error});
+ }
+}
 
 export async function selectNativeTargetSaveOwner({game,actor,casterUser,choose}){
  const owners=values(game.users).filter(user=>owns(actor,user));
@@ -20,7 +38,8 @@ export async function selectNativeTargetSaveOwner({game,actor,casterUser,choose}
  if(candidates.length===1)return candidates[0];
  if(typeof choose!=='function')throw new UserFacingError('目标角色有多名在线拥有者，需要明确选择本次投骰者。');
  const id=await choose({actor,user:game.user,title:'目标豁免',prompt:'选择本次投豁免的在线玩家',choices:candidates.map(user=>({value:user.id,label:user.name??user.id}))});
- const user=candidates.find(user=>user.id===id);if(!user)throw new UserFacingError('已取消选择目标豁免玩家。');return user;
+ if(id===null)return null;
+ const user=candidates.find(user=>user.id===id);if(!user)throw Error('目标豁免玩家选择无效。');return user;
 }
 
 /** Target saves have their own authority binding. The source card's author and
@@ -64,11 +83,19 @@ export function createNativeTargetSaves({game,fromUuid=globalThis.fromUuid,choos
  function observe(read,invoke,assertLive){
   const initial=read();if(initial)return Promise.resolve(initial);
   if(!Hooks?.on)throw Error('缺少目标豁免回执监听接口。');
-  const listeners=[];let finish;
-  const saved=new Promise(resolve=>finish=resolve),inspect=()=>{try{const value=read();if(value){finish({value});return;}assertLive();}catch(error){finish({error});}};
+  const listeners=[];let finish,failureTimer;
+  const saved=new Promise(resolve=>finish=resolve),inspect=()=>{
+   try{
+    const value=read();
+    // The GM can see the uncertain stage before the owner's private exception.
+    if(value?.status==='uncertain')failureTimer??=setTimeout(()=>finish({value}),syncTimeoutMs);
+    else if(value){finish({value});return;}
+    assertLive();
+   }catch(error){finish({error});}
+  };
   for(const event of ['createChatMessage','updateChatMessage','deleteChatMessage','updateUser','userConnected','updateActor','deleteActor','updateToken','deleteToken','deleteItem'])listeners.push([event,Hooks.on(event,inspect)]);
   const reply=Promise.resolve().then(invoke).then(value=>({value}),error=>({error}));inspect();
-  return Promise.race([saved,reply]).then(result=>{if(result.error)throw result.error;return result.value;}).finally(()=>{for(const[event,id]of listeners)Hooks.off(event,id);});
+  return Promise.race([saved,reply]).then(result=>{if(result.error)throw result.error;return result.value;}).finally(()=>{clearTimeout(failureTimer);for(const[event,id]of listeners)Hooks.off(event,id);});
  }
  async function waitFor(read){
   if(read())return read();if(!Hooks?.on)throw failure();
@@ -162,12 +189,18 @@ export function createNativeTargetSaves({game,fromUuid=globalThis.fromUuid,choos
     }catch(error){publicationError=error;return false;}
    });
    try{
-    const roll=await beforeNativeRoll({Hooks,marker,showDialog:true,commit:async()=>{},assertLive:guard,native:()=>native.roll({origin:docs.actor,item,token:docs.target,dc:request.dc,action:request.action,traits:request.traits,extraRollOptions:options,messageMode:initialMode,skipDialog:false,event:null,createMessage:true,callback:(_roll,_outcome,message)=>{if(card)throw failure();card=message;}})});
+    const {cancelled}=await rollNativeTargetSave({Hooks,marker,assertLive:guard,native:()=>native.roll({origin:docs.actor,item,token:docs.target,dc:request.dc,action:request.action,traits:request.traits,extraRollOptions:options,messageMode:initialMode,skipDialog:false,event:null,createMessage:true,callback:(_roll,_outcome,message)=>{if(card)throw failure();card=message;}})});
     guard();if(publicationError)throw publicationError;
-    if(!roll&&!card)return await send('cancelled');
+    if(cancelled&&!card&&!created)return await observe(()=>{
+     const state=states(source)[binding.nonce];return state?.status==='done'&&state.cancelled===true&&{status:'cancelled'};
+    },()=>send('cancelled'),guard);
     if(!card||created!==1)throw Error('原生目标豁免没有唯一保存结果，不能重掷。');
     checkProof(binding,request,card);return await observe(()=>states(source)[binding.nonce]?.status==='done'&&{status:'rolled',messageId:states(source)[binding.nonce].messageId},()=>send('done',card.id),guard);
-   }catch(error){await send('uncertain').catch(()=>{});throw error;}
+   }catch(error){
+    // The GM also records uncertainty when the roll RPC rejects. A lost stage
+    // acknowledgement must not keep this player's native hooks or error pending.
+    void send('uncertain').catch(()=>{});throw error;
+   }
    finally{Hooks.off('preCreateChatMessage',hook);}
   })();ownerPending.set(key,task);task.finally(()=>{if(ownerPending.get(key)===task)ownerPending.delete(key);}).catch(()=>{});return task;
  }
@@ -181,6 +214,7 @@ export function createNativeTargetSaves({game,fromUuid=globalThis.fromUuid,choos
   }
   const originalActivity=scope==='spell-combination'?game.messages.get(sourceMessage.flags?.[ID]?.spellCombination?.activityMessageId):null;
   const user=await selectNativeTargetSaveOwner({game,actor:target.actor,casterUser:casterUser??game.users.get(author(originalActivity??sourceMessage)),choose});gm();
+  if(user===null)return {status:'cancelled'};
   const nonce=globalThis.foundry?.utils?.randomID?.()??globalThis.crypto.randomUUID(),binding={nonce,scope,requesterId:game.user.id,saveUserId:user.id,sourceMessageId:sourceMessage.id,sourceAuthorId:author(sourceMessage),sourceActorUuid:sourceActor.uuid,sourceItemUuid:sourceItem.uuid,targetUuid:target.uuid,targetActorUuid:target.actor.uuid};
   if(!binding.sourceAuthorId)throw failure();const docs=await resolve(binding);gm();live(binding,docs);
   const privateRequest=copy(request),entry={binding,docs,request:privateRequest};requests.set(nonce,entry);
@@ -194,7 +228,7 @@ export function createNativeTargetSaves({game,fromUuid=globalThis.fromUuid,choos
    const state=states(sourceMessage)[nonce];if(state?.status!=='done')throw failure();live(binding,docs,{completed:true});
    if(state.cancelled)return {status:'cancelled'};
    const card=await waitFor(()=>game.messages.get(state.messageId));return {status:'rolled',messageId:card.id,check:checkProof(binding,privateRequest,card)};
-  }catch(error){if(isActiveGM(game)&&states(sourceMessage)[nonce]?.status!=='done'){entry.terminal={status:'uncertain'};await save(sourceMessage,nonce,{...states(sourceMessage)[nonce],...entry.terminal}).catch(()=>{});}throw error;}
+  }catch(error){if(isActiveGM(game)&&!['done','uncertain'].includes(states(sourceMessage)[nonce]?.status)){entry.terminal={status:'uncertain'};await save(sourceMessage,nonce,{...states(sourceMessage)[nonce],...entry.terminal}).catch(()=>{});}throw error;}
   finally{Hooks.off('createChatMessage',observer);rememberTerminal(sourceMessage,nonce,entry);requests.delete(nonce);}
  }
  function register({Hooks:hooks,socket:api}){

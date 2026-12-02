@@ -60,7 +60,7 @@ export function reactionEpoch(actor,game){const c=game.combat,index=c?.turns?.fi
 const combatantFor=(actor,game)=>game.combat?.turns?.find(t=>t.actor?.uuid===actor.uuid);
 export function shieldEncounter(actor,token,game){
  const matches=values(game.combats??(game.combat?[game.combat]:[])).flatMap(combat=>combat.started?values(combat.turns).flatMap((combatant,index)=>combatant.actor?.uuid===actor.uuid&&combatant.token?.uuid===token.uuid?[{combat,combatant,index}]:[]):[]);
- if(matches.length>1)throw new UserFacingError('角色与Token对应多个进行中遭遇；本次格挡未应用伤害，请先明确实际遭遇。');
+ if(matches.length>1)throw new UserFacingError('角色与指示物对应多个进行中遭遇；本次格挡未应用伤害，请先明确实际遭遇。');
  if(!matches.length)return null;
  const result=matches[0],{combat,index}=result;
  if(!Number.isInteger(combat.round)||!Number.isInteger(combat.turn)||combat.turn<0)throw new UserFacingError('实际遭遇的回合状态尚未确定，不能自动记录盾牌格挡。');

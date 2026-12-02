@@ -86,6 +86,24 @@ test('Devise resumes its original die without spending another use',async()=>{
  const effect=[...f.actor.items.values()].find(i=>state(i).kind==='devise');assert.equal(effect.system.badge.value,17);assert.equal(effect.system.rules[0].uuid,f.enemy.uuid);release();
  assert.equal(provider.requiresActualUse(item,'knowledge:devise'),true);
 });
+test('a paid strategy card explains how to resume when the GM leaves before the click',async()=>{
+ const f=fixture(),provider=createKnowledgeAutomation(f.args),errors=[];
+ const release=provider.register({Hooks:f.Hooks,socket:f.socket,onError:error=>errors.push(error)});
+ const player={id:'player',active:true,isGM:false};
+ f.game.users.set(player.id,player);f.game.user=player;
+ const card=f.source('strategy');card.flags[ID].knowledge={devise:{paid:true,die:17,userId:player.id}};
+ let click;
+ await f.emit('renderChatMessageHTML',card,{ownerDocument:{createElement:()=>({addEventListener:(_event,fn)=>{click=fn;}})},append(){}});
+ f.game.users.activeGM=null;
+ try{
+  await click();
+  assert.equal(errors.length,1);
+  assert.equal(errors[0].name,'UserFacingError');
+  assert.match(errors[0].message,/GM/);
+  assert.deepEqual(state(card).devise,{paid:true,die:17,userId:player.id});
+ }finally{release();}
+});
+
 test('the GM can adjust the stance DC on the same native check',async()=>{
  const f=fixture(),item=f.item(f.actor,'stance');f.actor.skills.society={label:'社群',check:{roll(){}}};let request;
  f.args.runNative=async(_ctx,req)=>{request=req;return {status:'cancelled'};};

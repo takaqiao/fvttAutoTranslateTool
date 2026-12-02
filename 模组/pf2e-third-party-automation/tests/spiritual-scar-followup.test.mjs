@@ -39,10 +39,32 @@ test('an existing higher Slowed remains untouched by this independent grant',asy
 test('native check middleware receives source privacy before any die, choice or publication',async()=>{
  for(const [privacy,messageMode]of [[{blind:true,whisper:['u']},'blind'],[{blind:false,whisper:['u','recipient']},'gm'],[{blind:false,whisper:[]},'public']]){const f=fixture();f.context.privacy=privacy;await f.executor.apply(f.context);assert.equal(f.calls.rolls[0].messageMode,messageMode)}
 });
-test('a PC fiend save belongs to its player and cancellation leaves the existing paid followup uncertain',async()=>{
+test('a cancelled PC fiend save leaves one manual follow-up on the paid damage card',async()=>{
  const f=fixture();f.enemy.type='character';let requested=0;
  const executor=api.createSpiritualScarFollowup({game:f.game,fromUuid:f.fromUuid,Hooks:f.Hooks,runTargetSave:async(context,request)=>{requested++;assert.equal(context.sourceActor,f.ally);assert.equal(context.sourceItem,f.ability);assert.equal(context.sourceMessage,f.damageMessage);assert.equal(context.target,f.enemyToken);assert.equal(request.statistic,'will');return {status:'cancelled'};}});
- await assert.rejects(executor.apply(f.context),/豁免|取消/);assert.equal(requested,1);assert.equal(f.calls.rolls.length,0);assert.equal(f.calls.created.length,0);assert.equal(f.damageMessage.flags[M].spiritualScarFollowup.status,'uncertain');
+ const expected={status:'manual',reason:'save-cancelled'};
+ assert.deepEqual(await executor.apply(f.context),expected);assert.deepEqual(await executor.apply(f.context),expected);
+ assert.equal(requested,1);assert.equal(f.calls.rolls.length,0);assert.equal(f.calls.created.length,0);
+ assert.equal(f.damageMessage.flags[M].spiritualScarFollowup.status,'manual');
+});
+test('only a closed NPC Scar dialog hands the remaining Will save back to the table',async()=>{
+ for(const closed of [false,true]){
+  const f=fixture();let attempts=0;
+  f.enemy.getStatistic=()=>({async roll(opts){attempts++;
+   if(closed)await new Promise(resolve=>{const app={context:{options:new Set(opts.extraRollOptions)},resolve};f.Hooks.call('renderCheckModifiersDialog',app);app.resolve(false)});
+   return null;
+  }});
+  if(closed)assert.deepEqual(await f.executor.apply(f.context),{status:'manual',reason:'save-cancelled'});
+  else await assert.rejects(f.executor.apply(f.context));
+  assert.equal(f.damageMessage.flags[M].spiritualScarFollowup.status,closed?'manual':'uncertain');
+  assert.equal(attempts,1);assert.equal(f.calls.created.length,0);assert.equal(f.events.size,0);
+ }
+});
+test('a lost PC save reply stays uncertain without copying its private error to the damage card',async()=>{
+ const f=fixture();f.enemy.type='character';
+ const executor=api.createSpiritualScarFollowup({game:f.game,fromUuid:f.fromUuid,Hooks:f.Hooks,runTargetSave:async()=>{throw Error('secret degree, target and DC')}});
+ await assert.rejects(executor.apply(f.context));assert.equal(f.damageMessage.flags[M].spiritualScarFollowup.status,'uncertain');
+ assert.doesNotMatch(JSON.stringify(f.damageMessage.flags[M].spiritualScarFollowup),/secret degree/);assert.equal(f.calls.created.length,0);
 });
 test('a PC native Will card drives Slowed without exposing its degree or class DC on the source damage card',async()=>{
  const f=fixture();f.enemy.type='character';let requested=0;

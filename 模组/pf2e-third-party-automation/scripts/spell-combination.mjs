@@ -8,6 +8,7 @@ import {isCuttingWeapon} from './rune-transfer.mjs';
 import {isActualUseMessage} from './usage-events.mjs';
 import {createAttackSequence} from './activity-attack-sequence.mjs';
 import {createNativeOwnerOperations,nativeTransientItems} from './native-owner-operations.mjs';
+import {requestTargetSaveForCard,rollNativeTargetSave} from './native-target-saves.mjs';
 import {nativeRollEvent} from './manual-native-roll.mjs';
 import {mergeDamageMessagePrivacy} from './damage-message-privacy.mjs';
 import {VOLATILE_SPARK_SOURCES as V,hasVolatileSpark,heldFirearm} from './volatile-spark.mjs';
@@ -103,7 +104,7 @@ export function scaleSpellDamage(roll,multiplier,{critical=false}={}){
 }
 
 /** Source based activities; normal player choices finish before any resource or die is spent. */
-export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose,chooseSetup,runTargetSave,onError=()=>{},afterAttack=async()=>{},nativeCasts=getNativeCastEvents({game,fromUuid}),nativeOperations,volatileSparkEnabled=false,volatileSparkReload,getRollContext}={}){
+export function createSpellCombination({game,fromUuid=globalThis.fromUuid,Hooks=globalThis.Hooks,choose,chooseSetup,runTargetSave,onError=()=>{},afterAttack=async()=>{},nativeCasts=getNativeCastEvents({game,fromUuid}),nativeOperations,volatileSparkEnabled=false,volatileSparkReload,getRollContext}={}){
  const queue=new SerialActions(),damageContexts=new WeakMap(),scopes=new WeakMap();
  const setup=createSpellCombinationSetup({game,fromUuid});
  const ownerOperations=nativeOperations??createNativeOwnerOperations({game,fromUuid,scope:'spell-combination'});
@@ -117,6 +118,7 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
  function observeResultAudience(activity,result){
   if(restrictedResult(activity,result))scopes.get(activity).privateSummary=true;
  }
+ const hideSaveResult=message=>scopes.get(message).privateSummary||message.blind||game.pf2e?.settings?.metagame?.results===false;
  const damageFromResult=result=>result.nativeRoll??globalThis.CONFIG.Dice.rolls.find(c=>c.name==='DamageRoll').fromData(result.roll);
  const requireGM=document=>{if(!isActiveGM(game))throw Error('主 GM 已交接；旧客户端停止组合活动，已发生的消耗与攻击不会重试。');scopes.get(document)?.assertLive();};
  const resolveAction=item=>{
@@ -167,7 +169,7 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
    throw Error('组合活动的来源 Token 不匹配。');
   }
   const docs=values(actor.getActiveTokens?.(true,true)).map(t=>t.document??t).filter(t=>t.actor?.uuid===actor.uuid&&t.parent?.id===target.parent?.id);
-  if(docs.length!==1)throw new UserFacingError('无法唯一确定组合活动来源 Token；请从场景角色使用。');return docs[0];
+  if(docs.length!==1)throw new UserFacingError('无法唯一确定组合活动的来源指示物；请从场景角色使用。');return docs[0];
  }
  function requireSceneTarget(actor,origin,target){
   // Preserve the original native Strike recipient without policing spatial legality.
@@ -321,8 +323,10 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
   const source={spellMessageId:card.id,targetUuid:target.uuid,activityMessageId:attack.activityMessage.id};
   if(target.actor.type==='character'){
    if(typeof runTargetSave!=='function')throw Error('缺少目标角色的玩家豁免连接，尚未由GM代投。');
-   const result=await runTargetSave({sourceActor:spell.actor,sourceItem:spell,sourceMessage:card,target},{statistic:defense.statistic,action:'spell-combination-save',dc:{value:dc},traits:[...spell.system.traits.value],options:[...spell.getRollOptions?.('item')??[],...(defense.basic?['damaging-effect']:[]),marker],rank:spell.rank,overlayIds:[...spell.appliedOverlays?.values?.()??[]],minimumPrivacy,...adjust?{adjustment:'one-degree-worse'}:{}});
-   requireGM(attack.activityMessage);if(result.status!=='rolled')throw new UserFacingError('目标玩家取消了豁免；已掷的攻击和已消耗的资源保留。');
+   const result=await requestTargetSaveForCard(runTargetSave,{sourceActor:spell.actor,sourceItem:spell,sourceMessage:card,target},{statistic:defense.statistic,action:'spell-combination-save',dc:{value:dc},traits:[...spell.system.traits.value],options:[...spell.getRollOptions?.('item')??[],...(defense.basic?['damaging-effect']:[]),marker],rank:spell.rank,overlayIds:[...spell.appliedOverlays?.values?.()??[]],minimumPrivacy,...adjust?{adjustment:'one-degree-worse'}:{}},{hideResult:hideSaveResult(attack.activityMessage)});
+   requireGM(attack.activityMessage);
+   if(result?.status==='cancelled')return null;
+   if(result?.status!=='rolled')throw Error('目标玩家的原生豁免未确认。');
    const check=result.check;await check.update({[`flags.${MODULE_ID}.usageGenerated`]:true,[`flags.${MODULE_ID}.spellCombinationSave`]:source});requireGM(attack.activityMessage);
    observeResultAudience(attack.activityMessage,check);
    const outcome=check.flags?.pf2e?.context?.outcome;if(!['criticalFailure','failure','success','criticalSuccess'].includes(outcome))throw Error('原生豁免尚未完成，不会重复投骰。');return {outcome,check};
@@ -330,18 +334,25 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
   const roller=adjust?target.actor.clone({items:[...clone(target.actor._source.items),{_id:globalThis.foundry?.utils?.randomID?.()??'ComboSave0000001',name:spell.name,type:'effect',system:{duration:{value:-1,unit:'unlimited'},rules:[{key:'AdjustDegreeOfSuccess',selector:'saving-throw',predicate:[marker],adjustment:{all:'one-degree-worse'}}]}}]},{keepId:true}):target.actor;
   const statistic=roller.getStatistic(defense.statistic);if(!statistic?.check||!Number.isFinite(dc))throw Error('无法确定该法术的原生豁免与 DC。');
   let outcome,check;
-  const result=await statistic.check.roll({origin:spell.actor,item:spell,token:target,dc:{value:dc},extraRollOptions:[...spell.getRollOptions?.('item')??[],...(defense.basic?['damaging-effect']:[]),marker],skipDialog:false,event:null,createMessage:false,callback:async(_roll,result,raw)=>{
+  const dialogMarker=`${marker}:${target.uuid}`;
+  const {roll,cancelled}=await rollNativeTargetSave({Hooks,marker:dialogMarker,assertLive:()=>requireGM(attack.activityMessage),native:()=>statistic.check.roll({origin:spell.actor,item:spell,token:target,dc:{value:dc},extraRollOptions:[...spell.getRollOptions?.('item')??[],...(defense.basic?['damaging-effect']:[]),marker,dialogMarker],skipDialog:false,event:null,createMessage:false,callback:async(_roll,result,raw)=>{
     requireGM(attack.activityMessage);
     outcome=result;const data=raw.toObject();delete data._id;
     data.flags??={};data.flags[MODULE_ID]={...data.flags[MODULE_ID],usageGenerated:true,spellCombinationSave:source};
     Object.assign(data,privacy(minimumPrivacy,data));
     check=await Message().create(data);
     requireGM(attack.activityMessage);
-   }});
+   }})});
   requireGM(attack.activityMessage);
-  if(!result||!['criticalFailure','failure','success','criticalSuccess'].includes(outcome))throw Error('原生豁免尚未完成，不会重复投骰。');
+  if(cancelled&&outcome===undefined&&!check)return null;
+  if(!roll||!check||!['criticalFailure','failure','success','criticalSuccess'].includes(outcome))throw Error('原生豁免尚未完成，不会重复投骰。');
   observeResultAudience(attack.activityMessage,check);
   return {outcome,check};
+ }
+ async function cancelTargetSave(message,payment){
+  await record(message,'cancelled');
+  const next=hideSaveResult(message)?'请由能看到掷骰的人核对已有结果，手动补齐剩余步骤。':'目标豁免已取消。请核对已有的攻击、豁免和伤害卡，只手动补齐尚未结算的部分。';
+  return {status:'cancelled',result:payment+next};
  }
  async function spellDamage(spell,target,outcome,{saveOutcome,shared,activityMessage,user,minimumPrivacy}={}){
   requireGM(activityMessage);
@@ -464,7 +475,9 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
    const damage=await weaponDamage(result);
    if(damage)await damageCard({actor,message,target,parts:[{roll:damage,item:selected.item}],attacks:[result],kind:'booming'});
    for(const recipient of saveTargets){
-    const {outcome}=await save(item,recipient,result,message,{statistic:'will',basic:false});requireGM(message);
+    const saved=await save(item,recipient,result,message,{statistic:'will',basic:false});requireGM(message);
+    if(!saved)return await cancelTargetSave(message,'聚能点已用掉，法术打击已充能。');
+    const {outcome}=saved;
     const value=outcome==='criticalFailure'?2:outcome==='failure'?1:0;
     if(value>(recipient.actor.getCondition('frightened')?.value??0)&&!recipient.actor.isImmuneTo?.(item))await recipient.actor.increaseCondition('frightened',{value,max:value});
     requireGM(message);
@@ -554,11 +567,13 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,choose
     for(const target of targets){
      requireGM(message);
      const forTarget=attacks.filter(a=>a.target.uuid===target.uuid),parts=[],saves=[];
-     for(const a of forTarget){const damage=await weaponDamage(a,{allowCancelled:!!maneuver});if(damage)parts.push({roll:damage,item:a.strike.item});}
      const spellAttack=forTarget.find(receivesSpell);
+     const defense=spellAttack&&choice.spell.system.defense?.save;
+     const saved=defense?await save(choice.spell,target,spellAttack,spellCard):null;
+     if(defense&&!saved)return await cancelTargetSave(message,'本次法术已施放，法术打击充能已消耗。');
+     for(const a of forTarget){const damage=await weaponDamage(a,{allowCancelled:!!maneuver});if(damage)parts.push({roll:damage,item:a.strike.item});}
      if(spellAttack){
-      const spell=choice.spell,defense=spell.system.defense?.save;
-      const saved=defense?await save(spell,target,spellAttack,spellCard):null;
+      const spell=choice.spell;
       if(saved)saves.push({messageId:saved.check.id,spellMessageId:spellCard.id,targetUuid:target.uuid,outcome:saved.outcome});
       const minimumPrivacy=privacy(message,spellCard,spellAttack.message,saved?.check);
       const damage=await spellDamage(spell,target,spellAttack.outcome,{saveOutcome:defense?.basic?saved.outcome:null,shared:sharedSpellDamage,activityMessage:message,user,minimumPrivacy});if(damage)parts.push({roll:damage,item:spell});

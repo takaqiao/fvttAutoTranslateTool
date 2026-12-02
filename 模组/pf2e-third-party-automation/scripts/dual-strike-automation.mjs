@@ -68,7 +68,7 @@ export function createDualStrikeAutomation({game,fromUuid=globalThis.fromUuid,ch
   const {scene,token}=message.speaker??{};
   if(scene&&token){const source=await fromUuid(`Scene.${scene}.Token.${token}`);if(source?.actor?.uuid!==actor.uuid||source.parent?.id!==target.parent?.id)throw Error('双武器活动来源token不匹配。');return source;}
   const candidates=values(actor.getActiveTokens?.(true,true)).map(t=>t.document??t).filter(t=>t.actor?.uuid===actor.uuid&&t.parent?.id===target.parent?.id);
-  if(candidates.length!==1)throw new UserFacingError('无法唯一确定双武器活动的来源token；请从场景角色使用。');return candidates[0];
+  if(candidates.length!==1)throw new UserFacingError('无法唯一确定双武器活动的来源指示物；请从场景角色使用。');return candidates[0];
  }
  function requireSceneTarget(actor,origin,target){
   // Keep native Strike identity; reach and intervening walls belong to GM adjudication.

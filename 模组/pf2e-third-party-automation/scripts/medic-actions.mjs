@@ -23,7 +23,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 async function nativeFacts({condition,committed}){
  const Dialog=globalThis.foundry?.applications?.api?.DialogV2;
  if(!Dialog)throw Error('缺少GM来源事实对话框。');
- return Dialog.wait({window:{title:'处理状态 · GM来源事实'},content:`<p>状态：${esc(condition.name??condition.slug)}。接触距离与来源由 GM 裁定。${committed?'本次探访已记录动作与华丽。':'确认可施治后记录 2 动作，再由原使用者暗投。现在取消不会记录动作。'}</p><label>来源DC <input name="dc" type="number" min="1" required></label><label><input name="restricted" type="checkbox">神器或高于 20 级的效果</label><label><input name="continuous" type="checkbox">产生状态的持续情境仍存在（处理无效）</label>`,buttons:[{action:'confirm',label:'确认事实',callback:(_event,button)=>{const f=new FormData(button.form);return {dc:Number(f.get('dc')),restricted:f.has('restricted'),continuous:f.has('continuous')};}},{action:'cancel',label:'取消',callback:()=>false}],rejectClose:false});
+ return Dialog.wait({window:{title:'处理状态 · GM来源事实'},content:`<p>状态：${esc(condition.name??condition.slug)}。接触距离与来源由 GM 裁定。${committed?'本次探访已记录动作与华丽。':'确认可施治后记录 2 动作，再由原使用者盲骰，仅 GM 可见结果。现在取消不会记录动作。'}</p><label>来源DC <input name="dc" type="number" min="1" required></label><label><input name="restricted" type="checkbox">神器或高于 20 级的效果</label><label><input name="continuous" type="checkbox">产生状态的持续情境仍存在（处理无效）</label>`,buttons:[{action:'confirm',label:'确认事实',callback:(_event,button)=>{const f=new FormData(button.form);return {dc:Number(f.get('dc')),restricted:f.has('restricted'),continuous:f.has('continuous')};}},{action:'cancel',label:'取消',callback:()=>false}],rejectClose:false});
 }
 
 /** Original Use is the sole entry. Authority and durable nonce checks also apply to card continuation. */
@@ -50,11 +50,11 @@ export function createMedicActions({game,fromUuid=globalThis.fromUuid,choose,req
  }
  const pick=async(actor,user,title,prompt,choices)=>{if(!choices.length)throw new UserFacingError('没有合法医疗选项。');const selected=choices.length===1?choices[0].value:await choose?.({actor,user,title,prompt,choices});if(selected==null||selected===false)return null;if(!choices.some(c=>c.value===selected))throw Error('无效的医疗选择。');return selected;};
  function requireTurn(actor){if(game.combat?.started&&game.combat.combatant?.actor?.uuid!==actor.uuid)throw new UserFacingError('医师探访需要角色自己的回合。');return turn(game);}
- async function healerToken(actor,message){const uuid=message.speaker?.scene&&message.speaker?.token?`Scene.${message.speaker.scene}.Token.${message.speaker.token}`:null;const token=uuid?await fromUuid(uuid):null;if(token?.actor?.uuid!==actor.uuid)throw new UserFacingError('需要这张卡对应场景里的施术者Token。');return token;}
+ async function healerToken(actor,message){const uuid=message.speaker?.scene&&message.speaker?.token?`Scene.${message.speaker.scene}.Token.${message.speaker.token}`:null;const token=uuid?await fromUuid(uuid):null;if(token?.actor?.uuid!==actor.uuid)throw new UserFacingError('需要这张卡对应场景里的施术者指示物。');return token;}
  function validatePatientContext(actor,healer,target){
   if(!usableToolkit(actor))throw new UserFacingError('需要持握医疗工具包，或穿戴工具包且有空手。');
   const scene=healer.parent;
-  if(healer.actor?.uuid!==actor.uuid||!scene||game.scenes?.get(scene.id)!==scene||scene.tokens?.get(healer.id)!==healer||target.parent!==scene||scene.tokens.get(target.id)!==target)throw new UserFacingError('这张卡对应的场景里需要仍有施术者和医疗目标的 Token。');
+  if(healer.actor?.uuid!==actor.uuid||!scene||game.scenes?.get(scene.id)!==scene||scene.tokens?.get(healer.id)!==healer||target.parent!==scene||scene.tokens.get(target.id)!==target)throw new UserFacingError('这张卡对应的场景里需要仍有施术者和医疗目标的指示物。');
  }
  async function targetFor(ctx){const targets=await resolveMessageTargets(ctx.message,{fromUuid});if(targets.length!==1)throw new UserFacingError('请在原始Use时选定一个医疗目标。');return targets[0];}
  async function commit(ctx,cost,flourish){
@@ -127,7 +127,7 @@ export function createMedicActions({game,fromUuid=globalThis.fromUuid,choose,req
    // Counteract's generic global dialog fields are not used; the native Check API receives exact local DC.
    const receipt=await owner.run(ctx,{dc});
    validate(ctx);validatePatientContext(actor,healer,target);
-   if(receipt.status==='cancelled'){const result='原操作者已取消暗骰，已记录 2 动作。';await save(message,{status:'cancelled',result});return result;}
+   if(receipt.status==='cancelled'){const result='原操作者已取消盲骰，已记录 2 动作。';await save(message,{status:'cancelled',result});return result;}
    const check=receipt.check,roll=check?.rolls?.[0],pf=check?.flags?.pf2e?.context,degree=roll?.options?.degreeOfSuccess;
    if(!check?.id||game.messages.get(check.id)!==check||author(check)!==user.id||check.speaker?.actor!==actor.id||pf?.type!=='skill-check'||pf.isReroll||!pf.options?.includes(`${MODULE_ID}:medic:${own(message).nonce}`)||pf.dc?.value!==dc||pf.target?.actor!==target.actor.uuid||pf.target?.token!==target.uuid||check.rolls.length!==1||!Number.isFinite(roll?.total)||!Number.isInteger(degree)||degree<0||degree>3||pf.outcome!==['criticalFailure','failure','success','criticalSuccess'][degree]||check.flags?.[MODULE_ID]?.medicReceipt)throw Error('原生医疗检定回执不匹配或已经使用。');
    const current=target.actor.items.get(selected);
@@ -193,7 +193,7 @@ export function createMedicActions({game,fromUuid=globalThis.fromUuid,choose,req
    if(turn(game)!==state.turn){await save(message,{status:'cancelled',result:'回合已改变，后续医疗已过期。'});throw new UserFacingError('医疗延续已过期。');}
    if(cancel){await save(message,{status:'cancelled',result:'已取消后续医疗；已承诺动作与华丽不回退。'});return;}
    requireTurn(ctx.actor);
-   const healer=await fromUuid(state.healerUuid),target=await fromUuid(state.targetUuid);if(healer?.actor!==ctx.actor||!target?.actor)throw new UserFacingError('原始医疗Token不存在。');
+   const healer=await fromUuid(state.healerUuid),target=await fromUuid(state.targetUuid);if(healer?.actor!==ctx.actor||!target?.actor)throw new UserFacingError('原始医疗指示物不存在。');
    validatePatientContext(ctx.actor,healer,target);if(!visitationBranches(ctx.actor).some(b=>b.value===state.branch))throw new UserFacingError('医疗分支资格已变化。');
    await save(message,{status:'treatment',nativeKind:state.branch});
    return finishTreatment(ctx,healer,target);

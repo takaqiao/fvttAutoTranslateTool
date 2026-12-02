@@ -107,12 +107,12 @@ export function createPartyAutomation({game,fromUuid=globalThis.fromUuid,choose,
   const tokenProofs=['party:anoint','party:guardian'].includes(action)?new Map(values(globalThis.canvas?.scene?.tokens).map(token=>[token.actor,capture(token)])):null;
   const currentActor=(a,proof)=>proof?.synthetic?a.isToken===true&&a.token===proof.token&&proof.actorLink===false&&proof.token.actorLink===false&&proof.token.actorId===proof.actorId&&proof.baseActor?.id===proof.actorId&&proof.token.baseActor===proof.baseActor&&game.actors.get(proof.actorId)===proof.baseActor:!a.isToken&&game.actors.get(a.id)===a;
   const assertToken=proof=>{
-   if(!proof||proof.token.documentName!=='Token'||proof.token.uuid!==proof.uuid||proof.token.actor!==proof.actor||proof.token.parent!==proof.scene||game.scenes.get(proof.scene?.id)!==proof.scene||proof.scene.tokens.get(proof.token.id)!==proof.token||!currentActor(proof.actor,proof))throw new UserFacingError('协作能力的原始Token、角色或场景已改变。');
+   if(!proof||proof.token.documentName!=='Token'||proof.token.uuid!==proof.uuid||proof.token.actor!==proof.actor||proof.token.parent!==proof.scene||game.scenes.get(proof.scene?.id)!==proof.scene||proof.scene.tokens.get(proof.token.id)!==proof.token||!currentActor(proof.actor,proof))throw new UserFacingError('协作能力的原指示物、角色或场景已改变。');
   };
   const assertSource=()=>{
    gm();requireOwner(actor,user);
    if(game.user!==originalGM||game.users.activeGM!==originalGM||game.users.get(originalGM.id)!==originalGM||game.users.get(user.id)!==user||actor.uuid!==actorUUID||item.uuid!==itemUUID||actor.items.get(item.id)!==item||item.actor!==actor||resolveAction(item)!==action||item.suppressed===true||item.isSuppressed||item.system?.suppressed||game.messages.get(message.id)!==message||(message.author?.id??message.author??message.user?.id??message.user)!==user.id||message.speaker?.actor!==actor.id||message.flags?.pf2e?.origin?.actor!==actorUUID||message.flags.pf2e.origin.uuid!==itemUUID||JSON.stringify(message.flags.pf2e.origin)!==JSON.stringify(sourceOrigin)||JSON.stringify(message.speaker)!==JSON.stringify(speaker)||JSON.stringify(message.flags?.[MODULE_ID]?.usageInput??{})!==JSON.stringify(input)||JSON.stringify(message.flags?.[MODULE_ID]?.usage??null)!==usage||itemSources.some((source,index)=>source!==[item.sourceId,item._stats?.compendiumSource,item.flags?.core?.sourceId][index]))throw Error('协作能力的原始来源、消息或执行权限已改变；不会重放。');
-   if(!sources.length||sources.some(proof=>proof.actor!==actor))throw new UserFacingError('协作能力需要原始使用者Token。');
+   if(!sources.length||sources.some(proof=>proof.actor!==actor))throw new UserFacingError('协作能力需要原使用者的指示物。');
    for(const proof of sources)assertToken(proof);
    if(receipt&&(!receipt.id||receipt.itemUuid!==itemUUID||receipt.userId!==user.id||receipt.before!==1||receipt.after!==0||input.frequencyReceiptId!==receipt.id||JSON.stringify(message.flags?.[MODULE_ID]?.usage?.frequencyReceipt)!==JSON.stringify(receipt)))throw Error('协作能力的原始次数回执已改变。');
   };
@@ -257,7 +257,7 @@ export function createPartyAutomation({game,fromUuid=globalThis.fromUuid,choose,
   gm();const message=game.messages.get(id),state=message?.flags?.[MODULE_ID]?.guardian;
   if(!state||state.ended)return;
   const [source,target]=await Promise.all([fromUuid(state.source),fromUuid(state.target)]),actor=source?.actor,recipient=target?.actor;
-  if(!actor||!recipient)throw new UserFacingError('守护的原棋子已移除。');
+  if(!actor||!recipient)throw new UserFacingError('守护的原指示物已移除。');
   return queue.run(actor.uuid,async()=>{
    gm();const current=t=>game.scenes.get(t.parent?.id)?.tokens.get(t.id)===t;
    if(game.messages.get(id)!==message||!current(source)||!current(target)||source.actor!==actor||target.actor!==recipient||!user||game.users.get(user.id)!==user||!user.isGM&&!actor.testUserPermission?.(user,'OWNER')&&!recipient.testUserPermission?.(user,'OWNER'))throw new UserFacingError('原守护者、目标或所有者权限已改变。');
