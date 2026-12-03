@@ -104,6 +104,8 @@ Both generators check the PF2e bundle digest before writing. The Item Activation
 
 `sound-stop.test.mjs` was removed with the buffered audio stop repair; it had no fixture of its own. `turn-lifecycle-native.json` keeps the Reaction 1.4.3 callback, which the tests now use to show that callback stays native.
 
+The Summons Assistant callbacks in `summons-2.20.3-deleteItem.js.txt` and `summons-2.21.1-deleteItem.js.txt` use the same MIT license (https://github.com/ChasarooniZ/pf2e-summons-assistant).
+
 The pf2e-item-activations sources in `item-activations-14.3.3.json` are copied under the module's MIT license (https://github.com/ChasarooniZ/pf2e-item-activations):
 
 ```text

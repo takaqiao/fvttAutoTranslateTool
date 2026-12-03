@@ -1,10 +1,14 @@
-# FVTT v14 Local Hotfix 0.6.40
+# FVTT v14 Local Hotfix 0.6.41
 
 当前源码及隔离回归基线为 Foundry **14.369**、PF2e **8.6.1**、Dice So Nice **6.4.4**、BBMM **1.4.11**、Sundry **1.11.0**、Summons Assistant **2.20.3**；0.6.34 新增的三项按 Foundry 14.370、PF2e 8.7.0、Item Activations 14.3.3 核过，0.6.40 新增的一项按 PF2e Stealthy 1.6.1、1.5.0 核过。清单保留最低核心版本 14.367，已验证标签自 0.6.34 起只写大版本 `14`，没有核心最高版本限制。运行时不按 Foundry、PF2e 或第三方模组的版本号决定装不装。每项可在世界设置中关闭，刷新后生效。该装而没装上的修正会在控制台输出一行警告并写明原因；全部状态和各项实际生效的次数见：
 
 ```js
 game.modules.get('av-v14-hotfix').api.status()
 ```
+
+## 0.6.41
+
+Summons Assistant 2.21.1 的奴仆到期效果仍然只会移除它所属的未链接场景指示物。如果效果属于世界角色，GM 可以在地图上核对后手动移除对应的奴仆。
 
 ## 0.6.40 Stealthy 藏匿补上缺的 SLUGS；退役战斗形态体型
 

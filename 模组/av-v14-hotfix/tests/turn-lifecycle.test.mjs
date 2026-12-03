@@ -9,6 +9,7 @@ const patchURL = new URL('../scripts/patches/turn-lifecycle.mjs', import.meta.ur
 const patch = existsSync(patchURL) ? await import(patchURL.href) : {};
 const install = patch.installTurnLifecyclePatch ?? (() => ({status:'skipped', reason:'missing-patch'}));
 const currentSummons = await readFile(new URL('./fixtures/summons-2.20.3-deleteItem.js.txt', import.meta.url), 'utf8');
+const summons2211 = await readFile(new URL('./fixtures/summons-2.21.1-deleteItem.js.txt', import.meta.url), 'utf8');
 const versions = {'pf2e-reaction':'1.4.3', 'pf2e-sustain-reminder':'1.1.0', 'pf2e-summons-assistant':'2.20.2', 'pf2e-toolbelt':'3.56.4'};
 
 async function environment({useChat=true, autoExpire=true, summonsSetting=()=>autoExpire, coreVersion='14.368', systemVersion='8.6.0', systemId='pf2e', sustainSource=fixture.sustain.script, summonsCallback=fixture.summons.deleteItem, fetchError, beforeResponse, prepare=true} = {}) {
@@ -359,6 +360,19 @@ test('missing Hook event storage skips consumers without throwing', async () => 
   const result = f.apply();
   assert.equal(result.status, 'skipped');
   for (const part of Object.values(result.parts)) assert.equal(part.status, 'skipped');
+});
+
+test('Summons 2.21.1 expires the owning synthetic Token and leaves world Actor tokens in place', async () => {
+  const f = await environment({summonsCallback:summons2211});
+  const world = f.thrall({world:true});
+  const other = new f.g.foundry.documents.TokenDocument(world.actor, f.scene, 'other');
+  world.actor.getActiveTokens = () => [{document:other}, {document:world.token}];
+  assert.equal(f.apply().parts.summons.status, 'installed');
+  await f.callback('summons')(world.effect, world.info);
+  assert.deepEqual(f.deleted, []);
+  const summoned = f.thrall({id:'owned'});
+  await f.callback('summons')(summoned.effect, summoned.info);
+  assert.deepEqual(f.deleted, [summoned.token]);
 });
 
 test('equivalent Summons callbacks with different formatting are still duplicate listeners', async () => {

@@ -44,23 +44,28 @@ export async function prepareTurnLifecyclePatch({g = globalThis} = {}) {
   return result;
 }
 
+const summonsTokenSource = source => JSON.stringify(sourceTokens(source).map(token => token.value));
+// 2.21.1 falls back to the actor's first active token. The adapter still requires
+// the deleted effect to belong to a specific unlinked scene token.
+const summonsCallbacks = new Set([
+  CALLBACKS.summons,
+  CALLBACKS.summons.replace('info?.parent?.parent;', 'info?.parent?.parent ?? info?.parent?.getActiveTokens()?.[0]?.document;')
+].map(summonsTokenSource));
+
 function summonsSource(Hooks, hook) {
-  // Upstream changed indentation without changing this complete callback.
-  // Select one matching callback, then let the adapter verify its exact live text.
   let entries;
   try {
     const events = Hooks.events;
     entries = events && Object.getOwnPropertyDescriptor(events, hook)?.value;
   } catch { return null; }
   if (!Array.isArray(entries)) return null;
-  const expected = JSON.stringify(sourceTokens(CALLBACKS.summons).map(token => token.value));
   const matches = [];
   for (const entry of entries) {
     const fn = entry && Object.getOwnPropertyDescriptor(entry, 'fn')?.value;
     if (typeof fn !== 'function') continue;
     const source = Reflect.apply(Function.prototype.toString, fn, []);
     try {
-      if (JSON.stringify(sourceTokens(source).map(token => token.value)) === expected) matches.push(source);
+      if (summonsCallbacks.has(summonsTokenSource(source))) matches.push(source);
     } catch { /* Unknown source keeps its original callback. */ }
   }
   return matches.length === 1 ? matches[0] : null;
