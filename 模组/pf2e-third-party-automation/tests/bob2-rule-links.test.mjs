@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {createFortressRuleCompatibility} from '../scripts/fortress-rule-compat.mjs';
 import {Predicate,degree} from './knowledge-pf2e-861-fixture.mjs';
 let api={};try{api=await import('../scripts/bob2-rule-links.mjs')}catch(error){if(error.code!=='ERR_MODULE_NOT_FOUND')throw error}
@@ -11,6 +12,27 @@ const mindRules=()=>[
  {key:'Note',predicate:['blooded-by-the-dead:bolster-the-fury','item:trait:incapacitation'],selector:['saving-throw'],text:'PF2E.SpecificRule.BastionOfBlasphemies.Background.BloodedByTheDead.BolsterTheMind.Note'},
  {key:'FlatModifier',predicate:['blooded-by-the-dead:bolster-the-mind','item:slug:dominate','origin:trait:vampire'],selector:['will'],value:2},
 ];
+const dailyBackgrounds=JSON.parse(readFileSync(new URL('./fixtures/dailies-4.24-blooded.json',import.meta.url),'utf8'));
+test('Dailies 4.24 prepared background controls Bolster the Mind after a change of routine',()=>{
+ for(const [routine,background] of Object.entries(dailyBackgrounds)){
+  const {actor,item}=fixture();
+  actor.items.set('background',background);
+  const context={actor,type:'saving-throw',item:{type:'spell',rank:3},dc:{value:20},options:new Set(['mental','incapacitation']),dosAdjustments:[]};
+  for(const hasOldEffect of [true,false]){
+   if(!hasOldEffect)actor.items.delete(item.id);
+   const adjusted=api.bolsterMindCheckContext(context);
+   assert.equal(adjusted.dosAdjustments.length,routine==='BolsterTheMind'?1:0,routine);
+  }
+ }
+});
+test('an unprepared or unrelated background does not grant the daily adjustment',()=>{
+ const {actor,item}=fixture();actor.items.delete(item.id);
+ const context={actor,type:'saving-throw',item:{type:'spell',rank:3},dc:{value:20},options:new Set(['mental','incapacitation'])};
+ for(const edit of [i=>i.sourceId='custom',i=>i.system.rules.forEach(r=>delete r['pf2e-dailies']),i=>i.system.rules=[],i=>i.type='feat']){
+  const bg=structuredClone(dailyBackgrounds.BolsterTheMind);edit(bg);actor.items.set('background',bg);
+  assert.equal(api.bolsterMindCheckContext(context),context);
+ }
+});
 function fixture(source=BLOOD,rules=mindRules()){
  const item={id:'effect',type:'effect',sourceId:source,flags:{},system:{rules,expired:false},isExpired:false};
  const actor={id:'hero',uuid:'Actor.hero',level:5,flags:{},items:new Map([[item.id,item]]),updates:[],async updateEmbeddedDocuments(_type,patches){for(const patch of patches){this.updates.push(patch);item.system.rules=patch['system.rules'];item.flags[ID]={fortressRuleRepair:patch[`flags.${ID}.fortressRuleRepair`]}}}};item.actor=actor;

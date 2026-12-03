@@ -21,6 +21,21 @@ const extraDice=rank=>rank>=10?4:rank>=6?3:rank>=2?2:1;
 const damageOption=castId=>`${MODULE_ID}:thrall-charge:${castId}`;
 const attackOption=id=>`${MODULE_ID}:bear-attack:${id}`;
 
+// 2.20.6 registers the setting but reads a different key in its chat hook.
+// Only yield to the handler that actually applies the effect to its first target.
+function summonsHandlesCharge(game,Hooks){
+ const id='pf2e-summons-assistant';
+ if(!game.modules?.get(id)?.active)return false;
+ const callbacks=Hooks?.events?.preCreateChatMessage??[];
+ return callbacks.some(({fn})=>{
+  if(typeof fn!=='function')return false;
+  const source=Function.prototype.toString.call(fn);
+  return /message\?\.item\?\.slug\s*===\s*"thrall-charge"\s*&&\s*game\.settings\.get\(MODULE_ID,\s*"necromancer\.thrall\.handle-thrall-charge"\s*\)/.test(source)
+   &&source.includes('game.user.targets.first()')&&source.includes('EFFECTS.NECROMANCER.THRALL_CHARGE')
+   &&source.includes('target.actor.createEmbeddedDocuments("Item", [effect])');
+ })&&game.settings.get(id,'necromancer.thrall.handle-thrall-charge')===true;
+}
+
 function strikeRoll(message){
  const context=message?.flags?.pf2e?.context;
  if(context?.type==='attack-roll'&&context.action==='strike'&&context.domains?.includes('strike-attack-roll'))return 'attack';
@@ -34,7 +49,7 @@ function strikeRoll(message){
  * left to the player.
  */
 export function createThrallCharge({game,fromUuid=globalThis.fromUuid,choose,query=(...args)=>globalThis.foundry.applications.api.DialogV2.query(...args),onError=console.error}={}){
- const queue=new SerialActions(),handled=new Set(),wrapped=new WeakSet();let socket;
+ const queue=new SerialActions(),handled=new Set(),wrapped=new WeakSet();let socket,hooks;
 
  // Only a native cast pushes the cast-a-spell option; posting the spell to
  // chat also records `casting` whenever the spell has a spellcasting entry.
@@ -109,7 +124,7 @@ export function createThrallCharge({game,fromUuid=globalThis.fromUuid,choose,que
  async function cast(message){
   if(marker(message)||handled.has(message.id))return;
   const context=await castContext(message);
-  if(!context||marker(message)||handled.has(message.id))return;
+  if(!context||marker(message)||handled.has(message.id)||summonsHandlesCharge(game,hooks))return;
   handled.add(message.id);
   return queue.run(context.caster.uuid,async()=>{
    let result;
@@ -219,6 +234,7 @@ export function createThrallCharge({game,fromUuid=globalThis.fromUuid,choose,que
  }
 
  function register({Hooks,socket:channel}={}){
+  hooks=Hooks;
   socket=channel;
   socket?.register('thrall-charge:finish',async function(id){
    try{await confirm(id,game.users.get(this.socketdata.userId));return {ok:true};}catch(error){return failedReply(error);}

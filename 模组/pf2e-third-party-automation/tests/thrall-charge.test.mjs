@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
 import {MODULE_ID} from '../scripts/rules.mjs';
 import {createNativeChooser} from '../scripts/native-context.mjs';
 import {createThrallCharge,THRALL_CHARGE_SPELL,THRALL_CHARGE_EFFECT,SUMMONS_THRALL_CHARGE_EFFECT} from '../scripts/thrall-charge.mjs';
@@ -12,7 +14,7 @@ const effectSource=()=>({_id:'Wd1fYphfUNpZlgcH',name:'Spell Effect: Thrall Charg
  {key:'FlatModifier',selector:'strike-damage',type:'status',value:'@item.level',predicate:['thrall-charge:destroy-thrall:yes']},
 ]}});
 
-function fixture({castRank=2,casting=true,actualCast=true,spellSource=THRALL_CHARGE_SPELL,answers=[]}={}){
+function fixture({castRank=2,casting=true,actualCast=true,spellSource=THRALL_CHARGE_SPELL,answers=[],summonsVersion,upstreamCharge=true}={}){
  const listeners=new Map(),errors=[],prompts=[],deleted=[];let nextId=0;
  const Hooks={on(name,fn){listeners.set(name,fn);return name;},off(name){listeners.delete(name);}};
  const gmUser={id:'gm',isGM:true},player={id:'player',isGM:false,targets:new Set()};
@@ -44,6 +46,15 @@ function fixture({castRank=2,casting=true,actualCast=true,spellSource=THRALL_CHA
   const answer=answers.length?answers.shift():{thrall:'0',destroy:false};
   return typeof answer==='function'?answer(config):answer;
  };
+ if(summonsVersion){
+  const module='pf2e-summons-assistant';
+  game.modules=new Map([[module,{active:true,version:summonsVersion}]]);
+  game.settings={get:(id,key)=>id===module&&key==='necromancer.thrall.handle-thrall-charge'&&upstreamCharge};
+  const hookSource=readFileSync(new URL('./fixtures/summons-'+summonsVersion+'-preCreateChatMessage.js.txt',import.meta.url),'utf8');
+  const native=vm.runInNewContext('('+hookSource+')',{MODULE_ID:module,game:{user:player,settings:game.settings},EFFECTS:{NECROMANCER:{THRALL_CHARGE:SUMMONS_THRALL_CHARGE_EFFECT}},fromUuid:async uuid=>({type:'effect',_stats:{compendiumSource:uuid},system:{slug:'effect-thrall-charge'}})});
+  Hooks.events={preCreateChatMessage:[{fn:native}]};
+  listeners.set('upstreamCharge',native);
+ }
  const provider=createThrallCharge({game,fromUuid,choose,query,onError:error=>errors.push(error.message)});
  const unregister=provider.register({Hooks});
  return {game,gmUser,player,scene,caster,casterToken,addThrall,castMessage,strikeMessage,prompts,errors,deleted,listeners,unregister,
@@ -57,6 +68,52 @@ test("the author's one targeted thrall is used without asking which thrall",asyn
  await f.emit(f.castMessage());
  assert.deepEqual(f.prompts.map(p=>[p.userId,p.actorUuid,p.title,p.prompt]),[['player','Actor.necro','奴仆冲锋','是否在这次打击中摧毁奴仆']]);
  assert.equal(f.effects(a).length,0);assert.equal(f.effects(b).length,1);assert.deepEqual(f.errors,[]);
+});
+
+test('the working Summons setting owns its native effect and TPA does not prompt for a second target',async()=>{
+ const f=fixture({summonsVersion:'2.21.1',answers:[{thrall:'1',destroy:true}]}),a=f.addThrall('a'),b=f.addThrall('b');
+ f.player.targets.first=()=>({isOwner:true,actor:a.actor});
+ const msg=f.castMessage('cast',{item:{slug:'thrall-charge'}});
+ await f.listeners.get('upstreamCharge')(msg);
+ await f.emit(msg);
+ assert.equal(f.effects(a).length,1);
+ assert.equal(f.effects(b).length,0);
+ assert.equal(f.prompts.length,0);
+ assert.equal(f.state('cast'),undefined);
+ for(const first of [undefined,{isOwner:false,actor:b.actor}]){
+  f.player.targets.first=()=>first;
+  const next=f.castMessage('next-'+String(first?.isOwner),{item:{slug:'thrall-charge'}});
+  await f.listeners.get('upstreamCharge')(next);await f.emit(next);
+  assert.equal(f.effects(b).length,0);assert.equal(f.prompts.length,0);
+  assert.equal(f.state(next.id),undefined);
+ }
+});
+
+for(const [summonsVersion,upstreamCharge] of [['2.20.6',true],['2.21.1',false]]){
+ test('TPA owns selection and cancellation on Summons '+summonsVersion+' with its setting '+upstreamCharge,async()=>{
+  for(const [answer,target] of [[null,null],[{thrall:'1',destroy:true},'b']]){
+   const f=fixture({summonsVersion,upstreamCharge,answers:[answer]}),a=f.addThrall('a'),b=f.addThrall('b');
+   f.player.targets.first=()=>({isOwner:true,actor:a.actor});
+   const msg=f.castMessage('cast',{item:{slug:'thrall-charge'}});
+   await f.listeners.get('upstreamCharge')(msg); await f.emit(msg);
+   assert.equal(f.effects(a).length,0);
+   assert.equal(f.effects(b).length,target?1:0);
+   assert.equal(f.state('cast').status,target?'applied':'cancelled');
+  }
+ });
+}
+
+test('one target receives one charge effect under either owner',async()=>{
+ for(const upstreamCharge of [false,true]){
+  const f=fixture({summonsVersion:'2.21.1',upstreamCharge}),a=f.addThrall('a');
+  const target={isOwner:true,actor:a.actor,document:a};
+  f.player.targets.add(target);f.player.targets.first=()=>target;
+  const msg=f.castMessage('cast',{item:{slug:'thrall-charge'}});
+  await f.listeners.get('upstreamCharge')(msg);await f.emit(msg);
+  assert.equal(f.effects(a).length,1);
+  assert.equal(f.prompts.length,upstreamCharge?0:1);
+  assert.equal(f.state('cast')?.status,upstreamCharge?undefined:'applied');
+ }
 });
 
 test('a single candidate is used without asking which thrall',async()=>{

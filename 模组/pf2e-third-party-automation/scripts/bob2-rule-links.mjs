@@ -15,7 +15,15 @@ export const BOB2_RULE_SOURCES=Object.freeze({
 });
 const values=c=>Array.from(c?.values?.()??c??[]);
 const liveEffect=i=>i?.type==='effect'&&!i.isExpired&&!i.system?.expired&&!i.suppressed;
-const mind=actor=>values(actor?.items).some(i=>liveEffect(i)&&getSourceId(i)===BOB2_RULE_SOURCES.blood&&i.system.rules?.some(r=>r.key==='ChoiceSet'&&r.rollOption==='blooded-by-the-dead'&&r.selection==='bolster-the-mind'));
+function mind(actor){
+ const items=values(actor?.items);
+ const background=items.find(item=>item.type==='background'&&getSourceId(item)==='Compendium.pf2e.backgrounds.Item.kW9aZ5uxAuACeYRL');
+ const rules=background?._source?.system?.rules??background?.system?.rules;
+ // Dailies writes the current routine on the background. The previous day's separate effect can still be on the sheet.
+ const daily=rules?.filter(rule=>rule['pf2e-dailies']==='dailies.blooded-dead');
+ if(daily?.length)return daily.some(rule=>rule.key==='Note'&&rule.text==='PF2E.SpecificRule.BastionOfBlasphemies.Background.BloodedByTheDead.BolsterTheMind.Note');
+ return items.some(i=>liveEffect(i)&&getSourceId(i)===BOB2_RULE_SOURCES.blood&&i.system.rules?.some(r=>r.key==='ChoiceSet'&&r.rollOption==='blooded-by-the-dead'&&r.selection==='bolster-the-mind'));
+}
 
 /** StatisticCheck already added ordinary incapacitation. Add only the comparison
  * newly crossed by Bolster the Mind; the prepared actor and roll options stay intact. */
