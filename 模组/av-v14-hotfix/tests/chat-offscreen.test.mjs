@@ -8,7 +8,7 @@ function fakeDocument(){
   return {head,getElementById:id=>byId.get(id)??null,createElement:tag=>({tagName:tag.toUpperCase(),id:'',textContent:''})};
 }
 
-test('adds one style sheet that skips off-screen cards of the sidebar chat log only',()=>{
+test('adds one style sheet that skips off-screen cards of the sidebar chat log, except the last twenty',()=>{
   const document=fakeDocument(),reports=[];
   const result=installChatOffscreenPatch({runtime:{document},report:entry=>reports.push(entry)});
   assert.deepEqual(result,{feature:'chatOffscreen',status:'installed'});
@@ -18,8 +18,9 @@ test('adds one style sheet that skips off-screen cards of the sidebar chat log o
   assert.equal(style.tagName,'STYLE');
   assert.equal(style.id,CHAT_OFFSCREEN_STYLE_ID);
   assert.equal(style.textContent,CHAT_OFFSCREEN_CSS);
-  // The log's own cards, not the notifications pane (`.overflow > .chat-log`) or anything else.
-  assert.match(CHAT_OFFSCREEN_CSS,/^\.chat-sidebar \.chat-scroll > \.chat-log > li\.chat-message \{/);
+  // The log's own cards, not the notifications pane (`.overflow > .chat-log`) or anything else. The newest cards stay
+  // drawn so that core's one-shot scroll to the bottom sees their real height.
+  assert.match(CHAT_OFFSCREEN_CSS,/^\.chat-sidebar \.chat-scroll > \.chat-log > li\.chat-message:not\(:nth-last-child\(-n\+20\)\) \{/);
   assert.match(CHAT_OFFSCREEN_CSS,/content-visibility: auto;/);
   // A card keeps the height it was last drawn at while skipped.
   assert.match(CHAT_OFFSCREEN_CSS,/contain-intrinsic-block-size: auto \d+px;/);
