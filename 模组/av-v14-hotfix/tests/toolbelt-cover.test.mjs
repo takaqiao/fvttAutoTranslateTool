@@ -20,11 +20,12 @@ function makeTool({defaultMode='move',flags=new Map(),level='standard'}={}){
   };
 }
 
-function makeRuntime({tool=makeTool(),toolbelt=true,stealthy=true,useToolbeltCover=true,debug={}}={}){
+// `stealthySettings` are the registered Stealthy settings; reading any other key throws, as core does.
+function makeRuntime({tool=makeTool(),toolbelt=true,stealthy=true,useToolbeltCover=true,stealthySettings={useToolbeltCover},debug={}}={}){
   const runtime={CONST:{EDGE_SENSE_TYPES:{NONE,LIMITED:10,NORMAL:20}},CONFIG:{debug}};
   runtime.game={
     modules:{get:id=>({'pf2e-toolbelt':{active:toolbelt},'pf2e-stealthy':{active:stealthy}})[id]},
-    settings:{get:(ns,key)=>{if(ns==='pf2e-stealthy'&&key==='useToolbeltCover')return useToolbeltCover;throw new Error('not registered');}},
+    settings:{get:(ns,key)=>{if(ns==='pf2e-stealthy'&&Object.hasOwn(stealthySettings,key))return stealthySettings[key];throw new Error('not registered');}},
     toolbelt:{get debug(){return runtime.CONFIG.debug['pf2e-toolbelt']===true?{tools:{autoCover:tool}}:undefined;}},
   };
   return runtime;
@@ -82,6 +83,20 @@ test('stealth checks leave cover to Stealthy only while Stealthy uses Toolbelt c
     const other=makeTool();
     installToolbeltCoverPatch({runtime:makeRuntime({tool:other,...options})});
     assert.equal(other.calculateCover({}, {}, skill).level,'standard');
+  }
+});
+
+test('Stealthy 1.8.0 owns stealth cover only while its cover provider is Toolbelt',()=>{
+  const skill={context:{type:'skill-check'}};
+  // 1.8.0 registers coverProvider and no longer registers useToolbeltCover, whatever a world still stores.
+  const toolbelt=makeTool(),result=installToolbeltCoverPatch({runtime:makeRuntime({tool:toolbelt,stealthySettings:{coverProvider:'toolbelt'}})});
+  assert.equal(toolbelt.calculateCover({}, {}, skill).level,'none');
+  assert.equal(result.stats.stealthDeferred,1);
+  // 'disabled' is the default; 'none' is what the setting's own Disabled choice stores.
+  for(const coverProvider of ['disabled','none']){
+    const other=makeTool();
+    installToolbeltCoverPatch({runtime:makeRuntime({tool:other,stealthySettings:{coverProvider}})});
+    assert.equal(other.calculateCover({}, {}, skill).level,'standard',coverProvider);
   }
 });
 

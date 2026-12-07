@@ -6,7 +6,8 @@
 //   open doors and walls that only block sight, light or sound give standard cover. Here "move" is
 //   resolved per wall to "normal" (currently restricts movement) or "none" before Toolbelt filters.
 //
-// stealth: with PF2e Stealthy's `useToolbeltCover`, Stealthy adds each observer's cover to the Hide or
+// stealth: when PF2e Stealthy takes cover from Toolbelt (`useToolbeltCover` up to 1.7.x, the
+//   `coverProvider` choice "toolbelt" from 1.8.0), Stealthy adds each observer's cover to the Hide or
 //   Sneak total itself. Toolbelt also pushes a cover modifier into that check when it has a target, so
 //   the targeted observer counts the same cover twice (Stealthy's addition is plain arithmetic on the
 //   total and never meets PF2e's circumstance stacking). While Stealthy owns it, the cover Toolbelt
@@ -41,7 +42,11 @@ export function wallRestrictsMovement(wall,runtime=globalThis){
 
 export function stealthyOwnsCover(runtime=globalThis){
   if(!runtime.game?.modules?.get?.(STEALTHY)?.active)return false;
-  try{return runtime.game.settings.get(STEALTHY,'useToolbeltCover')===true;}catch{return false;}
+  // Core throws for a key the installed release does not register. 1.8.0 dropped useToolbeltCover
+  // without migrating it, so a stored value of the old key means nothing there.
+  const setting=key=>{try{return runtime.game.settings.get(STEALTHY,key);}catch{return undefined;}};
+  const provider=setting('coverProvider');
+  return provider===undefined?setting('useToolbeltCover')===true:provider==='toolbelt';
 }
 
 export function installToolbeltCoverPatch({runtime=globalThis,report=()=>{}}={}){
