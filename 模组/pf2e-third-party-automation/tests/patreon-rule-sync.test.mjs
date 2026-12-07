@@ -1,36 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {createHash} from 'node:crypto';
 import {createConfigurationMaintenance} from '../scripts/config-maintenance.mjs';
 import {buildKnowledgePatreonRepairs} from '../scripts/knowledge-automation.mjs';
 import {buildPartyPatreonRepairs} from '../scripts/party-automation.mjs';
 import {buildBob2SwashbucklerPatreonRepairs} from '../scripts/bob2-swashbuckler.mjs';
 import {MODULE_ID} from '../scripts/rules.mjs';
+import {loadPatreonBuild} from './patreon-builds.mjs';
 
-// Patreon 3.2.32 as installed on 11-23, and the 3.2.31 rules it replaces (version 211).
+// Installed Patreon (3.2.32 from 11-23, 3.2.33 from 12-07), and the 3.2.31 rules it replaces (version 211).
 const work='C:/Users/Taka/Desktop/fvtt/work';
 const patreonRoot=process.env.PATREON_3232_ROOT??`${work}/main-compat-20261123/live/modules/patreon-v3`;
 const previousRules=process.env.PATREON_211_RULES??`${work}/main-compat-20261108/live/modules/patreon-v3/rules/config.json`;
-const pinned=(file,sha256)=>{const bytes=readFileSync(file);assert.equal(createHash('sha256').update(bytes).digest('hex'),sha256,file);return bytes.toString('utf8');};
-const patreonSource=pinned(`${patreonRoot}/src/index.js`,'74961f3f5fa2e75b7a84367fbe9be4634c9f861f4c5ffccef58da68ea1b97523');
-const config212=JSON.parse(pinned(`${patreonRoot}/rules/config.json`,'8e6bfd8f36e34b6849719d7547733168d3c805362b12e6138558eb845ebf4c94'));
+const build=loadPatreonBuild(patreonRoot),patreonSource=build.source,stockConfig=build.config;
 const config211=JSON.parse(readFileSync(previousRules,'utf8'));
 assert.equal(config211.version,211);
 const main=readFileSync(new URL('../scripts/main.mjs',import.meta.url),'utf8');
 const mainLine=(match,label)=>{const line=main.split(/\r?\n/).find(match);assert.ok(line,label);return line;};
 
-/** Patreon's own syncRulesFn. Its Fe() also rebuilds rule-group class instances;
+/** Patreon's own syncRulesFn. Its rules getter also rebuilds rule-group class instances;
  * a deep clone keeps the same saved data for this merge. */
 function patreonSync(game,{onRebuild=()=>{}}={}){
- const start=patreonSource.indexOf('async function Sa(){'),end=patreonSource.indexOf('r(Sa,"syncRulesFn")');
+ const start=patreonSource.indexOf(`async function ${build.sync}(){`),end=patreonSource.indexOf(`r(${build.sync},"syncRulesFn")`);
  assert.ok(start>=0&&end>start,'Patreon syncRulesFn');
- const fetch=async url=>{assert.equal(url,'modules/patreon-v3/rules/config.json');return {ok:true,json:async()=>structuredClone(config212)}};
+ const fetch=async url=>{assert.equal(url,'modules/patreon-v3/rules/config.json');return {ok:true,json:async()=>structuredClone(stockConfig)}};
  const errors=[],ui={notifications:{info:()=>{}}},log={log:()=>{},error:(...args)=>errors.push(args)};
- const Sa=Function('fetch','Fe','xt','u','B','ye','Ft','ui','game','console',`${patreonSource.slice(start,end)};return Sa;`)(
+ const sync=Function('fetch',...build.scope,'ui','game','console',`${patreonSource.slice(start,end)};return ${build.sync};`)(
   fetch,()=>structuredClone(game.settings.get('patreon-v3','rulesV3')),()=>structuredClone(game.settings.get('patreon-v3','ruleVersion3')),
   'patreon-v3','rulesV3','ruleVersion3',onRebuild,ui,game,log);
- return {run:Sa,errors};
+ return {run:sync,errors};
 }
 
 function fixture({world='bob-2',patreon=true}={}){
@@ -56,7 +54,7 @@ const flyingBlade=(rules,index)=>JSON.stringify(rules.wmvqDMawtx5dcYHd.handlerRu
 const count=(list,value)=>list.filter(entry=>entry===value).length;
 
 test('the GM can adopt an old fixed Parry mapping from the panel while automatic maintenance leaves it alone',async()=>{
- const f=fixture(),group='WJjRqP7GYCWlSnXw',stock=config212.groups.find(entry=>entry.uuid===group);
+ const f=fixture(),group='WJjRqP7GYCWlSnXw',stock=stockConfig.groups.find(entry=>entry.uuid===group);
  f.data.get('patreon-v3.rulesV3')[group]=structuredClone(stock);
  const original=structuredClone(stock.baseRules);
  assert.equal(original.length,1);
@@ -71,7 +69,7 @@ test('the GM can adopt an old fixed Parry mapping from the panel while automatic
  assert.equal(f.reconcile.inspect().pending.some(change=>change.path===row.path),false);
 });
 
-test('Patreon 212 sync overwrites the repaired force groups; its setting writes run the repairs again',async()=>{
+test(`Patreon ${build.ruleVersion} sync overwrites the repaired force groups; its setting writes run the repairs again`,async()=>{
  const f=fixture();
  await f.reconcile();await f.settle();
  const repaired=f.data.get('patreon-v3.rulesV3');
@@ -83,10 +81,10 @@ test('Patreon 212 sync overwrites the repaired force groups; its setting writes 
  assert.deepEqual(sync.errors,[]);assert.deepEqual(f.errors,[]);
  assert.equal(snapshots.length,1,'Patreon rebuilds its rule cache once, at the end of the sync');
  const rules=f.data.get('patreon-v3.rulesV3');
- assert.equal(f.data.get('patreon-v3.ruleVersion3'),212);
+ assert.equal(f.data.get('patreon-v3.ruleVersion3'),build.ruleVersion);
  assert.ok(rules['0FtUFVHrdyK7xwZT'],'groups added in 212 are present');
- for(const id of config212.removeIds)assert.equal(rules[id],undefined);
- assert.deepEqual(rules.cb4a9xC8VCzVtZ9Y,config212.groups.find(group=>group.uuid==='cb4a9xC8VCzVtZ9Y'));
+ for(const id of stockConfig.removeIds)assert.equal(rules[id],undefined);
+ assert.deepEqual(rules.cb4a9xC8VCzVtZ9Y,stockConfig.groups.find(group=>group.uuid==='cb4a9xC8VCzVtZ9Y'));
  assert.ok(devise(rules));assert.ok(flyingBlade(rules,0));assert.ok(flyingBlade(rules,1));
  // Groups outside forceIds keep the world copy, so their earlier repairs survive untouched.
  assert.deepEqual(rules.CRPyKS9y4hzRpupT,repaired.CRPyKS9y4hzRpupT);
@@ -107,7 +105,7 @@ test('a Patreon sync landing while the ready pass saves its backup is repaired b
  await patreonSync(f.game).run();release();
  await assert.rejects(ready,/发生变化/);await f.settle();
  const rules=f.data.get('patreon-v3.rulesV3');
- assert.equal(f.data.get('patreon-v3.ruleVersion3'),212);
+ assert.equal(f.data.get('patreon-v3.ruleVersion3'),build.ruleVersion);
  assert.ok(devise(rules));assert.ok(flyingBlade(rules,0));assert.ok(flyingBlade(rules,1));
  assert.deepEqual(f.errors,[]);
 });

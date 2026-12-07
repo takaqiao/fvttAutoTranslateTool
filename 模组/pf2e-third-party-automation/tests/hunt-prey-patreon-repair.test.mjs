@@ -1,14 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {createHash} from 'node:crypto';
 import {buildHuntPreyPatreonRepairs} from '../scripts/knowledge-automation.mjs';
+import {loadPatreonBuild} from './patreon-builds.mjs';
 
 const work='C:/Users/Taka/Desktop/fvtt/work',captured=`${work}/bob2-tpa-gap-research-20261101`;
 const patreonRoot=process.env.PATREON_3232_ROOT??`${work}/main-compat-20261123/live/modules/patreon-v3`;
-const pinned=(file,sha256)=>{const bytes=readFileSync(file);assert.equal(createHash('sha256').update(bytes).digest('hex'),sha256,file);return bytes.toString('utf8');};
-const patreon=pinned(`${patreonRoot}/src/index.js`,'74961f3f5fa2e75b7a84367fbe9be4634c9f861f4c5ffccef58da68ea1b97523');
-const config=JSON.parse(pinned(`${patreonRoot}/rules/config.json`,'8e6bfd8f36e34b6849719d7547733168d3c805362b12e6138558eb845ebf4c94'));
+const build=loadPatreonBuild(patreonRoot),patreon=build.source,config=build.config;
 const rangedChat=readFileSync(`${process.env.RANGED_COMBAT_CURRENT_ROOT??`${captured}/snapshot/modules/pf2e-ranged-combat`}/scripts/utils/chat.js`,'utf8');
 const pf=readFileSync(process.env.PF2E_NATIVE_861_BUNDLE??`${captured}/snapshot/system/pf2e.mjs`,'utf8');
 const Predicate=Function('M',`let Wn=${pf.match(/Wn = (class Predicate[\s\S]*?), AutomaticBonusProgression\$1 =/)[1]};return Wn;`)(x=>!!x&&typeof x==='object'&&!Array.isArray(x));
@@ -30,7 +28,7 @@ test('Ranged Combat re-posts Hunt Prey with toMessage at the full chat level, wh
 
 test('with the full Hunt Prey card, Patreon\'s postInfo huntPrey handler no longer matches it',()=>{
  const original=rules();
- assert.equal(Predicate.test(handler(original,'postInfo').predicate,cardOptions),true,'Patreon 212 would add its own Hunt Prey effects');
+ assert.equal(Predicate.test(handler(original,'postInfo').predicate,cardOptions),true,`Patreon ${build.ruleVersion} would add its own Hunt Prey effects`);
  const {rules:repaired,changes}=buildHuntPreyPatreonRepairs(original,{game:game()});
  assert.deepEqual(changes.map(change=>change.path),[`${HUNT}.handlerRules.1.predicate`]);
  assert.equal(Predicate.test(handler(repaired,'postInfo').predicate,cardOptions),false);
