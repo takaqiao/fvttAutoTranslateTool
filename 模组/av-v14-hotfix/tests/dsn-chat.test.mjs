@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import {installDsnChatRecovery} from '../scripts/patches/dsn-chat.mjs';
 const fixture=JSON.parse(fs.readFileSync(new URL('./fixtures/dsn-chat-native.json',import.meta.url)));
-for(const name of ['dsn-queue-native.json','dsn-queue-6.4.3-native.json','dsn-queue-6.4.4-native.json'])describe(name,()=>{
-const fixture=JSON.parse(fs.readFileSync(new URL('./fixtures/'+(name.includes('6.4.4')?'dsn-chat-6.4.4-native.json':'dsn-chat-native.json'),import.meta.url)));
+for(const name of ['dsn-queue-native.json','dsn-queue-6.4.3-native.json','dsn-queue-6.4.4-native.json','dsn-queue-6.4.6-native.json'])describe(name,()=>{
+const chatName=name.includes('6.4.6')?'dsn-chat-6.4.6-native.json':name.includes('6.4.4')?'dsn-chat-6.4.4-native.json':'dsn-chat-native.json';
+const fixture=JSON.parse(fs.readFileSync(new URL('./fixtures/'+chatName,import.meta.url)));
 const queueFixture=JSON.parse(fs.readFileSync(new URL('./fixtures/'+name,import.meta.url)));
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 function setup({failure=null,hidden=false,pending=false,secret=false}={}){
@@ -97,7 +98,7 @@ if(fixture.rollRules){
   assert.equal(f.events.filter(e=>e[0]==='diceSoNiceRollComplete').length,1);
   assert.equal(f.message._dice3dPendingRenders,0);assert.equal(f.message.content,'12');
  });
- for(const method of ['animateRolls','_showRollList'])test('unknown '+method+' retains the complete native pipeline',()=>{
+ for(const method of ['animateRolls','_showRollList','_holdRoll'].filter(key=>fixture.methods[key]))test('unknown '+method+' retains the complete native pipeline',()=>{
   const f=setup();f.Native.prototype[method]=function foreign(){};
   const render=f.pipeline.renderRolls;
   assert.equal(installDsnChatRecovery({g:f.g}).status,'unsupported-source');
@@ -108,6 +109,32 @@ if(fixture.rollRules){
   assert.equal(installDsnChatRecovery({g:f.g}).status,'installed');
   assert.equal(f.pipeline.animateRolls,native);
   await assert.rejects(f.pipeline.animateRolls(rolls(),{author:f.g.game.user}),/notation failed/);
+ });
+}
+if(fixture.methods._holdRoll){
+ // 6.4.6: a client hiding dice holds another user's roll on a second, timer-driven queue.
+ const holdFrom=(f,visibility,failure)=>{
+  const holds=[];
+  f.context.DsnSettings.CONFIG=()=>({visibility});
+  f.message.author={id:'other'};
+  f.pipeline.heldRolls={enqueue(notation){holds.push(notation);return failure?Promise.reject(Error('hold failed')):Promise.resolve(true);}};
+  return holds;
+ };
+ for(const visibility of ['mine','none'])test(`another user's roll held with visibility "${visibility}" reveals its message once`,async()=>{
+  const f=setup(),holds=holdFrom(f,visibility);
+  assert.equal(installDsnChatRecovery({g:f.g}).status,'installed');
+  f.pipeline.renderRolls(f.message,rolls());await settle();
+  assert.equal(holds.length,2);assert.equal(f.queued.length,0);
+  assert.equal(f.message._dice3dPendingRenders,0);assert.equal(f.classes.has('dsn-hide'),false);
+  assert.equal(f.events.filter(e=>e[0]==='diceSoNiceRollComplete').length,1);assert.equal(f.errors.length,0);
+ });
+ test('a rejected hold cannot strand another user\'s chat message',async()=>{
+  const f=setup(),holds=holdFrom(f,'mine',true);
+  installDsnChatRecovery({g:f.g});
+  f.pipeline.renderRolls(f.message,rolls());await settle();
+  assert.equal(holds.length,2);
+  assert.equal(f.message._dice3dPendingRenders,0);assert.equal(f.classes.has('dsn-hide'),false);
+  assert.equal(f.events.filter(e=>e[0]==='diceSoNiceRollComplete').length,1);assert.equal(f.errors.length,2);
  });
 }
 

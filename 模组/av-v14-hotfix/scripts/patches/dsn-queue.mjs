@@ -25,6 +25,10 @@ const profiles=[{
 },{
   queue:'6d28b4d7e4a9e6c998c04630536e705b1696213cc9e5c941d5eac36599f2f865',
   onEnd:'6ce7da61fbe7c5b249e4fd80011dbf30d87437e903b6b680ae4c4dca3f753b9a'
+},{
+  // 6.4.6 takes the enabled check as a constructor option, for its second queue of held rolls.
+  queue:'f9dcf7921e0cdf069adc8f9955a828bce4a49dccb7e980555f7fbdb6a25db7d7',
+  onEnd:'565c57a5672b1c5083c657fea72d5d81d7cdcd4482f52d6ec4385ace7082bcc8'
 }];
 const sourceHashes=new WeakMap(),ownedCompletions=new WeakMap();
 const sourceOf=fn=>Function.prototype.toString.call(fn);

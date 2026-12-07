@@ -1,0 +1,67 @@
+{
+  "methods": {
+    "renderRolls": "renderRolls(i,r){const o=i._dice3dCurrentAnimId,showMessage=()=>this._revealMessage(i,o);if(\"stream\"!=game.view||game.modules.get(\"0streamutils\")?.active||game.modules.get(\"obs-utils\")?.active){const o=RollRules.shouldResolveOwner(i.getFlag(\"core\",\"initiativeRoll\"));this.animateRolls(r,{author:i.author,speaker:i.speaker,messageId:i.id,resolveOwner:o,holdIfHidden:i.author!==game.user}).then(()=>showMessage())}else setTimeout(showMessage,2500,i)}",
+    "showForRoll": "showForRoll(i,r=game.user,o,c=null,d,p=null,g=null,v={ghost:!1,secret:!1}){let b={roll:i,user:r,users:c,blind:d};if(v.ghost&&(b.roll.ghost=!0),v.secret&&(b.roll.secret=!0),this._stampRole(b.roll),this._stampAppearance(b.roll),RollRules.isHiddenNpc(g))return Promise.resolve(!1);if(RollRules.isHiddenUser(r))return v.holdIfHidden?this._holdRoll(b.roll,r,g):Promise.resolve(!1);let _=game.messages.get(p);if(_){const{ghost:i,secret:r}=RollRules.visibility(_);r&&(b.roll.secret=!0),i&&(b.roll.ghost=!0)}v.skipRollStartHook||Hooks.callAll(\"diceSoNiceRollStart\",p,b);let w=b.dsnRoll||b.roll;if(v.holdIfHidden&&!b.blind&&\"none\"===DsnSettings.CONFIG().visibility)return this._holdRoll(w,r,g);let E=ChatMessage.getSpeakerActor(g),C=new DiceNotation(w,DsnSettings.ALL_CONFIG(r,E),r);return C.rollTotal=v.originalRollTotal??w.total??null,C.messageId=p,this.show(C,b.user,o,b.users,b.blind,g)}",
+    "show": "show(i,r=game.user,o=!1,c=null,d,p=null){return new Promise((g,v)=>{if(!i.throws)throw new Error(\"Roll data should be not null\");if(i.throws.length&&DsnSettings.isEnabled()){let v=ChatMessage.getSpeakerActor(p);o&&(c=c&&c.length>0&&c[0]?.id?c.map(i=>i.id):c,game.socket.emit(\"module.dice-so-nice\",{type:\"show\",data:i,user:r.id,users:c,speaker:p})),d?g(!1):window.document.hidden?DsnSettings.CONFIG().skipAnimationOnInactiveTab?g(!1):this.queue.deferHidden(i,DsnSettings.ALL_CUSTOMIZATION(r,this.factory,v)).then(g):this.queue.enqueue(i,DsnSettings.ALL_CUSTOMIZATION(r,this.factory,v)).then(i=>{g(i)})}else g(!1);game.settings.get(\"dice-so-nice\",\"immediatelyDisplayChatMessages\")&&g()})}",
+    "_revealMessage": "_revealMessage(i,r=null){const o=this.pendingThrows?.isPending(i.id);let c,d=window.ui.chat.element.querySelector(`.message[data-message-id=\"${i.id}\"]`);if(window.ui.sidebar.popouts.chat&&(c=window.ui.sidebar.popouts.chat.element.querySelector(`.message[data-message-id=\"${i.id}\"]`)),!o){const r=document.querySelector(`#chat-notifications .message[data-message-id=\"${i.id}\"]`);r?(r.classList.remove(\"dsn-hide\"),r._lifeSpan=0):ui.chat._shouldShowNotifications()&&ui.chat.notify(i,{newMessage:!0,existing:ui.chat.element.querySelector(`[data-message-id=\"${i.id}\"]`)})}if(i._dice3dMessageHidden&&!r&&(i._dice3dMessageHidden=!1,d&&d.classList.remove(\"dsn-hide\"),c&&c.classList.remove(\"dsn-hide\")),r){i._dice3dMessageHidden||(d&&d.classList.remove(\"dsn-hide\"),c&&c.classList.remove(\"dsn-hide\"));const o=`${this.messageUpdateHideSelector}.dsn-hide[data-dsn-anim-id=\"${r}\"]`;if(i._dice3dExistingRollFingerprints||(i._dice3dExistingRollFingerprints=[]),d){const r=d.querySelectorAll(o);r.forEach(r=>{i._dice3dExistingRollFingerprints.push(r.textContent.trim())}),r.forEach(i=>{i.classList.remove(\"dsn-hide\"),i.removeAttribute(\"data-dsn-anim-id\")})}c&&c.querySelectorAll(o).forEach(i=>{i.classList.remove(\"dsn-hide\"),i.removeAttribute(\"data-dsn-anim-id\")}),i._dice3dAnimFingerprints&&delete i._dice3dAnimFingerprints[r]}o||InitiativeMask.release(i.id),i._dice3dPendingRenders=(i._dice3dPendingRenders||1)-1;let p=[];i._dice3dPendingRenders<=0&&(i._dice3dPendingRenders=0,delete i._dice3danimating,this._showNestedParts(i.id),delete i._dice3dCountNewRolls,delete i._dice3dExistingRollFingerprints,delete i._dice3dAnimFingerprints,delete i._dice3dCurrentAnimId,delete i._dice3dAnimIdCounter,p=CompanionLink.release(i.id)),o||Hooks.callAll(\"diceSoNiceRollComplete\",i.id,p),(window.ui.chat.isAtBottom||i.author?.id===game.user.id)&&window.ui.chat.scrollBottom({popout:!1}),window.ui.sidebar.popouts.chat&&(window.ui.sidebar.popouts.chat.isAtBottom||i.author?.id===game.user.id)&&window.ui.sidebar.popouts.chat.scrollBottom()}",
+    "animateRolls": "animateRolls(i,{author:r,speaker:o=null,messageId:c=null,resolveOwner:d=!1,...p}){this._assignDependentRollOrder(i);for(const r of i??[])this._stampRole(r),this._stampAppearance(r);const g=new Set(i.filter(i=>i.data?.actorId).map(i=>i.data.actorId)).size>1&&d,v=new Map;g?i.forEach(i=>{const r=i.data?.actorId||\"\";v.has(r)||v.set(r,[]),v.get(r).push(i)}):v.set(null,i);const b=[];for(const[i,g]of v){const v=this._buildRollList(g);if(0===v.length)continue;const _=RollRules.diceOwner(r,o,i||v[0].dice?.[0]?.options?.dsnActorId,d),w=g.reduce((i,r)=>i+(r.total??0),0);b.push(this._showRollList(v,_.user,_.speaker,c,{...p,originalRollTotal:w}))}return Promise.all(b).then(i=>i.flat())}",
+    "_showRollList": "async _showRollList(i,r,o,c,d){const p=[];for(const g of i)p.push(await this.showForRoll(g,r,!1,null,!1,c,o,d));return p}",
+    "_holdRoll": "_holdRoll(i,r,o){if(window.document.hidden||game.settings.get(\"dice-so-nice\",\"immediatelyDisplayChatMessages\"))return Promise.resolve(!1);const c=ChatMessage.getSpeakerActor(o),d=new DiceNotation(i,DsnSettings.ALL_CONFIG(r,c),r);return this.heldRolls.enqueue(d,DsnSettings.ALL_CUSTOMIZATION(r,this.factory,c))}"
+  },
+  "rollRules": "class RollRules{static visibility(i){const r=game.settings.get(\"dice-so-nice\",\"hide3dDiceOnSecretRolls\"),o=game.settings.get(\"dice-so-nice\",\"showGhostDice\"),c=\"1\"===o||\"2\"===o&&game.user.id===i.author?.id&&r||\"3\"===o&&!i.author?.isGM&&r,d=i.isContentVisible;return{animate:d||c||!r,ghost:!d&&r,secret:i.whisper.length>0&&r}}static isHiddenNpc(i){if(!i||!game.settings.get(\"dice-so-nice\",\"hideNpcRolls\"))return!1;const r=ChatMessage.getSpeakerActor(i);return!!r&&!r.hasPlayerOwner}static isHiddenUser(i){return\"mine\"===DsnSettings.CONFIG().visibility&&i!==game.user}static shouldResolveOwner(i=!1){const r=game.settings.get(\"dice-so-nice\",\"forceCharacterOwnerAppearance\");return\"2\"===r||\"1\"===r&&!!i}static ownerOf(i){if(!i?.hasPlayerOwner)return null;let r=game.users.find(r=>!r.isGM&&r.character?.id==i.id);if(!r){const o={...i.ownership};if(o.default!=CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER){delete o.default;const i=Object.keys(o).filter(i=>game.users.get(i)&&!game.users.get(i).isGM);1==i.length&&(r=game.users.get(i[0]))}}return r||null}static diceOwner(i,r,o,c){if(!c)return{user:i,speaker:r};let d;o&&(d=game.actors.get(o)),!d&&r&&(d=ChatMessage.getSpeakerActor(r));const p=RollRules.ownerOf(d);return p?{user:p,speaker:o?{actor:o}:r}:{user:i,speaker:r}}}",
+  "provenance": {
+    "module": "dice-so-nice",
+    "version": "6.4.6",
+    "file": "main.js",
+    "sha256": "33d71575c4a25cf811e31dbe25ea38f3e8316d289b2aceb5deb724983221b108",
+    "bytes": 1969558,
+    "manifest": {
+      "file": "module.json",
+      "bytes": 4407,
+      "sha256": "349b0ac61609824ae703cc2c5f566fee98a1aea460e549dde8f1e612db40c05a"
+    },
+    "extraction": "Exact excerpts from the released 6.4.6 main.js; bundle hashes are provenance only.",
+    "fragments": {
+      "renderRolls": {
+        "start": 1723314,
+        "end": 1723762,
+        "sha256": "7aee6835f2ce75d1e1ba46dfe691f86e84a7b46c206ec889c282401249582c2c"
+      },
+      "showForRoll": {
+        "start": 1726398,
+        "end": 1727280,
+        "sha256": "cac279b48d08978cc48737815dfae9e6b8611ad9fa48e6f57f98fcb77e016fa4"
+      },
+      "show": {
+        "start": 1727590,
+        "end": 1728276,
+        "sha256": "59da9bc59811eefe5116e4a12a62ff5beca221e9a29286ea85e2b456a47d9fc8"
+      },
+      "_revealMessage": {
+        "start": 1720545,
+        "end": 1722558,
+        "sha256": "390f9c83fe67f2fa1ea26661741c8bd5bf45342edd537392977befab903c1034"
+      },
+      "animateRolls": {
+        "start": 1723762,
+        "end": 1724444,
+        "sha256": "63cd49a48e05b37b73b326fc911b7b2d519ae371d0743b1b8396f503f3b82b9c"
+      },
+      "_showRollList": {
+        "start": 1724444,
+        "end": 1724565,
+        "sha256": "2d76c711cb804c715ed74d77fd3915dff62f0e58e23bad692b69f4e5f231c321"
+      },
+      "_holdRoll": {
+        "start": 1727280,
+        "end": 1727590,
+        "sha256": "0db752270f328a0c7270e1f9890bd0d4d17924d5058990caf6157019133ce98d"
+      },
+      "rollRules": {
+        "start": 1681917,
+        "end": 1683178,
+        "sha256": "5d7688d5aaac7becf267b555eb49d89ccba988e31d3ca62427bf13f20313e55d"
+      }
+    }
+  }
+}

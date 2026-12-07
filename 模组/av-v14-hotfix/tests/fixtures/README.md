@@ -33,6 +33,16 @@ node scripts/build-pf2e-test-fixtures.mjs /8.5.1/pf2e.mjs /8.6.0/pf2e.mjs /8.6.1
 
 The generator verifies all three official bundle hashes before writing. Each render method is sliced up to its own closing brace, because 8.6.1 renames the private member that follows it. Naming regressions compare native outputs, generated names and map enumeration. Portrait tests execute the complete unmodified render methods with a small DOM fixture and isolated non-portrait listeners; they cover the registered wrapper, hidden/OOC messages, ordinary portraits and mirrored token scale. The 8.6.1 cases also assert that each function equals its 8.6.0 counterpart once the renamed compiler closures and private members are restored (plus, for item names, one `else` dropped after a returning branch). The installer regressions run the self-check against all three official functions and against altered copies whose early returns were removed. These checks do not replace browser rendering or third-party wrapper-order QA.
 
+## DsN 6.4.6 source capture
+
+`dsn-queue-6.4.6-native.json` and `dsn-chat-6.4.6-native.json` are exact excerpts from the released 6.4.6 `main.js`: the queue, Accumulator, DiceBox and ThrowEngine classes with the methods the queue recovery checks, and the seven ThrowPipeline methods of the chat contract (6.4.6 adds `_holdRoll`) with `RollRules`. The DiceBox and ThrowEngine classes are byte-identical to 6.4.5. The generator checks the bytes and SHA-256 of `main.js` and `module.json` before writing:
+
+```sh
+node scripts/build-dsn-646-test-fixture.mjs /path/to/modules/dice-so-nice
+```
+
+The chat, queue-completion and both bridge suites run each case on this profile as well; the chat suite adds held-roll cases for another user's roll on a client that hides dice.
+
 ## 0.6.23 source capture
 
 `dsn-queue-6.4.3-native.json` is a separate fixture from the captured 6.4.3 installation. Its provenance records the bundle and manifest bytes and SHA-256, exact queue/Accumulator/DiceBox/ThrowEngine excerpts, and unchanged chat, model and quality fragment contracts. `dsn-queue-native.json` and the other historical fixtures retain their original 6.4.2 source pins.

@@ -539,7 +539,7 @@ Sundry 与共享回合/奴仆清理使用已验证的原生 Hooks 记录适配�
 | 路径 | 当前守卫与理由 |
 | --- | --- |
 | 包入口及核心补修 | 没有 Foundry 核心代数或精确版本门槛。批量删除聊天和 Hooks 适配器保留源码文本保护；时间戳自 0.6.28 起只做 API 与身份检查；音频那项 0.6.34 退役。旧导入器按 ChatMessage/Scene/Level schema、API 与目标类身份检查，schema 不符不转换输入。核心标签只用作来源和已验证基线记录。 |
-| DsN 聊天/模型/队列 | 解除精确 6.4.1 / 14.368；保留逐函数及回调哈希、实例/原型所有权、具体 ready Promise 与批次所有权。队列和回调按旧版或 6.4.3 来源核验；自 0.6.31 起 DiceBox、`animateThrow`、两个引擎方法和 ticker 消费方法改按形状检查（`this.animateThrow` 引用、无私有成员、收尾闭包仍在、引擎步骤为异步函数）；PersistentDice 窄包装按函数源码组合及进行中引用核验。普通批次捕获实际 worker.exec 引用；已装桥的原生恢复引用另核验 worker prototype RPC 源码。完整 bundle 哈希仅用于 fixture 来源。 |
+| DsN 聊天/模型/队列 | 解除精确 6.4.1 / 14.368；保留逐函数及回调哈希、实例/原型所有权、具体 ready Promise 与批次所有权。队列和回调按旧版、6.4.3 或 6.4.6 来源核验。6.4.6 让隐藏骰子的客户端把别人的掷骰按估计时长排进第二条计时队列（`heldRolls`），`renderRolls`、`showForRoll` 因此改了，新增的 `_holdRoll` 一并按摘要核对；第二条队列不接管，排队失败经 `showForRoll` 的恢复照常显示消息；自 0.6.31 起 DiceBox、`animateThrow`、两个引擎方法和 ticker 消费方法改按形状检查（`this.animateThrow` 引用、无私有成员、收尾闭包仍在、引擎步骤为异步函数）；PersistentDice 窄包装按函数源码组合及进行中引用核验。普通批次捕获实际 worker.exec 引用；已装桥的原生恢复引用另核验 worker prototype RPC 源码。完整 bundle 哈希仅用于 fixture 来源。 |
 | DsN 画质 | 没有 DsN/BBMM 版本门槛；自 0.6.28 起不比对函数文本，检查三个被包装方法和 factory 方法的形状、返回值类型和被锁的键是否还在。注册表和规则不符合时跳过。 |
 | BBMM reader | world Boolean/Object 注册定义、client/user 目标、namespace/key/value/soft 结构。只读取规则，不恢复旧通用设置监听器。 |
 | Grid / BBMM 旧修补 | 已删除运行时守卫和实现，使用当前上游；历史数据保留。 |

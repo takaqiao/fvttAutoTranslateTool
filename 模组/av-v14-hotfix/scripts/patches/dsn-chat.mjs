@@ -17,6 +17,14 @@ const currentHashes={...legacyHashes,
   animateRolls:'63cd49a48e05b37b73b326fc911b7b2d519ae371d0743b1b8396f503f3b82b9c',
   _showRollList:'2d76c711cb804c715ed74d77fd3915dff62f0e58e23bad692b69f4e5f231c321'
 };
+// 6.4.6: when this client hides dice, another user's roll is held for its estimated duration
+// instead of being skipped. showForRoll sends it to _holdRoll, which queues it on a second,
+// timer-driven queue; a failure there rejects through showForRoll like any other.
+const heldRollHashes={...currentHashes,
+  renderRolls:'7aee6835f2ce75d1e1ba46dfe691f86e84a7b46c206ec889c282401249582c2c',
+  showForRoll:'cac279b48d08978cc48737815dfae9e6b8611ad9fa48e6f57f98fcb77e016fa4',
+  _holdRoll:'0db752270f328a0c7270e1f9890bd0d4d17924d5058990caf6157019133ce98d'
+};
 const installations=new WeakMap(),waiting=new WeakSet();
 
 export function installDsnChatRecovery({g=globalThis,report=()=>{}}={}){
@@ -35,7 +43,8 @@ export function installDsnChatRecovery({g=globalThis,report=()=>{}}={}){
   const prior=installations.get(pipeline);if(prior)return finish(prior);
   const proto=Object.getPrototypeOf(pipeline),native={};
   const render=Object.getOwnPropertyDescriptor(proto,'renderRolls')?.value;
-  const hashes=typeof render==='function'&&sha256Fallback(Function.prototype.toString.call(render))===currentHashes.renderRolls?currentHashes:legacyHashes;
+  const renderHash=typeof render==='function'&&sha256Fallback(Function.prototype.toString.call(render));
+  const hashes=[heldRollHashes,currentHashes].find(profile=>profile.renderRolls===renderHash)??legacyHashes;
   for(const [key,hash]of Object.entries(hashes)){
     const descriptor=Object.getOwnPropertyDescriptor(proto,key);
     if(typeof descriptor?.value!=='function'||Object.hasOwn(pipeline,key)
