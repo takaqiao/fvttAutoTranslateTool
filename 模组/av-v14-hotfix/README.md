@@ -1,10 +1,15 @@
-# FVTT v14 Local Hotfix 0.6.42
+# FVTT v14 Local Hotfix 0.6.43
 
 当前源码及隔离回归基线为 Foundry **14.369**、PF2e **8.6.1**、Dice So Nice **6.4.4**、BBMM **1.4.11**、Sundry **1.11.0**、Summons Assistant **2.20.3**；0.6.34 新增的三项按 Foundry 14.370、PF2e 8.7.0、Item Activations 14.3.3 核过，0.6.40 新增的一项按 PF2e Stealthy 1.6.1、1.5.0 核过。清单保留最低核心版本 14.367，已验证标签自 0.6.34 起只写大版本 `14`，没有核心最高版本限制。运行时不按 Foundry、PF2e 或第三方模组的版本号决定装不装。每项可在世界设置中关闭，刷新后生效。该装而没装上的修正会在控制台输出一行警告并写明原因；全部状态和各项实际生效的次数见：
 
 ```js
 game.modules.get('av-v14-hotfix').api.status()
 ```
+
+## 0.6.43 跟上 Dice So Nice 6.4.6 和 PF2e Stealthy 1.8.0
+
+- **dsnChat**：DsN 6.4.6 改了出骰和排队的代码。隐藏了别人骰子的客户端，会把别人的掷骰按估计时长排进第二条计时队列，等骰子估计落地再显示聊天卡片。0.6.42 认不出新写法，聊天恢复和队列收尾整套停用，只在控制台警告。现在认得 6.4.6，旧版照旧。
+- **toolbeltCover**：Stealthy 1.8.0 把「使用 Toolbelt 自动掩护」换成「掩蔽计算来源」（`coverProvider`），旧设置不迁移。0.6.42 只读旧键，读不到就当成 Stealthy 不用 Toolbelt，于是选了 Toolbelt 时，被选为目标的观察者掩护会算两次。现在以 `coverProvider` 为准，1.7.x 及更早仍读旧键。
 
 ## 0.6.42 聊天栏里滚出视野的旧卡片不参与样式和排版
 
