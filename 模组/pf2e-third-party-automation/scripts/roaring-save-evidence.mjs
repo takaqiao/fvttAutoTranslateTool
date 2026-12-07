@@ -17,15 +17,17 @@ const sourceKeys=['sourceNonce','castNonce','originalMessageUuid','casterActorUu
 const identity=s=>Object.fromEntries(sourceKeys.map(k=>[k,s[k]]));
 async function fingerprint(value){const bytes=await globalThis.crypto.subtle.digest('SHA-256',new TextEncoder().encode(canonical(value)));return [...new Uint8Array(bytes)].map(n=>n.toString(16).padStart(2,'0')).join('');}
 
-// Same narrowly confirmed DSN fields as the native Force witness. Do not drop
+// Same narrowly confirmed DSN fields as the native Force witness. DSN 6.4.6
+// copies the roll type onto each die as dsnRollType instead of type. Do not drop
 // Roll.options.type, arbitrary keys, mechanical results or role fields at other
 // levels. Both original raw snapshots remain in the proof.
+const DSN_DIE_OPTIONS=['dsnRole','dsnRoleManaged','dsnRollType'];
 function mechanicalRoll(value,result=false){
  if(Array.isArray(value))return value.map(v=>mechanicalRoll(v,result));
  if(!value||typeof value!=='object')return value;
  const term=typeof value.class==='string'&&!value.class.endsWith('Roll')&&value.class!=='DamageInstance';
  return Object.fromEntries(Object.entries(value).filter(([k])=>!(result&&k==='indexThrow')).map(([k,v])=>{
-  if(k==='options'&&term&&v&&typeof v==='object')return [k,mechanicalRoll(Object.fromEntries(Object.entries(v).filter(([name])=>name!=='type'&&!(value.class==='Die'&&['dsnRole','dsnRoleManaged'].includes(name)))))];
+  if(k==='options'&&term&&v&&typeof v==='object')return [k,mechanicalRoll(Object.fromEntries(Object.entries(v).filter(([name])=>name!=='type'&&!(value.class==='Die'&&DSN_DIE_OPTIONS.includes(name)))))];
   return [k,mechanicalRoll(v,k==='results')];
  }));
 }
