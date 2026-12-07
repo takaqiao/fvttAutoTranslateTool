@@ -46,11 +46,19 @@ const languages=a=>Array.from(new Set(a?.system?.details?.languages?.value??[]))
 const immune=(actor,time)=>values(actor.items).some(i=>own(i).kind==='social-alarm-immunity'&&own(i).expiresAt>time);
 const author=message=>message?.author?.id??message?.author??message?.user?.id??message?.user;
 const ordered=value=>Array.isArray(value)?value.map(ordered):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,ordered(value[key])])):value;
+// The saved original is the unpublished draft; DSN only stamps the published
+// card, copying the check's own options.type onto each die (6.4.5 as `type`,
+// 6.4.6 as `dsnRollType`). Only that exact copy is display metadata.
+function squawkRollWitness(rollJSON){
+ const witness=electricityRollWitness(rollJSON),rollType=witness?.options?.type;
+ if(typeof rollType==='string')for(const term of witness.terms??[])if(term?.class==='Die'&&term.options&&typeof term.options==='object')for(const key of ['type','dsnRollType'])if(term.options[key]===rollType)delete term.options[key];
+ return witness;
+}
 function paidSquawk(game,actor,user,card,roll,nativeDegree){
  const proof=own(card).reactionChecks;if(proof?.reaction!=='squawk')return false;
  const records=own(actor).reactionChecks?.reactions??[],record=records.find(r=>r.nonce===proof.nonce&&r.kind==='squawk'),payment=game.messages.get(record?.checkId),feature=values(actor.items).find(i=>i.type==='feat'&&getSourceId(i)===SQUAWK),paid=own(payment).reactionChecks,previous=proof.previousRoll,current=structuredClone(roll.toJSON()),context=card.flags?.pf2e?.context;
  if(current.options)current.options.degreeOfSuccess=0;
- const sameRoll=previous?.evaluated===true&&previous.options?.degreeOfSuccess===0&&JSON.stringify(ordered(electricityRollWitness(previous)))===JSON.stringify(ordered(electricityRollWitness(current)));
+ const sameRoll=previous?.evaluated===true&&previous.options?.degreeOfSuccess===0&&JSON.stringify(ordered(squawkRollWitness(previous)))===JSON.stringify(ordered(squawkRollWitness(current)));
  if(proof.kind!=='check-reaction-result'||proof.actorUuid!==actor.uuid||!proof.nonce||!record||!['claimed','used'].includes(record.state)||record.userId!==user.id||record.state==='used'&&record.resultMessageId!==card.id||game.messages.get(card.id)!==card||author(card)!==user.id||card.speaker?.actor!==actor.id||!actor.testUserPermission(user,'OWNER')||!game.users.get(author(payment))?.isGM||payment?.speaker?.actor!==actor.id||paid?.kind!=='reaction-use'||paid.reaction!=='squawk'||paid.nonce!==proof.nonce||!feature||payment.flags?.pf2e?.origin?.uuid!==feature.uuid||payment.flags.pf2e.origin.actor!==actor.uuid||context?.type!=='skill-check'||!context.options?.includes('action:no-cause-for-alarm')||nativeDegree.value!==0||context.outcome!=='failure'||roll.options?.degreeOfSuccess!==1||!sameRoll)throw Error('喀咯！的已付款反应或原检定回执不匹配，尚未更改目标状态。');
  return true;
 }

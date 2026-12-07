@@ -6,7 +6,7 @@ import {MODULE_ID as ID} from '../scripts/rules.mjs';
 import {Predicate, adjustments as nativeAdjustments, degree as nativeDegree} from './knowledge-pf2e-860-fixture.mjs';
 
 function patch(doc,changes){for(const[path,value]of Object.entries(changes)){const parts=path.split('.');let at=doc;for(const key of parts.slice(0,-1))at=at[key]??={};at[parts.at(-1)]=structuredClone(value);}}
-function fixture({reaction='squawk',cancel=false,settled=false,change,reviewTargets,choose}={}){
+function fixture({reaction='squawk',cancel=false,settled=false,rollType,change,reviewTargets,choose}={}){
  const gm={id:'gm',isGM:true,active:true},player={id:'player',active:true},users=Object.assign(new Map([[gm.id,gm],[player.id,player]]),{activeGM:gm}),messages=new Map();
  const game={user:gm,users,messages,actors:new Map(),scenes:new Map(),modules:new Map(),time:{worldTime:100}},counts={dice:0,callbacks:0,finalCards:0,pipelinePublications:0},summaries=[];
  const actor={id:'hero',uuid:'Actor.hero',type:'character',items:new Map(),flags:{},system:{details:{languages:{value:['common']}}},testUserPermission:()=>true,hasCondition:()=>false,getCondition:()=>null,getStatistic:()=>({roll(){throw Error('GM rolled')},check:{domains:['diplomacy']}}),async update(changes){patch(this,changes)}};
@@ -21,7 +21,7 @@ function fixture({reaction='squawk',cancel=false,settled=false,change,reviewTarg
  const source={id:'activity',author:player,speaker:{actor:actor.id,scene:scene.id,token:origin.id},flags:{pf2e:{origin:{actor:actor.uuid,uuid:item.uuid}}}};messages.set(source.id,source);
  const documents=new Map([actor,origin,...targets,...targets.map(t=>t.actor)].map(doc=>[doc.uuid,doc]));
  const reactions=createReactionChecks({game,fromUuid:async uuid=>documents.get(uuid),choose:async request=>request.choices.some(c=>c.value==='squawk')?reaction:'visible'});
- const roll={_evaluated:true,total:21,dice:[{faces:20,total:12}],options:{degreeOfSuccess:0,totalModifier:9},termOptions:{},toJSON(){return {class:'CheckRoll',formula:'1d20 + 9',total:this.total,evaluated:true,terms:[{class:'Die',faces:20,options:{...this.termOptions,...this.display?{dsnRole:'d20',dsnRoleManaged:true}:{}},results:[{result:this.dice[0].total,active:true,...this.display?{indexThrow:0}:{}}]}],options:structuredClone(this.options)}},async render(){return '<p>12 + 9 = 21</p>'}};
+ const roll={_evaluated:true,total:21,dice:[{faces:20,total:12}],options:{degreeOfSuccess:0,totalModifier:9,...rollType?{type:rollType}:{}},termOptions:{},toJSON(){return {class:'CheckRoll',formula:'1d20 + 9',total:this.total,evaluated:true,terms:[{class:'Die',faces:20,options:{...this.termOptions,...this.display?{dsnRole:'d20',dsnRoleManaged:true}:{}},results:[{result:this.dice[0].total,active:true,...this.display?{indexThrow:0}:{}}]}],options:structuredClone(this.options)}},async render(){return '<p>12 + 9 = 21</p>'}};
  const provider=createSocialAutomation({game,reviewTargets,choose,runNative:async(ctx,request)=>{
   assert.equal(ctx.user,player);assert.equal(request.targetUuid,undefined);assert.equal(request.dc.value,40);assert.equal(Object.hasOwn(request.dc,'statistic'),false);assert.equal(Object.hasOwn(request.dc,'slug'),false);
   const context={actor,token:origin,type:'skill-check',domains:['diplomacy'],dc:request.dc,options:new Set(request.options),createMessage:false};
@@ -105,6 +105,12 @@ test('a real native publication that already marked Squawk used keeps its same r
 }));
 test('native Dice So Nice throw cosmetics cannot invalidate an otherwise identical paid original die',()=>setup({change({roll}){roll.display=true}},async f=>{
  assert.match(await f.run(),/已完成/);assert.equal(f.counts.dice,1);assert.equal(f.counts.callbacks,1);assert.deepEqual(f.targets.map(t=>socialEffects(t.actor).length),[1,1,1,1]);
+}));
+for(const key of ['type','dsnRollType'])test(`DSN's ${key} copy of the check type on the published die cannot invalidate the paid original die`,()=>setup({rollType:'skill-check',change({roll}){roll.termOptions={[key]:'skill-check'}}},async f=>{
+ assert.match(await f.run(),/已完成/);assert.equal(f.counts.dice,1);assert.deepEqual(f.targets.map(t=>socialEffects(t.actor).length),[1,1,1,1]);
+}));
+test('a die type that is not the check type still invalidates Squawk',()=>setup({rollType:'skill-check',change({roll}){roll.termOptions={dsnRollType:'attack-roll'}}},async f=>{
+ await assert.rejects(f.run(),/成功度|喀咯|反应/);assert.deepEqual(f.targets.map(t=>socialEffects(t.actor).length),[0,0,0,0]);assert.deepEqual(f.targets.map(t=>t.actor.fear),[3,3,3,3]);
 }));
 test('owner window cancellation creates no Alarm immunity or final callback',()=>setup({cancel:true},async f=>{
  assert.match(await f.run(),/取消/);assert.deepEqual(f.counts,{dice:0,callbacks:0,finalCards:0,pipelinePublications:0});assert.equal(f.summaries.length,0);assert.deepEqual(f.targets.map(t=>socialEffects(t.actor).length),[0,0,0,0]);
