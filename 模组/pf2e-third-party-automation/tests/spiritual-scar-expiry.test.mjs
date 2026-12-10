@@ -22,7 +22,10 @@ for(const [name,mutate]of [['creator removed',f=>f.scene.tokens.delete(f.allyTok
 test('a re-ordered creator that already started cannot reuse an old start as a new turn',()=>{const f=setup();f.combat.turns[2].flags.pf2e.roundOfLastTurn=2;assert.throws(()=>api.spiritualScarExpiryFor(f.allyToken,f.game))});
 test('foreign rules or changed effect origins do not authorize source deletion',async()=>{for(const mutate of [f=>f.effect.system.rules[0].uuid='foreign',f=>f.effect.system.context.origin.item='foreign']){const f=setup();mutate(f);f.message.flags.pf2e.appliedDamage={isReverted:true};await f.lifecycle.reconcile();assert.deepEqual(f.deleted,[])}});
 test('non-GM clients do not alter duration or conditions',async()=>{const f=setup();f.game.user={id:'player'};f.combat.started=false;await f.lifecycle.reconcile();assert.deepEqual(f.deleted,[]);assert.equal(f.effect.system.duration.unit,'unlimited')});
-test('scene-only synthetic fiend sources are included in reload recovery',async()=>{const f=setup();f.game.actors.delete(f.enemy.id);f.message.flags.pf2e.appliedDamage={isReverted:true};await f.lifecycle.reconcile();assert.deepEqual(f.deleted,['effect'])});
+test('scene-only synthetic fiend sources are included in reload recovery',async()=>{const f=setup();f.game.actors.delete(f.enemy.id);
+ // As in Foundry, the unlinked Token keeps the effect in its delta over a base world Actor.
+ const base={id:'fiend-base',uuid:'Actor.fiend-base',items:new Map(),_source:{items:[]}};f.game.actors.set(base.id,base);Object.assign(f.enemyToken,{actorLink:false,actorId:base.id,_source:{delta:{items:[f.effect]}}});
+f.message.flags.pf2e.appliedDamage={isReverted:true};await f.lifecycle.reconcile();assert.deepEqual(f.deleted,['effect'])});
 
 function hooks(){const callbacks=new Map();return {on(name,fn){const list=callbacks.get(name)??[];list.push(fn);callbacks.set(name,list);return fn},off(name,fn){callbacks.set(name,(callbacks.get(name)??[]).filter(x=>x!==fn))},emit(name,...args){return Promise.all((callbacks.get(name)??[]).map(fn=>fn(...args)))}}}
 const flush=()=>new Promise(resolve=>setImmediate(resolve));

@@ -1,6 +1,6 @@
-import {MODULE_ID} from './rules.mjs';
+import {MODULE_ID,getSourceId as source} from './rules.mjs';
 import {SerialActions,nativeRemovesExpired,safeDeleteEffects} from './runtime.mjs';
-import {createActorStateIndex} from './actor-state-index.mjs';
+import {createActorStateIndex,unlinkedTokenActors,deltaOrBase} from './actor-state-index.mjs';
 import {getNativeCastEvents} from './amp-cast-events.mjs';
 import {registerAvDamageSnapshot} from './av-damage-snapshot.mjs';
 import {registerAvRefocusEvents} from './av-refocus-events.mjs';
@@ -29,7 +29,6 @@ const SHIELDS=['6wSXeRgBrodYOOyR','eS7pZNCRasZ4DsQy','P73ulk5252swrJEB'].map(id=
 const WARP_VARIANTS={Vjb7qHfjiCoqypoj:1,np6AuFc56zRKjwBM:2,g2KuA9pYf6agLoe6:3};
 const OUTCOMES=['criticalFailure','failure','success','criticalSuccess'];
 const values=c=>Array.from(c?.values?.()??c??[]);
-const source=i=>i?.sourceId??i?._stats?.compendiumSource??i?.flags?.core?.sourceId??null;
 const own=i=>i?.flags?.[MODULE_ID]?.av;
 const clone=x=>globalThis.foundry?.utils?.deepClone?.(x)??structuredClone(x);
 const slug=i=>i?.slug??i?.system?.slug;
@@ -438,14 +437,16 @@ export function createAvAutomation({game,fromUuid=globalThis.fromUuid,choose,run
   },'WRAPPER');
   on('createChatMessage',message=>processMessage(message).catch(report));
   on('updateChatMessage',message=>processMessage(message).catch(report));
+  // Token Actors are built only where stored items hold our effect or a wave feature to repair.
+  const mayNeedMaintenance=deltaOrBase(data=>values(data.items).some(item=>!!own(item)||source(item)===WAVE_SOURCE));
   const actorsInScope=()=>{
    const actors=new Map(values(game.actors).map(a=>[a.uuid,a]));
-   for(const scene of values(game.scenes))for(const token of values(scene.tokens)){const actor=token.actor;if(actor)actors.set(actor.uuid,actor);}
+   for(const actor of unlinkedTokenActors(game,mayNeedMaintenance))actors.set(actor.uuid,actor);
    for(const combatant of values(game.combat?.combatants))if(combatant.actor)actors.set(combatant.actor.uuid,combatant.actor);
    return [...actors.values()];
   };
   const enabled=()=>isGM(game);
-  const index=createActorStateIndex({game,observedRecovery:true,matches:actor=>effectsOf(actor).some(item=>!!own(item))});
+  const index=createActorStateIndex({game,observedRecovery:true,matches:actor=>effectsOf(actor).some(item=>!!own(item)),mayMatch:deltaOrBase(data=>values(data.items).some(item=>!!own(item)))});
   let recovered=false,observedCombat,epoch=0;
   const registered=actor=>{
    if(!actor.isToken)return game.actors?.get?.(actor.id);

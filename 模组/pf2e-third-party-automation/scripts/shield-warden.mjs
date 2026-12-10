@@ -32,9 +32,9 @@ export function wardenReceipt(message,target,source,absorbedAll){
  return {holderTokenId:source.token.id,holderActorId:source.actor.id,shieldId:source.shield.id,...absorbedAll?{absorbedAll:true}:{}};
 }
 
-function visibleTokens(message,game,receipt){
- const {user}=game,scene=game.scenes?.get(message.speaker?.scene),target=scene?.tokens.get(message.speaker?.token),holder=scene?.tokens.get(receipt.holderTokenId);
- if(!target?.actor||target.actor.id!==message.speaker.actor||!holder?.actor||holder.actor.id!==receipt.holderActorId||target.actor.uuid===holder.actor.uuid)return null;
+export function visibleWardenPair(target,holder,game){
+ const {user}=game;
+ if(!target?.actor||!holder?.actor||target.actor.uuid===holder.actor.uuid)return null;
  if(!user.isGM){
   if(target.hidden||holder.hidden)return null;
   const owner=t=>t.actor.testUserPermission?.(user,'OWNER');
@@ -47,7 +47,13 @@ function visibleTokens(message,game,receipt){
  return {target,holder};
 }
 
-function canReadReceipt(message,user){
+function visibleTokens(message,game,receipt){
+ const scene=game.scenes?.get(message.speaker?.scene),target=scene?.tokens.get(message.speaker?.token),holder=scene?.tokens.get(receipt.holderTokenId);
+ if(target?.actor?.id!==message.speaker?.actor||holder?.actor?.id!==receipt.holderActorId)return null;
+ return visibleWardenPair(target,holder,game);
+}
+
+export function canReadReceipt(message,user){
  const whispers=message.whisper??[];
  return message.visible!==false&&message.isContentVisible!==false&&(user.isGM||!message.blind&&(!whispers.length||message.author?.id===user.id||whispers.some(id=>(id.id??id)===user.id)));
 }

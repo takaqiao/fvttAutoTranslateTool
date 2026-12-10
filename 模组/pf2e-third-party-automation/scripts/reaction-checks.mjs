@@ -7,9 +7,12 @@ import {reactionPermitted} from './reaction-restriction.mjs';
 import {beforeNativeRoll} from './native-owner-operations.mjs';
 import {confirmManualFlatCheck} from './manual-native-roll.mjs';
 import {UserFacingError,failedReply,replyError} from './errors.mjs';
+import {unlinkedTokenActors,deltaOrBase} from './actor-state-index.mjs';
 
 export const REACTION_CHECK_SOURCES=Object.freeze({pointed:'Compendium.pf2e.actionspf2e.Item.xccOiNL2W1EtfUYl',pointedEffect:'Compendium.pf2e.feat-effects.Item.SScln8qRQgVC6Brz',clock:'Compendium.pf2e.feats-srd.Item.3aG0gkHulBIHqqGE',clockEffect:'Compendium.pf2e.feat-effects.Item.LbICHKe5jLMxhaOw',squawk:'Compendium.pf2e.feats-srd.Item.CCmiEmS7ZgyQUfhn',eat:'Compendium.pf2e.feats-srd.Item.rFmJVDdB313EibTs'});
 const values=c=>Array.from(c?.values?.()??c??[]),own=d=>d?.flags?.[MODULE_ID]?.reactionChecks??{},OUTCOMES=['criticalFailure','failure','success','criticalSuccess'];
+// Stored items from which track() could find a timed effect or a reacting feat.
+const trackedSource=deltaOrBase(data=>values(data.items).some(i=>own(i).expiresAt||own(i).turnEnd||i?.type==='feat'&&[REACTION_CHECK_SOURCES.clock,REACTION_CHECK_SOURCES.squawk].includes(getSourceId(i))));
 const escape=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const languages=a=>a?.system?.details?.languages?.value??[];
 const POINTED_TRAITS=['auditory','concentrate','investigator','linguistic','mental'];
@@ -381,7 +384,7 @@ export function createReactionChecks({game,reactionRestriction,fromUuid=globalTh
  function register({Hooks,libWrapper,socket:socketApi}={}){
   socket=socketApi;
   const unregisterEat=eatFortune.register({Hooks,socket:socketApi});
-  for(const a of values(game.actors))track(a);for(const s of values(game.scenes))for(const t of values(s.tokens))if(t.actor)track(t.actor);
+  for(const a of values(game.actors))track(a);for(const a of unlinkedTokenActors(game,trackedSource))track(a);
   const registrations=[],on=(name,fn)=>registrations.push([name,Hooks.on(name,(...args)=>Promise.resolve().then(()=>fn(...args)).catch(onError))]);
   on('createItem',i=>i.actor&&track(i.actor));on('deleteItem',i=>i.actor&&track(i.actor));
   on('updateItem',i=>i.actor&&track(i.actor));

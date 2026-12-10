@@ -9,14 +9,14 @@ function fixture(){
  const users=new Map([gm,player,bystander].map(u=>[u.id,u]));users.activeGM=gm;
  const scene={id:'scene',tokens:new Map()};
  const setupActor=(id,name)=>{
-  const items=new Map(),actor={uuid:'Actor.'+id,id,type:'character',name,items,hitPoints:{value:71},
+  const items=new Map(),actor={uuid:'Actor.'+id,id,type:'character',hasPlayerOwner:true,name,items,hitPoints:{value:71},
    attributes:{shield:{itemId:'shield',hardness:6,hp:{value:24},raised:true,broken:false,destroyed:false}},system:{},owners:[gm],
    testUserPermission(user){return this.owners.includes(user)}};
   const token={id,name,actor,documentName:'Token',uuid:'Scene.scene.Token.'+id,parent:scene,playersCanSeeName:true};
   scene.tokens.set(id,token);
   const combatant={id,actor,token,flags:{}};
   token.combatant=combatant;
-  combatant.update=async changes=>{for(const [key,value] of Object.entries(changes))(combatant.flags[M]??={})[key.split('.').at(-1)]=structuredClone(value)};
+  combatant.update=async changes=>{for(const [path,value] of Object.entries(changes)){const [,scope,key]=path.split('.');(combatant.flags[scope]??={})[key]=structuredClone(value)}};
   return {actor,token,combatant};
  };
  const target=setupActor('target','罗格斯'),holder=setupActor('holder','武罗'),shield={id:'shield',uuid:'Actor.holder.Item.shield',type:'shield',actor:holder.actor,name:'护法盾',
@@ -30,7 +30,7 @@ function fixture(){
  const combat={id:'combat',started:true,round:2,turn:1,turns:[target.combatant,holder.combatant]};
  const game={user:gm,users,scenes:new Map([[scene.id,scene]]),world:{id:'sog'},modules:new Map([['patreon-v3',{active:true}]]),messages:new Map(),combat,combats:[combat],
   i18n:{localize:k=>k.endsWith('ShieldAbsorbsAll')?'{actor}的盾牌吸收了所有{absorbedDamage}点伤害。':k}};
- const setup={fromUuid:async id=>documents.get(id),onError:e=>errors.push(e),notify:msg=>notices.push(msg)};
+ const setup={fromUuid:async id=>documents.get(id),getRollContext:()=>({messageId:'roll',rollIndex:0}),onError:e=>errors.push(e),notify:msg=>notices.push(msg)};
  const budget=createReactionBudget({game,...setup});
  budget.register({Hooks:{on:(name,fn)=>hooks.set(name,fn),off(){}}});
  const server=createReactionBudget({game:{...game},...setup});
@@ -64,11 +64,61 @@ function fixture(){
    get textContent(){return this.text+this.children.map(node=>typeof node==='string'?node:node.textContent).join('')},set textContent(value){this.text=value;this.children=[]},
    setAttribute(name,value){this[name]=value},append(...nodes){this.children.push(...nodes)},addEventListener(name,fn){this[name]=fn}})}};
   renderNativeDamageReceipt(message,root,game);
-  return {text:children.map(n=>n.textContent).join(' '),saved:container.map(n=>n.textContent).join(' '),undo,nodes:children};
+  hooks.get('renderChatMessageHTML')(message,root);
+  return {text:children.map(n=>n.textContent).join(' '),saved:container.map(n=>n.textContent).join(' '),undo,nodes:children,
+   buttons:children.filter(n=>n.className?.includes('tpa-card-buttons')).flatMap(n=>n.children)};
  };
  const entries=who=>who.combatant.flags[M]?.reactionBudget?.entries??[];
  return {target,holder,effect,feat,shield,game,gm,player,bystander,budget,params,apply,errors,notices,render,entries,remote,connectPlayer,calls:()=>calls};
 }
+
+const click=button=>button.click({preventDefault(){},stopPropagation(){}});
+for(const blocked of [true,false])test(`GM resolves an unproven borrowed shield on the victim's receipt (blocked=${blocked})`,async()=>{
+ const f=fixture(),roll={id:'roll',isDamageRoll:true,flags:{pf2e:{}},rolls:[{}]};f.game.messages.set(roll.id,roll);
+ f.game.modules.set('pf2e-reaction',{active:true});for(const who of [f.holder,f.target])who.combatant.flags['pf2e-reaction']={state:true};
+ const message=await f.budget.applyDamage(f.target.actor,f.params,p=>f.apply(p,{damage:0,content:'unknown damage statement'}));
+ assert.equal(message.flags[M]?.shieldWarden,undefined);assert.equal(f.entries(f.holder)[0].shield.needsReview,true);
+ assert.deepEqual(f.render(roll).buttons,[]);
+ const gmView=f.render(message);assert.match(gmView.text,/武罗.*罗格斯/);assert.equal(gmView.saved,'');assert.equal(gmView.buttons.length,2);
+ const otherGM={id:'replacement',isGM:true};for(const who of [f.holder,f.target])who.actor.owners.push(otherGM);
+ f.game.user=otherGM;assert.equal(f.render(message).buttons.length,0);
+ f.game.users.activeGM=otherGM;f.game.user=f.gm;await click(gmView.buttons[1]);assert.equal(f.entries(f.holder)[0].shield.state,'pending');
+ f.game.user=otherGM;const button=f.render(message).buttons[blocked?0:1];await Promise.all([click(button),click(button)]);
+ assert.equal(f.holder.combatant.flags[M].shieldReactionOutcomes.length,1);
+ assert.equal(f.entries(f.holder).length,blocked?1:0);assert.equal(f.holder.combatant.flags['pf2e-reaction'].state,!blocked);
+ assert.deepEqual(f.entries(f.target),[]);assert.equal(f.target.combatant.flags['pf2e-reaction'].state,true);
+ assert.match(f.render(message).text,blocked?/已格挡.*反应已用/:/没格挡.*反应已退回/);assert.equal(f.render(message).buttons.length,0);
+});
+
+test('a borrowed shield review on the original roll respects both token and card visibility',async()=>{
+ const f=fixture(),roll={id:'roll',isDamageRoll:true,flags:{pf2e:{}},rolls:[{}]};f.game.messages.set(roll.id,roll);
+ await f.budget.applyDamage(f.target.actor,f.params,async()=>f.target.actor);
+ const gm=f.render(roll);assert.equal(gm.buttons.length,2);assert.equal(gm.saved,'');
+ f.game.user=f.player;f.holder.token.object={isVisible:true};assert.equal(f.render(roll).text,'');
+ f.holder.actor.owners.push(f.player);assert.match(f.render(roll).text,/武罗.*罗格斯/);assert.equal(f.render(roll).buttons.length,0);
+ for(const token of [f.holder.token,f.target.token]){token.hidden=true;assert.equal(f.render(roll).text,'');token.hidden=false;}
+ roll.whisper=[f.gm.id];assert.equal(f.render(roll).text,'');delete roll.whisper;
+ roll.blind=true;assert.equal(f.render(roll).text,'');delete roll.blind;
+ f.game.user=f.gm;f.game.combat.turn=0;assert.equal(f.render(roll).text,'');await click(gm.buttons[1]);
+ assert.equal(f.entries(f.holder)[0].shield.state,'pending');assert.equal(f.entries(f.target).length,0);
+});
+
+test('a private Warden receipt stays off the public roll for the payer, then GM falls back when the receipt is deleted',async()=>{
+ const f=fixture(),roll={id:'roll',isDamageRoll:true,flags:{pf2e:{}},rolls:[{}]};f.game.messages.set(roll.id,roll);
+ const message=await f.budget.applyDamage(f.target.actor,f.params,p=>f.apply(p,{damage:0,content:'unknown damage statement'}));
+ message.whisper=[f.gm.id];f.holder.actor.owners.push(f.player);f.game.user=f.player;
+ assert.equal(f.render(message).text,'');assert.equal(f.render(roll).text,'');
+ f.game.user=f.gm;f.game.messages.delete(message.id);
+ const gm=f.render(roll);assert.equal(gm.buttons.length,2);await click(gm.buttons[1]);
+ assert.match(f.render(roll).text,/武罗.*罗格斯.*反应已退回/);
+});
+
+test('a historical boolean Warden outcome leaves the native receipt as the only status',async()=>{
+ const f=fixture(),message=await f.budget.applyDamage(f.target.actor,f.params,f.apply);
+ const flags=f.holder.combatant.flags[M];flags.reactionBudget.entries=[];
+ const [outcome]=flags.shieldReactionOutcomes;assert.equal(outcome.warden,true);outcome.gmDecision=true;
+ const view=f.render(message);assert.equal(view.nodes.length,1);assert.match(view.text,/格挡反应已用/);assert.deepEqual(view.buttons,[]);
+});
 
 for(const damage of [11,0])test(`borrowed shield with ${damage} receipt damage spends the holder reaction once and preserves the native target`,async()=>{
  const f=fixture(),message=await f.budget.applyDamage({...f.target.actor},f.params,p=>f.apply(p,{damage}));
@@ -77,6 +127,19 @@ for(const damage of [11,0])test(`borrowed shield with ${damage} receipt damage s
  assert.equal(f.entries(f.holder)[0].shield.messageId,message.id);
  assert.match(f.render(message).text,new RegExp(`罗格斯.*武罗.*${damage}`));
  assert.equal(f.render(message).saved,'');assert.deepEqual(f.errors,[]);
+});
+
+test('a GM-run recipient covered by a player Shield Warden still spends the holder reaction',async()=>{
+ const f=fixture();f.target.actor.hasPlayerOwner=false;
+ assert.equal(f.budget.needsDamage(f.target.actor,f.params),true);
+ await f.budget.applyDamage(f.target.actor,f.params,f.apply);
+ assert.equal(f.entries(f.holder).length,1);assert.equal(f.entries(f.holder)[0].shield.state,'used');assert.deepEqual(f.errors,[]);
+});
+test('a GM-run Shield Warden holder keeps the borrowed-shield receipt without a reaction ledger',async()=>{
+ const f=fixture();f.holder.actor.hasPlayerOwner=false;
+ const message=await f.budget.applyDamage(f.target.actor,f.params,f.apply);
+ assert.deepEqual(f.entries(f.holder),[]);assert.equal(message.flags[M].shieldWarden.holderActorId,f.holder.actor.id);
+ assert.match(f.render(message).text,/罗格斯.*武罗/);assert.deepEqual(f.errors,[]);
 });
 
 test('a recipient-only player hands the original damage back to the GM before health or reactions change',async()=>{

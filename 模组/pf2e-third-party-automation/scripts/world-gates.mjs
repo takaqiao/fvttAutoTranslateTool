@@ -53,7 +53,7 @@ export const GLIMPSE_WORLDS=new WorldFeature('glimpse','救赎瞥视 Glimpse of 
 export const BOB2_AUTOMATION_WORLDS=new WorldFeature('characterLinks','浪客、魔战士、吟游诗人等职业联动',[BOB2],
  '开启后：奢华拨挡、适时反击、快乐人生、魔战士分析、振奋序曲、反制表演、斩杀号令、预感回避、英勇、魔宠聚能和伴奏者照常从角色卡或聊天卡使用，TPA 接着结算加值、状态和次数。'+manual);
 export const COMMUNAL_HEALING_WORLDS=new WorldFeature('communalHealing','共享治疗 Communal Healing',BOB2_AUTOMATION_WORLDS,
- '开启后：对单一目标应用治疗术后，弹窗选范围内另一名自愿的活物，TPA 为其恢复等于法术环级的 HP。'+manual);
+ '开启后：对单一目标应用治疗术后，治疗卡上出现「共享治疗：选第二人」按钮，点它选范围内另一名自愿的活物，TPA 为其恢复等于法术环级的 HP。'+manual);
 export const SUNLIT_DAWN_WORLDS=new WorldFeature('sunlitDawn','日出之魔宠 Familiar of Sunlit Dawn',[SOG2],
  '开启后：施放或维持巫术时只锁定了魔宠 15 尺内的一个敌人，TPA 让它目眩，到主人下回合开始时移除。'+manual);
 export const CONTINGENT_SHROUD_WORLDS=new WorldFeature('contingentShroud','应变影蔽 Contingent Shroud',[COTCT],

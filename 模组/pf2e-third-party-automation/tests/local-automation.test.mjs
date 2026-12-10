@@ -59,7 +59,7 @@ async function start(t,{wrapper=false,socket=false,dailies=false,player=false,wo
  const spell=add({id:'warp',name:'虚能噬',type:'spell',_stats:{compendiumSource:spellSource},system:{}});
  set(spell,spellPath,'1d4');
  const breath=add({id:'breath',name:'鼓舞之息',type:'feat',sourceId:SOURCES.breath,system:{frequency:{value:1,max:1}}});
- const globals={game,Hooks,fromUuid,canvas:{tokens:{controlled:[],placeables:[]}},
+ const globals={game,Hooks,fromUuid,fromUuidSync:id=>uuids.get(id),canvas:{tokens:{controlled:[],placeables:[]}},
   CONFIG:{PF2E:{Actor:{documentClasses:{character:Character}},Item:{documentClasses:classes}},Actor:{documentClass:Actor},Item:{documentClass:Item},
    ChatMessage:{documentClass:ChatDocument},Dice:{rolls:damageRoll?[class DamageRoll{}]:[]}},
   foundry:{applications:{api:{ApplicationV2:class{},DialogV2:{wait(options){dialogs.push(options);return options;}}}}},
@@ -76,7 +76,12 @@ async function start(t,{wrapper=false,socket=false,dailies=false,player=false,wo
  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
  Object.assign(globalThis,globals);
  t.after(()=>{for(const [key,descriptor] of previous){if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];}});
+ // Foundry evaluates module scripts while `game` is still a placeholder object
+ // and assigns the real Game before init; record anything that reads the placeholder.
+ const bootstrapReads=[];
+ globalThis.game=new Proxy({view:'game'},{get(target,key){if(key!=='view')bootstrapReads.push(String(key));return target[key];}});
  await import('../scripts/main.mjs?test-local='+crypto.randomUUID());
+ globalThis.game=game;
  await Hooks.call('init');
  if(socket){
   // socketlib fires during init. Foundry creates world User documents later.
@@ -92,7 +97,7 @@ async function start(t,{wrapper=false,socket=false,dailies=false,player=false,wo
    update,updateSource:update};
   game.messages.set(id,message);return message;
  }
- return {game,gm,owner,user,Hooks,actor,breath,spell,add,card,errors,dialogs,dailiesRows,methods,menus,api:game.modules.get(ID).api};
+ return {game,gm,owner,user,Hooks,actor,breath,spell,add,card,errors,dialogs,dailiesRows,methods,menus,bootstrapReads,api:game.modules.get(ID).api};
 }
 
 test('without Dailies, socketlib or libWrapper startup repairs the party and the GM can use the displayed maintenance controls',async t=>{
@@ -304,4 +309,57 @@ test('the local settings menu restores a saved change without re-applying other 
  assert.equal(h.game.settings.get('pf2e-ranged-combat','postActionToChat'),0);
  assert.deepEqual(h.game.settings.get('pf2e-reaction','builtinReactionsEnabled'),['disarming-block','shield-block']);
  assert.deepEqual(h.errors,[]);
+});
+
+test('a player’s Undo on their damage card is carried out once by the active GM with the Game Foundry assigns after loading module scripts',async t=>{
+ const h=await start(t,{player:true,socket:async({game,handler,args})=>{
+  const sender=game.user;game.user=game.users.activeGM;
+  try{return await handler.call({socketdata:{userId:sender.id}},...structuredClone(args));}finally{game.user=sender;}
+ }});
+ const BUTTON='<button type="button" data-action="revertDamage"></button>',UNDO='button[data-action="revertDamage"]';
+ const heals=[],writes=[],notices=[],previousParser=Object.getOwnPropertyDescriptor(globalThis,'DOMParser');
+ globalThis.DOMParser=class{parseFromString(html){
+  let out=html;
+  return {querySelector:selector=>selector==='span.statements'?{classList:{add:name=>out=out.replace('class="statements"',`class="statements ${name}"`)}}:
+   selector===UNDO&&out.includes(BUTTON)?{remove:()=>out=out.replace(BUTTON,'')}:null,body:{get innerHTML(){return out;}}};
+ }};
+ t.after(()=>{if(previousParser)Object.defineProperty(globalThis,'DOMParser',previousParser);else delete globalThis.DOMParser;});
+ h.game.i18n={format:(key,data)=>`${key}|${data.actor}`};
+ Object.assign(globalThis.ui.notifications,{info:text=>notices.push(['info',text]),warn:text=>notices.push(['warn',text])});
+ h.actor.undoDamage=async applied=>{heals.push(applied);};
+ const message={id:'receipt',content:`<span class="statements">Hero 受到 7 点伤害。</span>${BUTTON}`,speakerActor:h.actor,author:h.gm,whisper:[],
+  flags:{pf2e:{context:{type:'damage-taken'},appliedDamage:{uuid:h.actor.uuid,isHealing:false,updates:[{path:'system.attributes.hp.value',value:3}]}}},
+  canUserModify:user=>user.isGM,
+  async update(changes){writes.push(changes);return update.call(this,changes);}};
+ h.game.messages.set(message.id,message);
+ // Built from the stored content, as the chat log redraws a card after each update.
+ async function render(){
+  const listeners=[],lines=[];
+  let button=message.content.includes(BUTTON)?{disabled:false,closest:selector=>selector===UNDO?button:null,remove(){button=null;}}:null;
+  const root={querySelector:selector=>selector===UNDO?button:null,append:node=>lines.push(node),addEventListener:(type,fn,options)=>listeners.push({type,fn,options}),
+   ownerDocument:{createElement:tag=>({tag,dataset:{},textContent:'',setAttribute(){},append(){}})}};
+  await h.Hooks.call('renderChatMessageHTML',message,root);
+  const click=async()=>{
+   const event={target:{closest:selector=>button?.closest(selector)??null},stopped:false,prevented:false,preventDefault(){this.prevented=true;},stopPropagation(){this.stopped=true;}};
+   await Promise.all(listeners.filter(entry=>entry.type==='click'&&entry.options?.capture).map(entry=>entry.fn(event)));
+   return event;
+  };
+  return {button:()=>button,listeners,lines,click};
+ }
+ const card=await render();
+ assert.ok(card.button());assert.equal(card.listeners.length,1);
+ const [first]=await Promise.all([card.click(),card.click()]);
+ assert.equal(first.stopped,true);assert.equal(first.prevented,true);
+ assert.equal(heals.length,1);assert.equal(writes.length,1);
+ assert.equal(message.flags.pf2e.appliedDamage.isReverted,true);
+ assert.equal(message.content,'<span class="statements reverted">Hero 受到 7 点伤害。</span>');
+ assert.deepEqual(notices,[['info','PF2E.RevertDamage.DamageMessage|Hero']]);
+ // A request from a card drawn before the revert still reaches the GM, who restores nothing.
+ await card.click();
+ assert.equal(heals.length,1);assert.equal(writes.length,1);
+ assert.deepEqual(notices.at(-1),['info','这次伤害已经撤销。']);
+ const redrawn=await render();
+ assert.equal(redrawn.button(),null);assert.deepEqual(redrawn.listeners,[]);
+ assert.deepEqual([...card.lines,...redrawn.lines],[]);
+ assert.deepEqual(h.bootstrapReads,[]);assert.deepEqual(h.errors,[]);
 });

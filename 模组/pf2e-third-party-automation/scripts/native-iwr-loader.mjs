@@ -7,8 +7,10 @@ const unavailable=reason=>Object.freeze({ready:false,reason});
 const idle=unavailable('not-requested');
 const values=c=>Array.from(c?.values?.()??c??[]);
 const currentBridge=()=>globalThis.CONFIG?.Actor?.documentClass?.thirdPartyNativeIWRBridge;
+// The page loaded this file moments ago and Foundry serves it with an ETag, so the HTTP cache
+// holds the bytes that are running. Take them as they are instead of revalidating 6 MB again.
 async function fetchSource(){
- const response=await fetch('systems/pf2e/pf2e.mjs',{cache:'no-cache',signal:AbortSignal.timeout(10000)});
+ const response=await fetch('systems/pf2e/pf2e.mjs',{cache:'force-cache',signal:AbortSignal.timeout(10000)});
  if(!response.ok)throw Error(`PF2e source HTTP ${response.status}`);
  return new Uint8Array(await response.arrayBuffer());
 }

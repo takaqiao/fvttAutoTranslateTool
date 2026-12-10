@@ -15,6 +15,7 @@ const labels={
  superseded:'有更新的备份',confirmRestore:'已恢复，待确认',retryRestore:'恢复没有生效',restoreConflict:'恢复途中设置被改过',restored:'已恢复',
  review:'请 GM 确认',applied:'已采用',skipped:'已略过',pending:'待采纳',
 };
+const ruleLists={baseRules:'基础规则',complexRules:'复合规则',handlerRules:'处理规则'};
 const button=(action,index,label,disabled=false)=>`<button type="button" data-op="${action}" data-row="${index}" ${disabled?'disabled':''}>${label}</button>`;
 const viewKey=(...parts)=>`data-view="${esc(JSON.stringify(parts))}"`;
 
@@ -49,13 +50,25 @@ export function registerWorldAutomationSettings({game,getMaintenance}){
    const maintenance=getMaintenance();
    if(!maintenance)throw new UserFacingError('请在世界就绪后打开维护面板。');
    const overview=maintenance.inspect(),patreon=game.modules.get('patreon-v3')?.active&&(!game.settings.settings||game.settings.settings.has('patreon-v3.rulesV3'));
-   const local=game.modules.get(MODULE_ID)?.api?.capabilities?.mode==='local';
-   return {...overview,local,diagnostics:settingDiagnostics(game),parry:inspectBob2Parry(patreon?game.settings.get('patreon-v3','rulesV3'):null,{game})};
+   const local=game.modules.get(MODULE_ID)?.api?.capabilities?.mode==='local',rules=patreon?game.settings.get('patreon-v3','rulesV3'):null;
+   return {...overview,local,rules,diagnostics:settingDiagnostics(game),parry:inspectBob2Parry(rules,{game})};
   }
   async _renderHTML(data){
    this.snapshot=data;
    const mainGM=isActiveGM(game);
    const reason=row=>row.reason??'TPA 的设置修正';
+   // Patreon rows can differ only by path: name the rule group, and the rule within it.
+   const patreonParts=row=>row.setting==='patreon-v3.rulesV3'?row.path.split('.'):null;
+   const ruleGroup=row=>{const id=patreonParts(row)?.[0];return id&&data.rules&&Object.hasOwn(data.rules,id)?data.rules[id]:null;};
+   const groupName=row=>{const name=ruleGroup(row)?.name;return typeof name==='string'&&name?`「${name}」`:'';};
+   const titled=(row,text)=>groupName(row)?`${groupName(row)} · ${text}`:text;
+   const place=row=>{
+    const [,list,index]=patreonParts(row)??[],kind=ruleLists[list];
+    if(!kind)return groupName(row);
+    if(!/^\d+$/.test(index??''))return groupName(row)+kind;
+    const trigger=ruleGroup(row)?.[list]?.[index]?.triggerType;
+    return `${groupName(row)}${kind}第 ${Number(index)+1} 条${typeof trigger==='string'&&trigger&&trigger!=='none'?`（${trigger}）`:''}`;
+   };
    const where=row=>{
     const title=game.modules.get(row.setting.split('.')[0])?.title;
     return `<p>${title?`改的是「${esc(title)}」的设置。`:''}相关角色：${row.actors.length?row.actors.map(esc).join('、'):'没有记录'}。</p>`;
@@ -69,17 +82,17 @@ export function registerWorldAutomationSettings({game,getMaintenance}){
     const row=rows[0],reasons=[...new Set(rows.map(reason))];
     const paused=data.paused.includes(row.rule);
     const actors=[...new Set(rows.flatMap(field=>field.actors))];
-    return `<details ${viewKey('pending',row.rule)} data-rule="${esc(row.rule)}"><summary>${esc(reasons[0])}（${rows.length} 处改动${paused?'，已暂停':''}）</summary>${reasons.slice(1).map(text=>`<p>${esc(text)}</p>`).join('')}${where({...row,actors})}${button('apply',i,'采纳这条修正',!mainGM||paused)} ${button('pausePending',i,paused?'恢复自动维护':'暂停这条修正',!mainGM)}</details>`;
+    return `<details ${viewKey('pending',row.rule)} data-rule="${esc(row.rule)}"><summary>${esc(titled(row,reasons[0]))}（${rows.length} 处改动${paused?'，已暂停':''}）</summary>${reasons.slice(1).map(text=>`<p>${esc(text)}</p>`).join('')}${where({...row,actors})}${button('apply',i,'采纳这条修正',!mainGM||paused)} ${button('pausePending',i,paused?'恢复自动维护':'暂停这条修正',!mainGM)}</details>`;
    }).join('');
    const history=data.history.map((row,i)=>{
     const paused=data.paused.includes(row.rule);
     const action={available:'恢复原值并暂停这条修正',confirmRestore:'确认已恢复',retryRestore:'再恢复一次'}[row.status];
     const hint={restoreConflict:'恢复途中这项设置又被改过。请到对应模组的设置里决定保留哪个值。',superseded:'这项设置后来又备份过，请从较新的那条恢复。'}[row.status];
     const key=['history',row.index,row.time,row.setting,row.path];
-    return `<details ${viewKey(...key)} data-rule="${esc(row.rule)}"><summary>${esc(row.time)} · ${esc(reason(row))} · ${esc(labels[row.status])}</summary>${where(row)}${row.legacy?'<p>旧版留下的备份。恢复前请先到对应模组的设置里看一眼现在的值。</p>':''}${hint?`<p>${hint}</p>`:''}${button('restore',i,action??'恢复原值',!mainGM||!action)} ${button('pauseHistory',i,paused?'恢复自动维护':'暂停这条修正',!mainGM)}</details>`;
+    return `<details ${viewKey(...key)} data-rule="${esc(row.rule)}"><summary>${esc([row.time,place(row),reason(row),labels[row.status]].filter(Boolean).join(' · '))}</summary>${where(row)}${row.legacy?'<p>旧版留下的备份。恢复前请先到对应模组的设置里看一眼现在的值。</p>':''}${hint?`<p>${hint}</p>`:''}${button('restore',i,action??'恢复原值',!mainGM||!action)} ${button('pauseHistory',i,paused?'恢复自动维护':'暂停这条修正',!mainGM)}</details>`;
    }).join('');
    const legacy=data.diagnostics.map(row=>`<details ${viewKey('diagnostic',row.setting)}><summary>${esc(row.name)}</summary><p>活动队伍中有这项能力的角色：${row.actors.map(esc).join('、')||'无人'}。${row.active?'这项由 GM 在对应模组的设置里调整。':'对应模组没有启用。'}</p></details>`).join('');
-   const reasons=new Map([...data.history,...data.pending].map(row=>[row.rule,reason(row)]));
+   const reasons=new Map([...data.history,...data.pending].map(row=>[row.rule,titled(row,reason(row))]));
    const paused=data.paused.map((rule,i)=>`<p ${viewKey('paused',rule)} data-rule="${esc(rule)}">${esc(reasons.get(rule)??'一条已暂停的设置修正')} ${button('resume',i,'恢复自动维护',!mainGM)}</p>`).join('');
    const state=data.local?'本地模式暂停新的跨模组修复，可查看和恢复旧备份。':`自动维护${data.automatic?'已启用':'已关闭'}。主 GM 可以逐项采纳或恢复。`;
    return `<div class="tpa-maintenance"><p>${state}Patreon 规则改变后，在线客户端需各自刷新。</p>

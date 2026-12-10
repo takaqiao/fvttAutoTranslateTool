@@ -50,6 +50,8 @@ function pendingElectricityWork(actor){
  const state=actor.flags?.[ID]?.electricity;
  return Object.keys(state?.pendingShocks??{}).length>0||Object.values(state?.operations??{}).some(r=>r.status==='started');
 }
+/** Raw Actor data that could yield either membership; active state is judged on the Actor. */
+export const mayHoldElectricity=data=>pendingElectricityWork(data)||values(data.items).some(item=>TRACKED_SOURCES.has(normalized(sourceUuid(item))));
 export const hasElectricitySource=actor=>values(actor?.items).some(item=>usableSource(item,normalized(sourceUuid(item))));
 export const hasActiveElectricity=actor=>pendingElectricityWork(actor)||values(actor.items).some(item=>needsCleanup(item,normalized(sourceUuid(item))));
 export function electricityActorMembership(actor){

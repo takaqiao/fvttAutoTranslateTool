@@ -9,7 +9,7 @@ const reactionHash='4a81322796ce1c6ed545edc09e1aa3a96a9c8a96dfd034403bf657068ed7
 
 function fixture({prior=null,reaction=false,state=true,viewOther=false,ambiguous=false,version='1.4.3',reactionRestriction}={}){
  const user={id:'gm',isGM:true},hooks=new Map(),errors=[];
- const actor={id:'defender',uuid:'Actor.defender',flags:{},items:[],system:{resources:{reactions:{max:1}}},hitPoints:{value:50},attributes:{shield:{itemId:'shield',raised:true,broken:false,destroyed:false}},testUserPermission:u=>u===user};
+ const actor={id:'defender',uuid:'Actor.defender',hasPlayerOwner:true,flags:{},items:[],system:{resources:{reactions:{max:1}}},hitPoints:{value:50},attributes:{shield:{itemId:'shield',raised:true,broken:false,destroyed:false}},testUserPermission:u=>u===user};
  const token={id:'defender',uuid:'Scene.scene.Token.defender',documentName:'Token',actor};
  const combatant={id:'defender',actor,token,flags:{'pf2e-reaction':{state},[M]:{reactionBudget:{epoch:'encounter:2',entries:prior?[{type:'reaction',cost:1,slug:prior,msgId:'prepaid'}]:[]}}},getFlag(m,k){return this.flags[m]?.[k]},
   async update(changes){for(const [path,value]of Object.entries(changes)){let parent=this;const keys=path.split('.');for(const key of keys.slice(0,-1))parent=parent[key]??={};parent[keys.at(-1)]=structuredClone(value);}}

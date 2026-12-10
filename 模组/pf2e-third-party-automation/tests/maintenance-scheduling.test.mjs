@@ -143,7 +143,7 @@ for(const kind of ['party','av']){
 }
 test('AV time and turn inspect effects on world, inactive-scene and encounter actors',async t=>{
  const f=fixture(t,'av');await flush();
- const scene={id:'off',tokens:new Map()},token={id:'a',parent:scene,hidden:true};
+ const scene={id:'off',tokens:new Map()},token={id:'a',parent:scene,hidden:true,actorLink:false,actorId:f.actor.id};
  const actors=[f.actor,{id:'a',uuid:'Scene.off.Token.a.Actor.a',isToken:true,token},{id:'combat-only',uuid:'Actor.combat-only'}];
  token.actor=actors[1];scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);
  f.game.combat={combatants:[{actor:actors[2]}]};
@@ -155,6 +155,8 @@ test('AV time and turn inspect effects on world, inactive-scene and encounter ac
   actor.items.values=()=>assert.fail('read full AV inventory');
   actor.deleteEmbeddedDocuments=async(_type,ids)=>expired.push([actor.uuid,...ids]);
  }
+ // The unlinked Token stores its effect in its delta, as Foundry does.
+ token._source={delta:{items:[...actors[1].itemTypes.effect]}};
  for(const [event,args]of [['updateWorldTime',[]],['updateCombat',[{},{turn:1}]]]){
   expired.length=0;await f.emit(event,...args);
   assert.deepEqual(expired,actors.map(a=>[a.uuid,'old']));
@@ -246,11 +248,11 @@ for(const kind of ['party','av']){
 
 test('AV finds imported effects on one hidden synthetic Actor, reads current effects at 59 and deletes at 60 even in combat',async t=>{
  const f=fixture(t,'av');await f.afterStartup();await f.emit('updateWorldTime');
- const scene={id:'off',tokens:new Map()},token={id:'hidden',uuid:'Scene.off.Token.hidden',actorLink:false,hidden:true,parent:scene};
+ const scene={id:'off',tokens:new Map()},token={id:'hidden',uuid:'Scene.off.Token.hidden',actorLink:false,actorId:f.actor.id,_source:{delta:{items:[]}},hidden:true,parent:scene};
  const actor={id:'base',uuid:token.uuid+'.Actor.base',isToken:true,token,items:new Map()};
  token.actor=actor;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);
  let reads=0;actor.itemTypes={get effect(){reads++;return [...actor.items].map(([,i])=>i)}};
- const add=(id,kind)=>{const item={id,type:'effect',actor,isExpired:false,flags:{[ID]:{av:{kind,expiresAt:60}}}};actor.items.set(id,item);};
+ const add=(id,kind)=>{const item={id,type:'effect',actor,isExpired:false,flags:{[ID]:{av:{kind,expiresAt:60}}}};actor.items.set(id,item);token._source.delta.items.push(item);};
  const removed=[];actor.deleteEmbeddedDocuments=async(_type,ids)=>{removed.push(...ids);for(const id of ids)actor.items.delete(id);};
  f.game.time.worldTime=59;f.game.combat={id:'encounter',started:true,round:2,turn:0,combatants:new Map()};
  add('wheel','wheel');add('immunity','warp-immunity');await f.emit('createScene',scene);

@@ -2,17 +2,21 @@ import {MODULE_ID,hasSource} from './rules.mjs';
 import {SerialActions} from './runtime.mjs';
 import {isActiveGM,isUnappliedDamageError,markUnappliedDamageError} from './native-context.mjs';
 import {createShieldReactionResources} from './shield-reaction-resources.mjs';
-import {shieldWardenSource,canApplyWarden,wardenReceipt} from './shield-warden.mjs';
+import {shieldWardenSource,canApplyWarden,wardenReceipt,visibleWardenPair,canReadReceipt} from './shield-warden.mjs';
 import {reactionPermitted,requireReactionPermitted} from './reaction-restriction.mjs';
 import {GLIMPSE_SOURCES,glimpseSourceId,glimpseClaims,provenGlimpseReactionCard} from './glimpse-source.mjs';
 import {paidSpiritualScarClaims,provenSpiritualScarReactionCard} from './spiritual-scar-reaction-proof.mjs';
-import {AlreadyHandledError,UserFacingError,failedReply,replyError} from './errors.mjs';
+import {AlreadyHandledError,UserFacingError,failedReply,isUserFacing,replyError} from './errors.mjs';
+import {cardButtons,cardStatusElement} from './card-markup.mjs';
 
 const AAT='pf2e-auto-action-tracker',values=c=>Array.from(c?.values?.()??c??[]),own=d=>d?.flags?.[MODULE_ID]??{};
 const shieldPrefix=`${MODULE_ID}:native-shield:`,authorId=m=>m.author?.id??m.user?.id??m.user;
 const shieldReady=actor=>{const s=actor?.attributes?.shield;return !!(actor?.hitPoints&&s?.itemId&&s.raised&&!s.broken&&!s.destroyed);};
 const textOnly=html=>String(html??'').replace(/<[^>]*>/g,'').replace(/&(?:amp|lt|gt|quot|#39|#x27);/g,e=>({'&amp;':'&','&lt;':'<','&gt;':'>','&quot;':'"','&#39;':"'",'&#x27;':"'"}[e])).replace(/\s+/g,' ').trim();
 const regexEscape=s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+const cardTitle=message=>message.item?.name||textOnly(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/i.exec(message.flavor??'')?.[1])||null;
+// Claimed reactions and Shield Block settle through their own records; only a plain card payment can be waived or refunded.
+const ordinaryCard=entry=>!entry.claimKey&&!entry.shield&&entry.slug!=='shield-block';
 // PF2e 8.5 keeps no structured block flag when hardness absorbs all damage.
 // Read only its exact damage-taken statement element, including nested actor span.
 function damageStatement(content){
@@ -56,7 +60,8 @@ const queues=new WeakMap(),restricted={
  'divine-reflexes':['retributive-strike','glimpse-of-redemption','liberating-step','iron-command','selfish-shield','destructive-vengeance'],
  'esoteric-reflexes':['implements-interruption','amulets-abeyance','bells-disruption'],
 };
-export function reactionEpoch(actor,game){const c=game.combat,index=c?.turns?.findIndex(t=>t.actor?.uuid===actor.uuid)??-1;return c?.started&&index>=0?`${c.id}:${c.round-(index>c.turn?1:0)}`:null;}
+const epochAt=(combat,index)=>`${combat.id}:${combat.round-(index>combat.turn?1:0)}`;
+export function reactionEpoch(actor,game){const c=game.combat,index=c?.turns?.findIndex(t=>t.actor?.uuid===actor.uuid)??-1;return c?.started&&index>=0?epochAt(c,index):null;}
 const combatantFor=(actor,game)=>game.combat?.turns?.find(t=>t.actor?.uuid===actor.uuid);
 export function shieldEncounter(actor,token,game){
  const matches=values(game.combats??(game.combat?[game.combat]:[])).flatMap(combat=>combat.started?values(combat.turns).flatMap((combatant,index)=>combatant.actor?.uuid===actor.uuid&&combatant.token?.uuid===token.uuid?[{combat,combatant,index}]:[]):[]);
@@ -64,7 +69,7 @@ export function shieldEncounter(actor,token,game){
  if(!matches.length)return null;
  const result=matches[0],{combat,index}=result;
  if(!Number.isInteger(combat.round)||!Number.isInteger(combat.turn)||combat.turn<0)throw new UserFacingError('实际遭遇的回合状态尚未确定，不能自动记录盾牌格挡。');
- return {...result,epoch:`${combat.id}:${combat.round-(index>combat.turn?1:0)}`};
+ return {...result,epoch:epochAt(combat,index)};
 }
 const paidDeflectionClaims=actor=>(own(actor).transcendentDeflection?.reactions??[]).filter(r=>['claimed','prevented','done','uncertain'].includes(r.state)&&typeof r.nonce==='string'&&r.nonce&&r.claimKey===`deflect:${r.nonce}`&&r.actorUuid===actor.uuid).map(r=>({...r,cost:1,slug:'transcendent-deflection'}));
 const paidCastClaims=actor=>(own(actor).nativeCasts??[]).filter(r=>['paid','used','disrupted','uncertain'].includes(r.state)&&r.actorUuid===actor.uuid&&r.nativeCastScope?.castNonce===r.id&&r.sourceAction?.type==='reaction'&&r.sourceAction.value===1&&typeof r.sourceAction.epoch==='string').map(r=>({...r,epoch:r.sourceAction.epoch,cost:1,slug:'cast-a-spell',claimKey:`cast:${r.id}`,checkId:r.messageId}));
@@ -149,7 +154,7 @@ function reactionSlots(actor,game,{pending=[],current=reactionEpoch(actor,game),
    if(!slot)break;
    slot.spent=true;slot.entry=entry;spent?.push(slot.kind);
   }
-  audit?.push({key,unique,editable:unique&&!entry.claimKey&&!entry.shield&&entry.slug!=='shield-block',slug:entry.slug,msgId:entry.msgId,estimated:!!entry.estimated,cost:count,adjusted:!!override,spent,shield:entry.shield});
+  audit?.push({key,unique,editable:unique&&ordinaryCard(entry),slug:entry.slug,msgId:entry.msgId,estimated:!!entry.estimated,cost:count,adjusted:!!override,spent,shield:entry.shield});
  }
  return slots;
 }
@@ -173,7 +178,7 @@ function reactionData(message,item){
  return {type:'reaction',msgId:message.id,cost:1,slug:action??item?.slug??item?.system?.slug??'reaction',...(claimKey?{claimKey}:{})};
 }
 
-export function createReactionBudget({game,reactionRestriction,getRollContext=()=>null,fromUuid=globalThis.fromUuid,onError=console.error,notify=message=>globalThis.ui?.notifications?.warn(message),reactionResources=createShieldReactionResources({game,reactionRestriction}),handlesGlimpse=()=>false}={}){
+export function createReactionBudget({game,reactionRestriction,getRollContext=()=>null,fromUuid=globalThis.fromUuid,onError=console.error,notify=message=>globalThis.ui?.notifications?.warn(message),inform=message=>globalThis.ui?.notifications?.info(message),reactionResources=createShieldReactionResources({game,reactionRestriction}),handlesGlimpse=()=>false}={}){
  const scopes=new Map();let socket;
  const owner=(actor,user)=>{if(!isActiveGM(game)||!user||!actor?.testUserPermission?.(user,'OWNER'))throw Error('盾牌格挡回执需要当前主GM验证角色所有者。');};
  const persist=(combatant,data,changes={})=>{if(!isActiveGM(game))throw Error('主GM已改变，不能写入格挡回执。');return combatant.update({[`flags.${MODULE_ID}.reactionBudget`]:data,...changes});};
@@ -194,6 +199,15 @@ export function createReactionBudget({game,reactionRestriction,getRollContext=()
  }
  const boundEncounter=(actor,token,payload)=>{const context=shieldEncounter(actor,token,game);if(!context||context.combat.id!==payload.combatId||context.combatant.id!==payload.combatantId||context.epoch!==payload.epoch)throw new UserFacingError('盾牌格挡的实际遭遇或回合已经改变；本次未继续应用伤害。');return context;};
  const slotsFor=(actor,context,entries)=>reactionSlots(actor,{combat:context.combat,modules:game.modules,messages:game.messages,users:game.users},{current:context.epoch,combatant:context.combatant,entriesOverride:entries});
+ // Name what already holds the reaction, so a card that was only shown can be found and waived.
+ function blockRefusal(token,slots){
+  const eligible=slots.filter(s=>!s.allowed||s.allowed.includes('shield-block'));
+  if(eligible.some(s=>!s.spent))return new UserFacingError(`Reaction Checker 记着${token.name}这一轮的反应已经用掉，不能再盾牌格挡；伤害还没应用。`);
+  const entries=[...new Set(eligible.map(s=>s.entry))],cards=entries.map(e=>game.messages.get(e.msgId));
+  const titles=[...new Set(entries.map((e,i)=>cards[i]?cardTitle(cards[i]):e.shield?'盾牌格挡':null).filter(Boolean))];
+  const undo=entries.some((e,i)=>cards[i]&&ordinaryCard(e))?'如果那张卡只是展示，GM 删掉它或右键选「不算反应」后再应用伤害。':'';
+  return new UserFacingError(`${token.name}这一轮的反应已经${titles.length?`用在「${titles.join('」「')}」上`:'用掉'}，不能再盾牌格挡；伤害还没应用。${undo}`);
+ }
  async function isPrepaid(entry,actor,token,context,user){
   if(entry.slug!=='shield-block'||entry.shield)return false;
   const message=game.messages.get(entry.msgId),proof=own(message).reactionBudget,origin=message?.flags?.pf2e?.origin;
@@ -220,7 +234,7 @@ export function createReactionBudget({game,reactionRestriction,getRollContext=()
    if(source&&!await isPrepaid(source,actor,token,context,user))throw Error('盾牌格挡预付款的原卡在验证期间已改变，本次未应用伤害。');
    owner(actor,user);boundEncounter(actor,token,payload);checkWarden(token,payload,user);requireReactionPermitted(actor,reactionRestriction);
    const slots=slotsFor(actor,context,entries),slot=source?slots.find(s=>s.entry?.msgId===source.msgId):slots.find(s=>!s.spent&&(!s.allowed||s.allowed.includes('shield-block'))&&reactionResources.available(resources,s.kind));
-   if(!slot)throw new UserFacingError('盾牌格挡的反应已经使用；本次未应用伤害，请取消格挡或使用手工结算流程。');
+   if(!slot)throw blockRefusal(token,slots);
    const reservation=reactionResources.reserve(resources,slot.kind,{prepaid:!!source});
    const original=game.messages.get(payload.damageMessageId);
    const canRead=original&&(user.isGM||original.author?.id===user.id||!original.blind&&(!original.whisper?.length||original.whisper.includes(user.id)));
@@ -233,7 +247,11 @@ export function createReactionBudget({game,reactionRestriction,getRollContext=()
  }
  function outcomeChanges(combatant,claim,state,messageId,gmDecision=false){
   const prior=own(combatant).shieldReactionOutcomes??[];
-  const receipt={nonce:claim.nonce,resourceSlot:claim.resourceSlot,sourceCardId:claim.sourceCardId,damageMessageId:claim.damageMessageId,messageId,epoch:claim.epoch,state,gmDecision,...claim.warden?{warden:true}:{}};
+  const receipt={nonce:claim.nonce,resourceSlot:claim.resourceSlot,sourceCardId:claim.sourceCardId,damageMessageId:claim.damageMessageId,messageId,epoch:claim.epoch,state,gmDecision};
+  if(claim.warden){
+   receipt.warden=gmDecision?claim.warden:true;
+   if(gmDecision){receipt.actorUuid=claim.actorUuid;receipt.tokenUuid=claim.tokenUuid;}
+  }
   return {[`flags.${MODULE_ID}.shieldReactionOutcomes`]:[...prior.filter(row=>row.nonce!==claim.nonce).slice(-31),receipt]};
  }
  async function finishShield(payload,user,unapplied=null){
@@ -273,8 +291,9 @@ export function createReactionBudget({game,reactionRestriction,getRollContext=()
      const same=observed&&authorId(observed)===user.id&&observed.speaker?.actor===target.actor.id&&`Scene.${observed.speaker?.scene}.Token.${observed.speaker?.token}`===target.uuid&&observed.flags?.pf2e?.context?.type==='damage-taken'&&observed.flags.pf2e.context.options?.includes(shieldPrefix+claim.nonce);
      entries[index]={...entry,shield:{...claim,needsReview:true,messageId:same?observed.id:null}};
      await persist(combatant,{epoch:ledger.epoch,entries});
+     if(!claimCardId(entries[index].shield))throw new UserFacingError('没有可用的伤害卡，请主 GM 在遭遇追踪器的持盾者名下确认这次格挡。');
     }
-    throw new UserFacingError('格挡结果待 GM 确认。主 GM 可在角色的反应记录里确认或释放这次预留。');
+    throw new UserFacingError('请 GM 在伤害卡上确认这次格挡。');
    }
    const state=payload.blocked===true?'used':claim.sourceCardId?'prepaid':'released';
    await persist(combatant,{epoch:ledger.epoch,entries},{...changes,...outcomeChanges(combatant,claim,state,message?.id??null)});return payload.blocked===true;
@@ -321,14 +340,16 @@ export function createReactionBudget({game,reactionRestriction,getRollContext=()
    const current=shieldWardenSource(token,game);
    if(current?.effect!==warden.effect||current.shield!==warden.shield||current.token!==payerToken)throw new UserFacingError('盾牌戒卫的来源已改变，本次尚未扣血。');
   };
-  let context;try{checkSource();if(!tracked){requireReactionPermitted(live,reactionRestriction);context=shieldEncounter(live,payerToken,game);}}catch(error){throw markUnappliedDamageError(error);}
+  // A GM-run payer keeps PF2e's manual reaction handling: no ledger and no restriction gate.
+  let context;try{checkSource();if(!tracked&&live.hasPlayerOwner){requireReactionPermitted(live,reactionRestriction);context=shieldEncounter(live,payerToken,game);}}catch(error){throw markUnappliedDamageError(error);}
   if(!context&&!warden)return apply(params);
   if(!actor.testUserPermission?.(game.user,'OWNER'))throw new UserFacingError('无权使用这个角色的盾牌格挡。');
   const source=getRollContext(params.damage);
   const payload={damageMessageId:source?.messageId??null,rollIndex:source?.rollIndex??null,nonce:globalThis.foundry?.utils?.randomID?.(24)??globalThis.crypto.randomUUID(),actorUuid:live.uuid,tokenUuid:payerToken.uuid,shieldId:actor.attributes.shield.itemId,
    ...context?{combatId:context.combat.id,combatantId:context.combatant.id,epoch:context.epoch}:{},
    ...warden?{warden:{targetActorUuid:actor.uuid,targetTokenId:token.id,effectId:warden.effect.id}}:{}};
-  let receipt;try{if(context)receipt=await shieldRpc('begin',payload);}catch(error){throw markUnappliedDamageError(error);}
+  // PF2e's damage button does not catch this rejection: show a refusal the user can act on before rethrowing.
+  let receipt;try{if(context)receipt=await shieldRpc('begin',payload);}catch(error){if(isUserFacing(error))notify(error.message);throw markUnappliedDamageError(error);}
   if(!receipt&&!warden)return apply(params);
   const scope={actor,token,payerToken,warden,receipt:receipt??payload};scopes.set(payload.nonce,scope);let completed=false;
   try{try{if(receipt){boundEncounter(live,payerToken,payload);requireReactionPermitted(live,reactionRestriction);}checkSource();}catch(error){throw markUnappliedDamageError(error);}const result=await apply({...params,rollOptions:new Set([...params.rollOptions??[],shieldPrefix+payload.nonce])});completed=true;
@@ -360,6 +381,8 @@ export function createReactionBudget({game,reactionRestriction,getRollContext=()
   // A no-roll card can still expose an owned reaction through ChatMessage.item alone.
   if(!message.rolls?.length&&!pf?.origin&&!pf?.context&&!pf?.casting&&!message.flags?.[MODULE_ID]&&!isReactionItem(message.item))return false;
   const actorId=message.speaker?.actor,actor=message.actor??(typeof actorId==='string'?await fromUuid?.(`Actor.${actorId}`):null);if(!actor?.testUserPermission?.(author,'OWNER'))return false;
+  // Only player-owned actors' abilities read the ledger; the GM tracks creatures' reactions, as in PF2e.
+  if(!actor.hasPlayerOwner)return false;
   // The viewed encounter can differ on each client. Bind native card payment
   // to its actor/token's unique actual encounter and recheck it after awaits.
   const encounter=()=>{
@@ -391,11 +414,25 @@ export function createReactionBudget({game,reactionRestriction,getRollContext=()
     await message.update({[`flags.${MODULE_ID}.reactionBudget`]:{epoch:known.epoch,actorUuid:actor.uuid,combatantId:combatantFor(actor,bounded)?.id}});
     return true;
    }
-   const combatant=combatantFor(actor,bounded),previous=own(combatant).reactionBudget,entries=previous?.epoch===epoch?[...previous.entries??[]]:[],index=entries.findIndex(e=>e.msgId===entry.msgId||(glimpse??scar)&&e.claimKey===(glimpse??scar).claimKey);
+   const combatant=combatantFor(actor,bounded),refundable=ordinaryCard(entry);
+   const stamped=()=>{
+    const stamp=own(message).reactionBudget;
+    return stamp?.epoch===epoch&&stamp.actorUuid===actor.uuid&&stamp.combatantId===combatant.id;
+   };
+   const stampCard=async()=>{
+    try{await message.update({[`flags.${MODULE_ID}.reactionBudget`]:{epoch,actorUuid:actor.uuid,combatantId:combatant.id}});}
+    catch(error){if(game.messages.get(message.id)===message)throw error;}
+   };
+   // A deletion queued behind the ledger write needs the exact actor and turn on the card.
+   if(refundable&&!stamped()){
+    await stampCard();
+    if(game.messages.get(message.id)!==message||!stamped()||combatantFor(actor,bounded)!==combatant||!actor.testUserPermission(author,'OWNER'))return false;
+   }
+   const previous=own(combatant).reactionBudget,entries=previous?.epoch===epoch?[...previous.entries??[]]:[],index=entries.findIndex(e=>e.msgId===entry.msgId||(glimpse??scar)&&e.claimKey===(glimpse??scar).claimKey);
    if(index>=0){const updated={...entries[index],...entry};if(JSON.stringify(entries[index])===JSON.stringify(updated))return false;entries[index]=updated;}else entries.push(entry);
    if(!isActiveGM(game)||!current())return false;
    await combatant.update({[`flags.${MODULE_ID}.reactionBudget`]:{epoch,entries}});
-   if(!receipt&&isActiveGM(game))await message.update({[`flags.${MODULE_ID}.reactionBudget`]:{epoch,actorUuid:actor.uuid,combatantId:combatant.id}});
+   if(!refundable&&!receipt&&isActiveGM(game)&&game.messages.get(message.id)===message)await stampCard();
    return true;
   });
  }
@@ -410,7 +447,9 @@ export function createReactionBudget({game,reactionRestriction,getRollContext=()
  async function correct(actor,token,epoch,selected,cost){
   return withReactionReservation(actor,game,async()=>{
    const context=reviewRows(actor,token),row=context.audit.find(row=>row.unique&&row.key===selected.key);
-   if(context.epoch!==epoch||!row||row.cost!==selected.cost||row.shield?.state!==selected.shield?.state||row.shield?.needsReview!==selected.shield?.needsReview)throw new UserFacingError('反应或回合已改变，请重新打开账本。');
+   if(context.epoch!==epoch)throw new UserFacingError('这一轮已经过去，反应不用再改。');
+   // Another click or GM got here first; its result is already on the card.
+   if(!row||row.cost!==selected.cost||row.shield?.state!==selected.shield?.state||row.shield?.needsReview!==selected.shield?.needsReview)throw new AlreadyHandledError('这笔反应已经改过。');
    const {combatant}=context;
    if(row.shield){
     if(!(row.shield.state==='used'||row.shield.needsReview)||![0,1].includes(cost))throw Error('这次格挡尚待实际伤害回执。');
@@ -432,77 +471,163 @@ export function createReactionBudget({game,reactionRestriction,getRollContext=()
    return combatant.update({[`flags.${MODULE_ID}.reactionCorrections`]:{epoch,rows:[...rows,{key:row.key,cost}]}});
   });
  }
- const slotLabel=kind=>kind==='generic'?'普通反应':kind==='quick-shield-block'?'快速盾牌格挡专用反应':kind;
- const stateLabel=claim=>claim.state==='used'?(claim.gmDecision?'GM 已确认':'已确认'):claim.needsReview?'待 GM 确认':claim.state==='released'?'本次预留已释放':claim.state==='prepaid'?'本次未格挡，专长卡上的反应仍算已用':'已预留，等待格挡结果';
- async function showReview(actor,token){
-  const {audit,epoch,slots}=reviewRows(actor,token);
-  const section=document.createElement('section'),select=document.createElement('select');select.name='entry';
-  for(const [index,row] of audit.entries()){
-   const line=document.createElement('p'),message=game.messages.get(row.msgId);
-   const name=row.slug==='shield-block'?'盾牌格挡':message?.item?.name??row.slug??'反应';
-   line.textContent=`${name} · ${row.shield?stateLabel(row.shield):row.adjusted?'GM 已校正':row.estimated?'保守估算':'已记录'} · ${row.cost} 次 · ${row.spent.map(slotLabel).join('、')||'未占槽位'}`;
-   section.append(line);
-   if(row.unique&&(row.editable||row.shield&&(row.shield.state==='used'||row.shield.needsReview))){
-    const option=document.createElement('option');option.value=String(index);option.textContent=line.textContent;select.append(option);
-   }
-  }
-  if(!audit.length)section.textContent='本回合尚无已记录的反应。';
-  const buttons=[{action:'close',label:'关闭',callback:()=>null}];
-  if(select.childElementCount){
-   const label=document.createElement('label');label.textContent='校正一笔反应';label.append(select);section.append(label);
-   const input=document.createElement('input');input.type='number';input.name='cost';input.min='0';input.max=String(slots.length);input.value='1';input.step='1';
-   const amount=document.createElement('label');amount.textContent='实际次数（格挡填 1 确认，填 0 释放这次预留）';amount.append(input);section.append(amount);
-   buttons.push({action:'save',label:'按实际次数校正',callback:(_event,button)=>{const data=new FormData(button.form);return {row:audit[Number(data.get('entry'))],cost:Number(data.get('cost'))}}});
-  }
-  const decision=await globalThis.foundry.applications.api.DialogV2.wait({window:{title:'本回合反应账本'},content:section.outerHTML,buttons,rejectClose:false});
-  if(decision?.row)await correct(actor,token,epoch,decision.row,decision.cost);
+ async function settleReview(combatant,claim,blocked){
+  const {actor,token}=combatant,{epoch,audit,combat,combatant:current}=reviewRows(actor,token);
+  if(claim.epoch!==epoch||!matchesPayer(claim,combatant,combat)||combatant!==current)throw new UserFacingError('持盾者或回合已改变，不用再确认这次格挡。');
+  const row=audit.find(row=>row.unique&&row.shield?.nonce===claim.nonce);
+  if(!row?.shield.needsReview||row.shield.state!=='pending')throw new AlreadyHandledError('这次格挡已经确认过。');
+  return correct(actor,token,epoch,row,blocked?1:0);
  }
- function renderSheet(app,html){
-  const actor=app.actor,root=html?.[0]??html;
-  if(!actor||!isActiveGM(game)||!root?.querySelector||root.querySelector('[data-tpa-reaction-budget]'))return;
-  const targets=values(game.combats??(game.combat?[game.combat]:[])).filter(c=>c.started).flatMap(combat=>values(combat.turns).filter(t=>t.actor?.uuid===actor.uuid));
-  for(const combatant of targets){
-   const button=root.ownerDocument.createElement('button');button.dataset.tpaReactionBudget='';button.type='button';
-   button.textContent=targets.length>1?`反应账本 · ${combatant.token?.name??combatant.name}`:'本回合反应账本';
-   button.addEventListener('click',()=>showReview(actor,combatant.token).catch(onError));
-   (root.querySelector('.tab.actions[data-tab="actions"],section[data-tab="actions"]')??root).append(button);
+ // record() stamps each paid card with {epoch,actorUuid,combatantId}.
+ function stampedTurn(stamp){
+  for(const combat of values(game.combats??(game.combat?[game.combat]:[])))if(combat.started)for(const [index,combatant] of values(combat.turns).entries())if(combatant.id===stamp.combatantId&&combatant.actor?.uuid===stamp.actorUuid)return {combat,combatant,epoch:epochAt(combat,index)};
+  return null;
+ }
+ function waivableRow(message){
+  const stamp=own(message).reactionBudget,turn=stamp?.epoch&&isActiveGM(game)?stampedTurn(stamp):null;
+  if(!turn||turn.epoch!==stamp.epoch)return null;
+  const audit=[];reactionSlots(turn.combatant.actor,{combat:turn.combat,modules:game.modules,messages:game.messages,users:game.users},{current:turn.epoch,combatant:turn.combatant,audit});
+  const row=audit.find(row=>row.msgId===message.id&&row.editable&&row.cost>0);
+  return row?{...turn,row}:null;
+ }
+ async function waive(messageId){
+  const message=game.messages.get(messageId),found=waivableRow(message);
+  if(!found)throw new AlreadyHandledError('这张卡已经不算反应。');
+  const {combatant,epoch,row}=found;
+  await correct(combatant.actor,combatant.token,epoch,row,0);
+  inform(`「${cardTitle(message)??'这张卡'}」不再算作${combatant.token?.name??combatant.actor.name}这一轮的反应。`);
+ }
+ async function refundDeleted(message){
+  const stamp=own(message).reactionBudget,turn=stamp?.epoch&&isActiveGM(game)?stampedTurn(stamp):null;
+  if(!turn||turn.epoch!==stamp.epoch)return false;
+  const {combatant}=turn,actorUuid=message.actor?.uuid;
+  if(actorUuid?actorUuid!==stamp.actorUuid:message.speaker?.actor!==combatant.actor.id)return false;
+  return withReactionReservation(combatant.actor,game,async()=>{
+   const ledger=own(combatant).reactionBudget,entries=ledger?.entries??[],kept=entries.filter(e=>e.msgId!==message.id||!ordinaryCard(e));
+   if(!isActiveGM(game)||ledger?.epoch!==stamp.epoch||stampedTurn(stamp)?.epoch!==stamp.epoch||kept.length===entries.length)return false;
+   await combatant.update({[`flags.${MODULE_ID}.reactionBudget`]:{epoch:ledger.epoch,entries:kept}});
+   return true;
+  });
+ }
+ function claimCardId(claim){
+  const receipt=game.messages.get(claim.messageId);
+  const context=receipt?.flags?.pf2e?.context;
+  if(context?.type==='damage-taken'&&context.options?.includes(shieldPrefix+claim.nonce)&&canReadReceipt(receipt,game.user))return receipt.id;
+  // A private receipt can be absent from a player's chat. Don't expose its status on the original roll.
+  if(claim.messageId&&!game.user.isGM)return null;
+  const roll=game.messages.get(claim.damageMessageId);
+  return roll?.isDamageRoll&&canReadReceipt(roll,game.user)?roll.id:null;
+ }
+ const openReview=claim=>claim.needsReview&&claim.state==='pending';
+ const matchesPayer=(claim,combatant,combat)=>claim.actorUuid===combatant.actor?.uuid&&claim.tokenUuid===combatant.token?.uuid&&claim.combatantId===combatant.id&&claim.combatId===combat.id;
+ // Only a question for the GM or an unexpected result goes on the card.
+ function receiptLines(claim,combatant,combat,current,onCard=true){
+  const holder=combatant.token,name=holder?.name??combatant.actor.name;
+  let label;
+  if(claim.warden){
+   // Older settled receipts only stored warden:true. Their native card already describes the outcome.
+   if(claim.warden===true||!openReview(claim)&&!claim.gmDecision||claim.actorUuid!==combatant.actor.uuid||claim.tokenUuid!==holder?.uuid)return null;
+   const target=holder.parent?.tokens?.get(claim.warden.targetTokenId),recipient=target?.actor?.uuid===claim.warden.targetActorUuid?target:null;
+   if(!game.user.isGM&&!visibleWardenPair(recipient,holder,game))return null;
+   label=`盾牌戒卫（${name}保护${recipient?.name??'受击者'}）`;
   }
+  if(openReview(claim)){
+   if(!current||!matchesPayer(claim,combatant,combat))return null;
+   const text=label?'没能确认这次有没有用盾牌格挡。':`没能确认${name}这次有没有用盾牌格挡。`;
+   return [{label,text},{label:'下一步（GM）',text:onCard?'在本卡上确认。':'在此确认。'}];
+  }
+  if(claim.gmDecision)return [{label,text:claim.state==='used'?'已格挡，反应已用。':claim.state==='released'?'没格挡，反应已退回。':'没格挡，专长卡已用掉本轮的反应。'}];
+  if(claim.state==='prepaid')return [{text:`${name}这次没用上盾牌格挡，但专长卡已用掉本轮的反应。`}];
+  return null;
+ }
+ function reviewButtons(doc,combatant,claim){
+  const settle=blocked=>(event,button)=>{
+   event.preventDefault();event.stopPropagation();button.disabled=true;
+   return settleReview(combatant,claim,blocked).catch(onError).finally(()=>{button.disabled=false;});
+  };
+  return cardButtons(doc,[{label:'算作已格挡',onClick:settle(true)},{label:claim.sourceCardId?'没格挡':'没格挡，退回反应',onClick:settle(false)}]);
  }
  function renderReceipt(message,html){
   const root=html?.[0]??html;
-  if(!root?.querySelector||message.visible===false||message.isContentVisible===false)return;
+  if(!root?.querySelector||!canReadReceipt(message,game.user))return;
   const options=message.flags?.pf2e?.context?.options??[];
   if(!message.isDamageRoll&&!options.some(o=>typeof o==='string'&&o.startsWith(shieldPrefix)))return;
-  for(const combat of values(game.combats??(game.combat?[game.combat]:[])))for(const combatant of values(combat.turns)){
+  const doc=root.ownerDocument;
+  for(const combat of values(game.combats??(game.combat?[game.combat]:[])))for(const [index,combatant] of values(combat.turns).entries()){
    if(!combatant.actor?.testUserPermission?.(game.user,'OWNER'))continue;
-   const flags=own(combatant),claims=new Map();
+   const flags=own(combatant),claims=new Map(),current=combat.started?epochAt(combat,index):null;
    for(const row of flags.shieldReactionOutcomes??[])claims.set(row.nonce,row);
    for(const e of flags.reactionBudget?.entries??[])if(e.shield)claims.set(e.shield.nonce,e.shield);
    for(const claim of claims.values()){
-    if(claim.warden)continue;
-    if(!(message.isDamageRoll&&claim.damageMessageId===message.id||options.includes(shieldPrefix+claim.nonce)))continue;
-    const line=root.ownerDocument.createElement('p');line.textContent=`${combatant.token?.name??combatant.actor.name} · ${slotLabel(claim.resourceSlot)} · ${stateLabel(claim)}${claim.sourceCardId?'（反应已在专长卡上用掉）':''}`;
-    (root.querySelector('.message-content')??root).append(line);
+    if(message.id!==claim.messageId&&message.id!==claim.damageMessageId)continue;
+    if(claimCardId(claim)!==message.id)continue;
+    const open=claim.epoch===current,lines=receiptLines(claim,combatant,combat,open);
+    if(!lines)continue;
+    // Native Undo persists .message-content.innerHTML. Keep per-user status and controls outside it.
+    root.append(cardStatusElement(doc,lines));
+    if(open&&openReview(claim)&&isActiveGM(game))root.append(reviewButtons(doc,combatant,claim));
    }
   }
  }
+ function renderTracker(app,root){
+  root.querySelectorAll('[data-tpa-shield-review]').forEach(node=>node.remove());
+  const combat=app.viewed;
+  if(!isActiveGM(game)||!combat?.started)return;
+  for(const [index,combatant] of values(combat.turns).entries()){
+   const ledger=own(combatant).reactionBudget;
+   if(ledger?.epoch!==epochAt(combat,index))continue;
+   for(const {shield} of ledger.entries??[]){
+    if(!shield||!openReview(shield)||claimCardId(shield)||shield.epoch!==ledger.epoch)continue;
+    const lines=receiptLines(shield,combatant,combat,true,false);
+    const row=root.querySelector(`li.combatant[data-combatant-id="${combatant.id}"]`);
+    if(!lines||!row)continue;
+    const doc=root.ownerDocument,panel=doc.createElement('li');
+    panel.dataset.tpaShieldReview='';
+    panel.append(cardStatusElement(doc,lines),reviewButtons(doc,combatant,shield));
+    row.after(panel);
+   }
+  }
+ }
+ const redraw=ids=>{for(const id of new Set(ids)){const message=id&&game.messages.get(id);if(message)Promise.resolve(globalThis.ui?.chat?.updateMessage?.(message,{notify:false})).catch(onError);}};
+ const openReviewCards=combat=>values(combat.turns).flatMap(c=>(own(c).reactionBudget?.entries??[]).flatMap(e=>e.shield&&openReview(e.shield)?[claimCardId(e.shield)]:[]));
+ function refreshReviews(){
+  const cards=values(game.combats??(game.combat?[game.combat]:[])).flatMap(openReviewCards);
+  redraw(cards.filter(id=>id&&game.messages.get(id)?.logged));
+  const tracker=globalThis.ui?.combat;
+  if(tracker?.rendered&&(isActiveGM(game)&&cards.includes(null)||tracker.element?.querySelector('[data-tpa-shield-review]')))tracker.render({parts:['tracker']});
+ }
+ function onDelete(message){
+  if(isActiveGM(game)&&(message.isDamageRoll||message.flags?.pf2e?.context?.type==='damage-taken'))refreshReviews();
+  return refundDeleted(message).catch(onError);
+ }
  const refreshCards=(combatant,changes)=>{
   if(!(changes.flags?.[MODULE_ID]?.reactionBudget||Object.hasOwn(changes,`flags.${MODULE_ID}.reactionBudget`)))return;
-  const ids=new Set();
   const flags=own(combatant),recent=flags.shieldReactionOutcomes?.at(-1);
-  for(const claim of [recent,...(flags.reactionBudget?.entries??[]).map(e=>e.shield)])if(claim){ids.add(claim.damageMessageId);ids.add(claim.messageId);}
-  for(const id of ids){const message=id&&game.messages.get(id);if(message)Promise.resolve(globalThis.ui?.chat?.updateMessage?.(message,{notify:false})).catch(onError);}
+  redraw([recent,...(flags.reactionBudget?.entries??[]).map(e=>e.shield)].flatMap(claim=>claim?[claim.damageMessageId,claim.messageId]:[]));
  };
+ // A new round or turn can retire an open question: drop its buttons from cards already drawn.
+ const refreshRound=(combat,changes)=>{if('round' in changes||'turn' in changes)redraw(openReviewCards(combat));};
   function register({Hooks,socket:socketApi}={}){
    socket=socketApi;
    if(socket)for(const method of ['begin','finish'])socket.register(`reaction-budget:shield-${method}`,async function(payload){try{return {ok:true,value:await (method==='begin'?beginShield:finishShield)(payload,game.users.get(this.socketdata.userId))}}catch(error){return failedReply(error)}});
    const onCreate=(message,_options,userId)=>{captureShield(message,userId);record(message,userId).catch(onError);};
    const onPreCreate=(message,_data,_options,userId)=>{if(scopes.size)captureShield(message,userId,true);};
   const onUpdate=(message,changes,_options,userId)=>{if(['reactionChecks','glimpseUse'].some(key=>changes.flags?.[MODULE_ID]?.[key]||Object.keys(changes).some(k=>k.startsWith(`flags.${MODULE_ID}.${key}`))))record(message,userId).catch(onError);};
-  const ids=[['preCreateChatMessage',onPreCreate],['createChatMessage',onCreate],['updateChatMessage',onUpdate],['renderChatMessageHTML',renderReceipt],['updateCombatant',refreshCards],
-   ...['renderActorSheetPF2e','renderCharacterSheetPF2e','renderActorSheetV2'].map(name=>[name,renderSheet])].map(([name,fn])=>[name,Hooks.on(name,fn)]);
+  const ids=[['preCreateChatMessage',onPreCreate],['createChatMessage',onCreate],['updateChatMessage',onUpdate],['deleteChatMessage',onDelete],
+   ['renderChatMessageHTML',renderReceipt],['renderCombatTracker',renderTracker],['updateCombatant',refreshCards],['updateCombat',refreshRound],
+   ['userConnected',refreshReviews],['updateUser',(_user,changes)=>{if('role' in changes)refreshReviews();}]].map(([name,fn])=>[name,Hooks.on(name,fn)]);
+  // The chat log draws its latest cards before ready, without the render hook: redraw cards still waiting for the GM.
+  refreshReviews();
   return()=>{for(const[name,id]of ids)Hooks.off(name,id);};
  }
-  return {record,register,applyDamage,reviewRows,correct,needsDamage:(actor,params)=>!!params?.shieldBlockRequest&&!params.final&&shieldReady(actor),available:actor=>genericReactionAvailable(actor,game,{reactionRestriction})};
+  return {record,register,applyDamage,reviewRows,correct,waive:id=>waive(id).catch(onError),canWaive:id=>!!waivableRow(game.messages.get(id)),
+   needsDamage:(actor,params)=>!!params?.shieldBlockRequest&&!params.final&&shieldReady(actor)&&(actor.hasPlayerOwner||shieldWardenSource(params.token?.document??params.token,game)!==null),
+   available:actor=>genericReactionAvailable(actor,game,{reactionRestriction})};
 }
 export function registerReactionBudget({Hooks,...options}){return createReactionBudget(options).register({Hooks});}
+/** getChatMessageContextOptions(app, entries): Foundry builds the chat menu once,
+ * possibly before `ready` creates the budget, so the entry resolves it on each open. */
+export function addWaiveReactionOption(entries,getBudget){
+ if(!Array.isArray(entries))return;
+ entries.push({label:'不算反应',icon:'fa-solid fa-rotate-left',visible:li=>!!getBudget()?.canWaive(li?.dataset?.messageId),onClick:(_event,li)=>getBudget()?.waive(li.dataset.messageId)});
+}

@@ -7,6 +7,7 @@ import {createRecallCardReader,isRecallCard} from './recall-cards.mjs';
 import {getNativeOwnerTransientActor} from './native-owner-operations.mjs';
 import {createDirtyMaintenance,isUnrelatedMaintenanceUpdate,COSMETIC_UPDATE_FIELDS} from './maintenance-events.mjs';
 import {UserFacingError,failedReply,replyError} from './errors.mjs';
+import {unlinkedTokenActors,deltaOrBase} from './actor-state-index.mjs';
 
 export const KNOWLEDGE_SOURCES=Object.freeze({
  known:'Compendium.pf2e.feats-srd.Item.iWvpq3uDZcXvBJj8',stance:'Compendium.pf2e.feats-srd.Item.fJwsZM6WXwP8EStV',
@@ -78,7 +79,9 @@ export function createKnowledgeAutomation({game,fromUuid=globalThis.fromUuid,cho
  const strikeUsage=strike=>{const item=strike?.item;return [item?.id,item?.uuid,item?._source?.name??item?.name,item?.altUsageType??null,item?.isMelee,item?.isThrown];};
  const readRecall=createRecallCardReader({game});
  const gm=()=>{if(!isActiveGM(game))throw Error('知识联动必须由当前主GM结算。')};
- const actors=()=>[...new Map([...values(game.actors),...values(game.scenes).flatMap(s=>values(s.tokens).map(t=>t.actor))].filter(Boolean).map(a=>[a.uuid,a])).values()];
+ // Only Actors holding strategist states or timed effects take part in a world pass.
+ const knowledgeSource=deltaOrBase(data=>!!(own(data).strategistStates||own(data).strategist)||values(data.items).some(item=>own(item).timing));
+ const actors=()=>[...new Map([...values(game.actors),...unlinkedTokenActors(game,knowledgeSource)].map(a=>[a.uuid,a])).values()];
  const save=(doc,key,data)=>doc.update({[`flags.${MODULE_ID}.knowledge.${key}`]:data});
  const now=()=>game.time.worldTime??0,turn=()=>game.combat?.started?`${game.combat.id}:${game.combat.round}:${game.combat.turn}`:null;
  const states=actor=>own(actor).strategistStates??(own(actor).strategist?[own(actor).strategist]:[]);

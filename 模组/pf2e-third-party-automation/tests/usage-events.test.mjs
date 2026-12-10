@@ -59,10 +59,10 @@ test('a consumed receipt ID cannot be replayed after resetting frequency',()=>{
  assert.equal(t.observe(i,{[MODULE_ID]:{frequencyReceipt:proof}},'player'),null);
 });
 
-function harness({active=true,initialActors=true,canvas,scenes,requiresActualUse,resolveAction,executeUsage,now}={}){
+function harness({active=true,initialActors=true,worldActors,canvas,scenes,requiresActualUse,resolveAction,executeUsage,now}={}){
  const callbacks=new Map(),Hooks={on:(n,cb)=>{callbacks.set(n,cb);return n},off:n=>callbacks.delete(n)};
  const gm={id:'gm',name:'GM'},player={id:'player'},i=item(),a=i.actor,m=message();a.items=[i];m.update=async changes=>{for(const[k,v]of Object.entries(changes)){if(k===`flags.${MODULE_ID}.usage`)m.flags[MODULE_ID]={...m.flags[MODULE_ID],usage:v}}};
- const game={user:active?gm:player,users:{activeGM:gm,get:id=>id==='player'?player:gm},actors:initialActors?[a]:[],scenes:typeof scenes==='function'?scenes(a):scenes};
+ const game={user:active?gm:player,users:{activeGM:gm,get:id=>id==='player'?player:gm},actors:worldActors??(initialActors?[a]:[]),scenes:typeof scenes==='function'?scenes(a):scenes};
  const calls=[],errors=[],sourceReads=[];const unregister=fn('registerUsageEvents')({game,Hooks,requiresActualUse,resolveAction,now,canvas:typeof canvas==='function'?canvas(a):canvas,fromUuid:async uuid=>{sourceReads.push(uuid);return uuid===i.uuid?i:null},executeUsage:async e=>{calls.push(e);return executeUsage?executeUsage(e):'ok'},onError:e=>errors.push(e)});
  return {callbacks,game,i,m,calls,errors,sourceReads,unregister};
 }
@@ -105,7 +105,9 @@ test('createActor seeds embedded items before the imported actor first native us
  assert.deepEqual(h.calls[0].frequencyReceipt,proof);assert.equal(h.m.flags[MODULE_ID].usage.status,'done');h.unregister();
 });
 test('ready seeds existing synthetic actors on a scene the active GM is not viewing',async()=>{
- const h=harness({initialActors:false,scenes:a=>[{id:'player-scene',tokens:[{actor:a}]}],canvas:{scene:{id:'gm-scene',tokens:[]}}});
+ // The unlinked Token stores the tracked item in its delta over a base world Actor.
+ const base={id:'base',items:[],_source:{items:[]}};
+ const h=harness({worldActors:new Map([[base.id,base]]),scenes:a=>[{id:'player-scene',tokens:[{actorLink:false,actorId:base.id,_source:{delta:{items:[...a.items]}},actor:a}]}],canvas:{scene:{id:'gm-scene',tokens:[]}}});
  const proof=await receiveFirstNativeUse(h,'different-scene');
  assert.equal(h.calls.length,1);assert.deepEqual(h.calls[0].frequencyReceipt,proof);h.unregister();
 });

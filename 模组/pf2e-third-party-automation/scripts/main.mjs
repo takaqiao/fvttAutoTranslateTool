@@ -45,7 +45,7 @@ import {createSalubriousKiss} from './salubrious-kiss.mjs';
 import {createSalubriousDamageGuard} from './salubrious-kiss-damage-guard.mjs';
 import {createTranscendentDeflection} from './transcendent-deflection.mjs';
 import {createDeflectionRepair} from './transcendent-deflection-repair.mjs';
-import {createReactionBudget} from './reaction-budget.mjs';
+import {createReactionBudget,addWaiveReactionOption} from './reaction-budget.mjs';
 import {createGlimpseCompat} from './glimpse-compat.mjs';
 import {createGlimpseProvider} from './glimpse-of-redemption.mjs';
 import {createSpiritualScarProvider,createSpiritualScarReceiptGuard} from './spiritual-scar.mjs';
@@ -95,7 +95,7 @@ import {registerWorldAutomationSettings} from './world-automation-settings.mjs';
 import {hasMaintenanceGap} from './maintenance-gap.mjs';
 import {startLocalAutomation,hasFullAutomationEntrypoints} from './local-automation.mjs';
 import {UserFacingError,createModuleSocket,failedReply,replyError} from './errors.mjs';
-let socket,coordinator,cycle,maintenance,configuration,providers=[];
+let socket,coordinator,cycle,maintenance,configuration,reactionBudget,providers=[];
 let localAutomation,cycleRollAvailable=false;
 const report=error=>reportError(error);
 const onRulesChanged=()=>{
@@ -104,7 +104,10 @@ const onRulesChanged=()=>{
 const glimpseCompat=createGlimpseCompat({game,fromUuid});
 glimpseCompat.register({Hooks});
 registerQuietChat({Hooks});
-const damageUndo=createDamageUndo({game});
+// Built on first use: module scripts load while `game` is Foundry's placeholder,
+// and socketlib.ready can fire inside socketlib's init before ours.
+let damageUndo;
+const undo=()=>damageUndo??=createDamageUndo({game});
 Hooks.once('init',()=>{
  registerItemSourceCorrections({game});
  registerWorldAutomationSettings({game,getMaintenance:()=>configuration});
@@ -124,11 +127,11 @@ Hooks.once('socketlib.ready',()=>{
  const connection=globalThis.socketlib.registerModule(MODULE_ID);
  if(typeof connection?.register!=='function'||typeof connection.executeAsUser!=='function')return;
  socket=createModuleSocket(connection,game.userId);
- damageUndo.register({socket});
+ undo().register({socket});
  socket.register('native-choice',async function(payload){
   if(this.socketdata.userId!==game.users.activeGM?.id)throw Error('只有当前主GM可以请求规则选择。');
   const actor=await fromUuid(payload.actorUuid);requireOwner(actor,game.user);
-  return showNativeChoice({title:payload.title,prompt:payload.prompt,choices:payload.choices,mode:payload.mode,cancel:payload.cancel});
+  return showNativeChoice({title:payload.title,prompt:payload.prompt,choices:payload.choices,cancel:payload.cancel});
  });
  socket.register('action',async function(actorUuid,action,payload){
   try{
@@ -194,7 +197,7 @@ Hooks.once('ready',async()=>{
  const defensiveAdvance=createDefensiveAdvance({game,fromUuid,choose,startupCompatibility:advanceStartup,onError:report});
  let glimpse,roaring;
  const reactionRestriction=ROARING_APPLAUSE_WORLDS.has(game.world?.id)&&game.system?.id==='pf2e'?actor=>roaring?.reactionRestriction(actor)??{status:'manual',sources:[{sourceNonce:null,status:'manual',reason:'provider-initializing'}]}:undefined;
- const reactionBudget=createReactionBudget({game,fromUuid,reactionRestriction,getRollContext:roll=>cycle?.getRollContext(roll),onError:report,handlesGlimpse:actor=>glimpse?.handlesActor(actor)??false});
+ reactionBudget=createReactionBudget({game,fromUuid,reactionRestriction,getRollContext:roll=>cycle?.getRollContext(roll),onError:report,handlesGlimpse:actor=>glimpse?.handlesActor(actor)??false});
  await glimpseCompat.initialize({game}).catch(report);
  glimpse=createGlimpseProvider({game,fromUuid,reactionRestriction,compat:glimpseCompat,getRollContext:roll=>cycle?.getRollContext(roll),onError:report});
  const nativeCasts=getNativeCastEvents({game,fromUuid});
@@ -233,7 +236,7 @@ Hooks.once('ready',async()=>{
  const ruleLinks=createBob2RuleLinks({game,fromUuid,choose,reactionRestriction,runNative:ownerRolls['bob2-rules'].run,castEvents:nativeCasts});
  const knowledge=createKnowledgeAutomation({game,fromUuid,choose,runNative:ownerRolls.knowledge.run,onError:report});
  const magusAnalysis=createMagusAnalysis({game,fromUuid});
- const communalHealing=createCommunalHealing({game,fromUuid,choose,onError:report,castEvents:nativeCasts});
+ const communalHealing=createCommunalHealing({game,fromUuid,onError:report,castEvents:nativeCasts});
  const counterPerformance=createCounterPerformance({game,fromUuid,nativeCasts,runNative:ownerRolls['counter-performance'].run,damageReceiptsFor:activityResults.damageReceiptsFor});
  nativeCasts.addMatcher(counterPerformance.matchCast);
  nativeCasts.addCapture('counterPerformanceInput',counterPerformance.captureCast);
@@ -440,9 +443,9 @@ Hooks.on('updateChatMessage',message=>{
  cycle?.recordDamageMessage(message);
  if(game.user===game.users.activeGM&&message.flags?.pf2e?.appliedDamage?.isReverted)coordinator?.undo(message,game.user).catch(report);
 });
-Hooks.on('getChatMessageContextOptions',(_app,entries)=>filterSalubriousDamageContext(game,entries));
+Hooks.on('getChatMessageContextOptions',(_app,entries)=>{filterSalubriousDamageContext(game,entries);addWaiveReactionOption(entries,()=>reactionBudget);});
 Hooks.on('renderChatMessageHTML',(message,html)=>{
- renderNativeDamageReceipt(message,html,game,damageUndo);
+ renderNativeDamageReceipt(message,html,game,undo());
  renderSalubriousCard(message,html);
  cycle?.recordDamageMessage(message);
  if(!cycleRollAvailable||!message.isDamageRoll)return;

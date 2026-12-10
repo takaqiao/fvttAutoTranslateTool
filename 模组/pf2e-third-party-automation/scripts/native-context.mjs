@@ -2,7 +2,7 @@ import {MODULE_ID} from './rules.mjs';
 import {requireOwner} from './runtime.mjs';
 import {ChoiceCancelled,isChoiceCancelled} from './errors.mjs';
 
-export const getSourceId=item=>item?.sourceId??item?._stats?.compendiumSource??item?.flags?.core?.sourceId??null;
+export {getSourceId} from './rules.mjs';
 export const isActiveGM=game=>!!game?.users?.activeGM?.id&&game.user?.id===game.users.activeGM.id;
 /** Require the live scene document and its actual canvas object, never a UUID-shaped copy. */
 export function isCurrentSceneToken(token,game){
@@ -103,7 +103,7 @@ export async function showNativeChoice({title,prompt,choices,mode,cancel='cancel
  const Dialog=globalThis.foundry.applications.api.DialogV2;
  const own=recipients?undefined:options.find(option=>option.value===cancel);
  const list=options.filter(option=>option!==own);
- const cancelButton={action:'cancel',label:recipients?'跳过':own?.label??'取消',default:true,callback:()=>own?.value??false};
+ const cancelButton={action:'cancel',label:own?.label??'取消',default:true,callback:()=>own?.value??false};
  const groups=recipients?[]:choiceGroups(list);
  let result;
  if(groups.length>1){
@@ -153,15 +153,14 @@ export function cancelledUsage(error){
 
 /** The active GM requests only a bounded rule decision from the original owner. */
 export function createNativeChooser({game,send,show=showNativeChoice}){
- return async({actor,user,title,prompt,choices,mode,cancel})=>{
+ return async({actor,user,title,prompt,choices,cancel})=>{
   if(!isActiveGM(game))throw Error('规则选择必须由当前主GM请求。');
   requireOwner(actor,user);
-  const options=validateNativeChoices(choices,mode);
-  if(mode!=='communalHealing'&&options.length===1)return options[0].value;
+  const options=validateNativeChoices(choices);
+  if(options.length===1)return options[0].value;
   const payload={actorUuid:actor.uuid,title:choiceTitle(title),choices:options};
   if(prompt)payload.prompt=choicePrompt(prompt);
   if(typeof cancel==='string')payload.cancel=cancel;
-  if(mode==='communalHealing')payload.mode=mode;
   const selected=user.id===game.user.id?await show(payload):await send(user.id,payload);
   if(selected===null||selected===false)return null;
   if(!options.some(option=>option.value===selected))throw Error('收到无效的规则选择。');

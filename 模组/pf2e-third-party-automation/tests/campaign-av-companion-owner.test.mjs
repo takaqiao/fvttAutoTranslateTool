@@ -34,7 +34,8 @@ function fixture(t,{cancel=null,blind=false,confirmation}={}){
 }
 test('campaign composite attack and damage use the activity author while GM writes the final card',async t=>{
  const f=fixture(t,{blind:true}),item=f.item(f.pc,'slam',CAMPAIGN_SOURCES.slam);f.item(f.pc,'crashing',CAMPAIGN_SOURCES.crashing);
- const provider=createCampaignFeats({game:f.game,fromUuid:f.fromUuid,choose:async()=> '0:0',runNative:f.runNative,manualDamageRoll:f.manualDamageRoll});await provider.executeUsage({actor:f.pc,item,message:f.use,user:f.player,action:'campaign:crashing-slam'});
+ const provider=createCampaignFeats({game:f.game,fromUuid:f.fromUuid,choose:async()=> '0:0',runNative:f.runNative,manualDamageRoll:f.manualDamageRoll});
+ assert.deepEqual(await provider.executeUsage({actor:f.pc,item,message:f.use,user:f.player,action:'campaign:crashing-slam'}),{status:'waiting',result:'摔击命中。',next:'在伤害卡上应用伤害，之后本卡会出现猛烈摔击按钮。'});
  assert.deepEqual(f.windows.map(w=>w.user),['player','player']);assert.equal(f.cards.length,1);assert.equal(f.cards[0].user,'gm');assert.equal(f.cards[0].data.blind,true);assert.deepEqual(f.cards[0].data.whisper,['gm']);assert.equal(f.cards[0].options.messageMode,'blind');assert.ok(f.cards[0].data.flags.pf2e.context.options.includes('damage:manual-adjustment'));assert.ok(f.writes.every(u=>u==='gm'));
 });
 test('campaign attack cancellation does not request damage or alter its original paid usage',async t=>{

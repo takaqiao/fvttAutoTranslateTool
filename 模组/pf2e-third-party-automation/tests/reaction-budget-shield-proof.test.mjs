@@ -13,7 +13,7 @@ function patch(document,changes){
 }
 function fixture(){
  const gm={id:'gm',isGM:true},owner={id:'owner',isGM:false},users=new Map([[gm.id,gm],[owner.id,owner]]);users.activeGM=gm;
- const actor={id:'defender',uuid:'Actor.defender',flags:{},items:[],hitPoints:{value:50},attributes:{shield:{itemId:'shield',raised:true,broken:false,destroyed:false}},system:{resources:{reactions:{max:1}}},testUserPermission:u=>u===gm||u===owner};
+ const actor={id:'defender',uuid:'Actor.defender',hasPlayerOwner:true,flags:{},items:[],hitPoints:{value:50},attributes:{shield:{itemId:'shield',raised:true,broken:false,destroyed:false}},system:{resources:{reactions:{max:1}}},testUserPermission:u=>u===gm||u===owner};
  const token={id:'defender',uuid:'Scene.scene.Token.defender',documentName:'Token',name:'Defender',actor};
  const combatant={id:'combatant',actor,token,flags:{},async update(changes){patch(this,changes)}};
  const combat={id:'combat',started:true,round:2,turn:0,turns:[combatant]};

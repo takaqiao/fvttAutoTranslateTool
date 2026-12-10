@@ -84,7 +84,8 @@ test('base actor updates refresh timed effects on synthetic dependents',async()=
  const f=fixture(),synthetic=f.target;synthetic.isToken=true;
  f.game.actors.delete(synthetic.id);synthetic.uuid='Scene.s.Token.target.Actor.target';
  f.game.scenes=new Map([['s',f.scene]]);f.caster.getDependentTokens=()=>[f.tokens[0],f.tokens[1]];
- const effect=f.item(synthetic,'timed-shock',S.shocked,{flags:{[ID]:{electricityShock:{}}}}),runtime=install(f);
+ const effect=f.item(synthetic,'timed-shock',S.shocked,{flags:{[ID]:{electricityShock:{}}}});
+ Object.assign(f.tokens[1],{actorLink:false,actorId:f.caster.id,_source:{delta:{items:[effect]}}});const runtime=install(f);
  effect.flags[ID].electricityShock.expires={combatId:'c',combatantId:'casterturn',round:1,phase:'end'};
  await runtime.fire('updateActor',f.caster,{});await runtime.fire('pf2e.endTurn',f.combat.turns[0],f.combat);
  assert.equal(synthetic.items.has(effect.id),false);assert.deepEqual(runtime.errors,[]);
@@ -141,7 +142,7 @@ test('token reassignment and scene deletion release both memberships, including 
  const f=fixture(),token=f.tokens[1],synthetic=f.target;
  f.game.scenes=new Map([['s',f.scene]]);f.game.actors.delete(synthetic.id);
  synthetic.uuid=token.uuid+'.Actor.old';synthetic.isToken=true;
- f.item(synthetic,'chain',S.chain);const runtime=install(f);
+ const chain=f.item(synthetic,'chain',S.chain);Object.assign(token,{actorLink:false,actorId:f.caster.id,_source:{delta:{items:[chain]}}});const runtime=install(f);
  assert.equal(await stampsDamage(runtime.provider),true);
  const replacement={uuid:token.uuid+'.Actor.new',isToken:true,items:new Map(),flags:{}};
  token.actor=replacement;await runtime.fire('updateToken',token,{actorId:'new'});

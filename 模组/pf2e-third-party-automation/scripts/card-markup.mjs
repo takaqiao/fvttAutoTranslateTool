@@ -1,17 +1,24 @@
 const escapeHTML=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
+// Many results open with their own status word ('已取消，…'): show that word once, in place.
+function statusLine({label,text}){
+ const value=String(text??'');
+ if(label&&value.startsWith(label))return {label,rest:value.slice(label.length)};
+ return {label,rest:label&&value?`：${value}`:value};
+}
+
 /** Status block appended to a chat card. Each line is {label,text}; a result and its next step are two lines. */
 export function cardStatusHTML(lines,{className}={}){
- const rows=lines.map(({label,text})=>`<p>${label?`<strong>${escapeHTML(label)}</strong>`:''}${label&&text?'：':''}${escapeHTML(text)}</p>`);
+ const rows=lines.map(line=>{const {label,rest}=statusLine(line);return `<p>${label?`<strong>${escapeHTML(label)}</strong>`:''}${escapeHTML(rest)}</p>`;});
  return `<div class="tpa-card-status${className?' '+className:''}" role="status">${rows.join('')}</div>`;
 }
 
 export function cardStatusElement(doc,lines){
  const block=doc.createElement('div');block.className='tpa-card-status';block.setAttribute('role','status');
- for(const {label,text} of lines){
-  const row=doc.createElement('p');
-  if(label){const strong=doc.createElement('strong');strong.textContent=label;row.append(strong,text?`：${text}`:'');}
-  else row.textContent=text;
+ for(const line of lines){
+  const row=doc.createElement('p'),{label,rest}=statusLine(line);
+  if(label){const strong=doc.createElement('strong');strong.textContent=label;row.append(strong,rest);}
+  else row.textContent=rest;
   block.append(row);
  }
  return block;

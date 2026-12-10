@@ -165,14 +165,12 @@ test('long choices keep the original values and leave confirmation and cancellat
 });
 
 for(const count of [1,4,6,101])test(`communal healing requires a recipient and explicit confirmation with ${count} candidates`,async t=>{
- const choices=Array.from({length:count},(_,i)=>({value:'token-'+i,label:'<受益人 '+i+'>'})),gm={id:'gm'},player={id:'player'};
- const game={user:gm,users:{activeGM:gm}},actor={type:'character',uuid:'Actor.cleric',testUserPermission:u=>u===player};
- let payload,dialog;
+ const choices=Array.from({length:count},(_,i)=>({value:'token-'+i,label:'<受益人 '+i+'>'}));
+ let dialog;
  const old=globalThis.foundry;globalThis.foundry={applications:{api:{DialogV2:{wait:async config=>{dialog=config;return config.buttons[1].callback();}}}}};
  t.after(()=>{globalThis.foundry=old;});
- const choose=native.createNativeChooser({game,send:async(userId,data)=>{assert.equal(userId,player.id);payload=data;return native.showNativeChoice(data);}});
- assert.equal(await choose({actor,user:player,mode:'communalHealing',title:'共享治疗',choices}),null);
- assert.equal(payload.mode,'communalHealing');assert.deepEqual(dialog.buttons.map(b=>b.label),['应用共享治疗','跳过']);
+ assert.equal(await native.showNativeChoice({mode:'communalHealing',title:'共享治疗',choices}),null);
+ assert.deepEqual(dialog.buttons.map(b=>b.label),['应用共享治疗','取消']);
  assert.equal(dialog.buttons[0].disabled,true);assert.equal(dialog.rejectClose,false);
  assert.equal((dialog.content.match(/type="radio"/g)??[]).length,count);assert.doesNotMatch(dialog.content,/ checked|<受益人/);
  assert.equal(dialog.buttons[0].callback(null,{form:{querySelector:()=>null}}),false);

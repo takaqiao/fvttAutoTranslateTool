@@ -12,7 +12,19 @@
 }
 .tpa-world-automation .tpa-automation-row p {margin:2px 0 0 26px}
 .tpa-world-automation .tpa-automation-holders {color:var(--color-text-emphatic)}
+.tpa-world-automation .tpa-maintenance-actors {
+ display:flex;
+ flex-wrap:wrap;
+ gap:6px;
+}
+.tpa-world-automation .tpa-maintenance-gap {color:var(--color-level-warning);font-weight:bold}
 #tpa-world-maintenance .tpa-maintenance {
  overflow:auto;
  min-height:0;
+}
+/* Core h3 is 28px; these are section titles inside a dense list. */
+#tpa-world-maintenance .tpa-maintenance h3 {
+ font-size:var(--font-size-16);
+ font-weight:bold;
+ margin:1rem 0 0.5rem;
 }

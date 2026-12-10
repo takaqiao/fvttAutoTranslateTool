@@ -5,7 +5,7 @@ import {registerWorldAutomationSettings} from '../scripts/world-automation-setti
 import {worldFeatureEnabled,DEFENSIVE_ADVANCE_WORLDS,GLIMPSE_WORLDS,SOG_PILGRIM_WORLDS} from '../scripts/world-gates.mjs';
 import {createConfigurationMaintenance} from '../scripts/config-maintenance.mjs';
 
-function fixture(world='new-campaign'){
+function fixture(world='new-campaign',{initial,repairs}={}){
  const data=new Map(),definitions=new Map(),menus=new Map(),writes=[];
  const game={system:{id:'pf2e'},world:{id:world},user:{id:'gm',isGM:true},users:{activeGM:{id:'gm'}},modules:new Map(),actors:new Map(),
   settings:{
@@ -20,7 +20,7 @@ function fixture(world='new-campaign'){
   globalThis.foundry={applications:{api:{ApplicationV2:class{}}}};
   registerWorldAutomationSettings({game,getMaintenance:()=>maintain});
  }finally{globalThis.foundry=old;}
- const initial={party:{source:['Item.sourced'],a:0,b:1},unrelated:{a:4}};
+ initial??={party:{source:['Item.sourced'],a:0,b:1},unrelated:{a:4}};
  game.modules.set('patreon-v3',{active:true});game.settings.register('patreon-v3','rulesV3',{default:initial});
  const repair=rules=>{
   const changes=[];
@@ -33,7 +33,7 @@ function fixture(world='new-campaign'){
   return {rules,changes};
  };
  game.actors.set('pc',{name:'<测试>',items:[{sourceId:'Item.sourced'}]});
- maintain=createConfigurationMaintenance({game,repairs:[repair]});
+ maintain=createConfigurationMaintenance({game,repairs:repairs??[repair]});
  const set=(key,v)=>game.settings.set(MODULE_ID,key,v);
  const rules=()=>game.settings.get('patreon-v3','rulesV3');
  const edit=fn=>{const next=structuredClone(rules());fn(next);data.set('patreon-v3.rulesV3',next)};
@@ -71,6 +71,33 @@ test('new worlds preview every field and actor, adopt a chosen rule group, and e
  assert.deepEqual(after.pending,[]);assert.deepEqual(after.history.map(c=>c.status),['available','available']);
  assert.deepEqual(after.history[0].actors,['<测试>']);
  assert.equal(f.data.get(MODULE_ID+'.configurationBackups')[0].state,'applied');
+});
+
+test('rows that differ only by which Patreon rule they change name the rule group and the rule',async()=>{
+ const handler=triggerType=>({type:'handler',triggerType,target:'none',value:'deletePanache',predicate:['finisher']});
+ const initial={panache:{name:'派头 Panache',source:['Item.sourced'],handlerRules:[handler('attack-roll'),handler('damage-roll')]},other:{name:'别的规则',source:[],handlerRules:[handler('attack-roll')]}};
+ const repair=rules=>{
+  const changes=[];
+  for(const id of ['panache','other'])for(const [index,rule] of rules[id].handlerRules.entries()){
+   if(rule.predicate.includes('thrown'))continue;
+   const before=structuredClone(rule.predicate);rule.predicate.push('thrown');
+   changes.push({path:`${id}.handlerRules.${index}.predicate`,before,after:structuredClone(rule.predicate),reason:'派头消费继续由 Patreon 处理。'});
+  }
+  return {rules,changes};
+ };
+ const summaries=html=>[...html.matchAll(/<summary>(.*?)<\/summary>/g)].map(match=>match[1]);
+ const fresh=fixture('new-campaign',{initial,repairs:[repair]}),preview=await fresh.panel()._renderHTML(await fresh.panel()._prepareContext());
+ assert.deepEqual(summaries(preview).slice(0,2),['「派头 Panache」 · 派头消费继续由 Patreon 处理。（2 处改动）','「别的规则」 · 派头消费继续由 Patreon 处理。（1 处改动）']);
+ const f=fixture('cotct',{initial,repairs:[repair]});await f.maintain();
+ const app=f.panel(),data=await app._prepareContext(),html=await app._renderHTML(data),time=data.history[0].time;
+ assert.deepEqual(summaries(html).slice(0,3),[
+  `${time} · 「派头 Panache」处理规则第 1 条（attack-roll） · 派头消费继续由 Patreon 处理。 · 可恢复`,
+  `${time} · 「派头 Panache」处理规则第 2 条（damage-roll） · 派头消费继续由 Patreon 处理。 · 可恢复`,
+  `${time} · 「别的规则」处理规则第 1 条（attack-roll） · 派头消费继续由 Patreon 处理。 · 可恢复`,
+ ]);
+ assert.doesNotMatch(html.replace(/<[^>]*>/g,''),/handlerRules|panache\.|patreon-v3/,'no setting keys or paths on the page');
+ await app.perform('pauseHistory',1);
+ assert.match(await app._renderHTML(await app._prepareContext()),/<p [^>]*data-rule="[^"]*#panache">「派头 Panache」 · 派头消费继续由 Patreon 处理。 <button/,'a paused group is named too');
 });
 
 test('a ready client reuses its feature setting until Foundry reports a world preference change',async()=>{

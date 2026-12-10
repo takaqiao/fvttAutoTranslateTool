@@ -25,6 +25,9 @@ import {BARD_FAMILIAR_SOURCES} from './bard-familiar.mjs';
 import {ALBATROSS_CURSE_SOURCE} from './fortress-rule-compat.mjs';
 import {TRANSCENDENT_DEFLECTION_SOURCE} from './transcendent-deflection-rules.mjs';
 import {ELEMENTAL_POWERS_SOURCE} from './native-iwr-status.mjs';
+import {hasMaintenanceGap} from './maintenance-gap.mjs';
+import {UserFacingError} from './errors.mjs';
+import {reportError} from './usage-events.mjs';
 
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const values=c=>Array.from(c?.values?.()??c??[]);
@@ -108,6 +111,42 @@ export async function saveWorldAutomation(game,checked){
  return reload;
 }
 
+// 角色维护 opens the panel behind a character sheet's 第三方维护 button, which
+// shows only while hasMaintenanceGap holds. The panel accepts only characters
+// (requireOwner in runtime.mjs), so familiars are not listed.
+// `gap` is null when the check itself failed: one character's broken data must not
+// keep the whole menu from opening, and the GM can still open that panel.
+function maintenanceRow(actor,api){
+ let gap=null;
+ try{gap=hasMaintenanceGap(actor,api);}
+ catch(error){console.warn(MODULE_ID,`无法检查角色「${actor.name}」是否有待修复。`,error);}
+ return {id:actor.id,name:actor.name,gap};
+}
+
+/** The world's characters, the ones with something to repair or that could not be checked first. */
+export function maintenanceCharacters(game){
+ const api=game.modules.get(MODULE_ID)?.api;
+ return values(game.actors).filter(actor=>actor.type==='character').map(actor=>maintenanceRow(actor,api)).sort((a,b)=>(b.gap!==false)-(a.gap!==false));
+}
+
+/** Opens a character's maintenance panel for a GM. Resolves with the character's row once the panel closes. */
+export async function openCharacterMaintenance(game,actorId){
+ if(!game.user.isGM)throw new UserFacingError('只有 GM 能打开角色维护。');
+ const actor=game.actors.get(actorId),api=game.modules.get(MODULE_ID)?.api;
+ if(actor?.type!=='character')throw new UserFacingError('这个角色已经不在本世界了，请重新打开本窗口。');
+ await api.open(actor);
+ return maintenanceRow(actor,api);
+}
+
+const characterLabel=row=>{
+ const mark=row.gap===null?'无法检查':row.gap?'有待修复':'';
+ return `${esc(row.name)}${mark?` <span class="tpa-maintenance-gap">${mark}</span>`:''}`;
+};
+function renderCharacterMaintenance(characters){
+ const list=characters.map(row=>`<button type="button" data-action="openMaintenance" data-actor-id="${esc(row.id)}">${characterLabel(row)}</button>`).join('');
+ return `<fieldset class="tpa-character-maintenance"><legend>角色维护</legend><p class="hint">打开某个角色的维护面板：回滚数据修复、清除本模组效果、重置休息记录。</p>${list?`<div class="tpa-maintenance-actors">${list}</div>`:'<p>本世界还没有角色。</p>'}</fieldset>`;
+}
+
 function renderRow(row){
  const holders=row.holders&&`<p class="tpa-automation-holders">${row.holders.length?`本团持有人：${row.holders.map(esc).join('、')}`:'本团没有人有这项能力'}</p>`;
  return `<div class="tpa-automation-row"><label><input type="checkbox" name="${esc(row.key)}" ${row.checked?'checked':''}> ${esc(row.name)}</label>${holders||''}<p class="hint">${esc(row.hint)}</p></div>`;
@@ -117,18 +156,20 @@ export function registerWorldAutomationMenu(game){
  const {ApplicationV2}=globalThis.foundry.applications.api;
  class WorldAutomationMenu extends ApplicationV2{
   static DEFAULT_OPTIONS={id:'tpa-world-automation',tag:'form',classes:['tpa-world-automation'],window:{title:'本团自动化',resizable:true,contentClasses:['standard-form']},position:{width:600,height:680},
+   // The mark is redrawn in place: rendering the form again would drop unsaved checkboxes.
+   actions:{openMaintenance:(_event,target)=>openCharacterMaintenance(game,target.dataset.actorId).then(row=>{target.innerHTML=characterLabel(row);}).catch(error=>reportError(error))},
    form:{closeOnSubmit:true,handler:async(_event,_form,formData)=>{
     if(await saveWorldAutomation(game,formData.object))await globalThis.foundry.applications.settings.SettingsConfig.reloadConfirm({world:true});
    }}};
-  async _prepareContext(){return {groups:worldAutomationGroups(game)};}
-  async _renderHTML({groups}){
+  async _prepareContext(){return {groups:worldAutomationGroups(game),characters:game.user.isGM?maintenanceCharacters(game):null};}
+  async _renderHTML({groups,characters}){
    const body=groups.map(group=>`<fieldset><legend>${esc(group.label)}</legend>${group.rows.map(renderRow).join('')}</fieldset>`).join('');
-   return `<div class="tpa-world-automation-body"><p class="hint">改完点保存，各客户端刷新后生效。</p>${body}</div><footer class="form-footer"><button type="submit"><i class="fa-solid fa-floppy-disk"></i> 保存</button></footer>`;
+   return `<div class="tpa-world-automation-body"><p class="hint">改完点保存，各客户端刷新后生效。</p>${body}${characters?renderCharacterMaintenance(characters):''}</div><footer class="form-footer"><button type="submit"><i class="fa-solid fa-floppy-disk"></i> 保存</button></footer>`;
   }
   _replaceHTML(result,content){content.innerHTML=result;}
  }
  game.settings.registerMenu(MODULE_ID,'worldAutomation',{
   name:'本团自动化',label:'选择本团用哪些自动化',icon:'fa-solid fa-list-check',
-  hint:'按能力列出 TPA 的每个开关，写明本团谁有这项能力、玩家怎么用。',type:WorldAutomationMenu,restricted:true,
+  hint:'按能力列出 TPA 的每个开关，写明本团谁有这项能力、玩家怎么用；末尾可打开各角色的维护面板。',type:WorldAutomationMenu,restricted:true,
  });
 }

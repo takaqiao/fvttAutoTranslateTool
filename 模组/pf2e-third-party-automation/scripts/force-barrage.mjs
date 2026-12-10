@@ -2,6 +2,7 @@ import {MODULE_ID as ID} from './rules.mjs';
 import {publicTargetName} from './native-context.mjs';
 import {assessForceBarrageCard,validateForceBarrageTargets,validateForceBarrageAllocation,getMissileCount,distributeMissiles} from './force-barrage-rules.mjs';
 import {UserFacingError} from './errors.mjs';
+import {cardStatusElement} from './card-markup.mjs';
 
 const SPLIT='forceBarrageSplit',VOLLEY='forceBarrageVolley';
 const escapeHTML=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -60,13 +61,13 @@ async function chooseAllocation({game,rank,targets}){
 export function createForceBarrageBridge({game,choose=chooseAllocation,assess=assessForceBarrageCard,onError=()=>{}}={}){
  let active=null,pending=null;
 
- function statusText(record){
-  if(record.legacy)return '这次施法在施放时已经分弹，以聊天里的伤害卡为准。';
-  const rows=record.targets.map((t,i)=>`${targetLabel(game,sceneToken(game,t.token),i)} ${t.count} 枚`).join('、');
-  if(record.state==='done')return `已分弹（${record.actions} 动作）：${rows}。`;
-  const progress=`已出 ${record.completed}/${record.targets.length} 张伤害卡`;
-  return record.state==='rolling'?`正在分弹（${progress}）：${rows}。如果停住了，请照这个分配手动补掷。`
-   :`分弹没有完成（${progress}）：${rows}。请照这个分配手动补掷没出卡的目标。`;
+ function statusLines(record){
+  if(record.legacy)return [{label:'分弹',text:'施放时已完成，以聊天里的伤害卡为准。'}];
+  const allocation={label:'分配',text:record.targets.map((t,i)=>`${targetLabel(game,sceneToken(game,t.token),i)} ${t.count} 枚`).join('、')+'。'};
+  if(record.state==='done')return [{label:'分弹',text:`已完成（${record.actions} 动作）。`},allocation];
+  const progress=`已出 ${record.completed}/${record.targets.length} 张伤害卡。`;
+  return record.state==='rolling'?[{label:'分弹',text:`进行中，${progress}`},allocation,{label:'下一步',text:'如果停住了，照这个分配手动补掷没出卡的目标。'}]
+   :[{label:'分弹',text:`没能自动完成，${progress}`},allocation,{label:'下一步',text:'照这个分配手动补掷没出卡的目标。'}];
  }
 
  // A non-attack spell's native damage card has no target. Only the roll this
@@ -137,10 +138,10 @@ export function createForceBarrageBridge({game,choose=chooseAllocation,assess=as
 
  function renderVolley(message,content,count){
   if(message.isContentVisible===false||content.querySelector('[data-tpa-force-barrage]'))return;
-  const token=sceneToken(game,message.flags?.pf2e?.context?.target?.token),label=content.ownerDocument.createElement('p');
-  label.dataset.tpaForceBarrage='';
-  label.textContent=`目标：${publicTargetName(token,{game})}，${count} 枚飞弹。应用伤害时只选中这个目标。`;
-  content.append(label);
+  const token=sceneToken(game,message.flags?.pf2e?.context?.target?.token);
+  const status=cardStatusElement(content.ownerDocument,[{label:'目标',text:`${publicTargetName(token,{game})}，${count} 枚飞弹。`},{label:'下一步',text:'应用伤害时只选中这个目标。'}]);
+  status.dataset.tpaForceBarrage='';
+  content.append(status);
  }
  function render(message,html){
   const root=html?.[0]??html,content=root?.querySelector?.('.message-content');
@@ -152,8 +153,8 @@ export function createForceBarrageBridge({game,choose=chooseAllocation,assess=as
   content.querySelector('[data-tpa-force-barrage]')?.remove();
   const doc=content.ownerDocument,damage=root.querySelector('[data-action="spell-damage"]');
   if(record){
-   const status=doc.createElement('p');
-   status.dataset.tpaForceBarrage='';status.textContent=statusText(record);
+   const status=cardStatusElement(doc,statusLines(record));
+   status.dataset.tpaForceBarrage='';
    content.append(status);
    if(damage)damage.disabled=true;
    return;

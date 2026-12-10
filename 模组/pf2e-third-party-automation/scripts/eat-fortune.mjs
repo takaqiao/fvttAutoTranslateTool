@@ -4,9 +4,11 @@ import {getSourceId,isActiveGM,publicTargetName} from './native-context.mjs';
 import {genericReactionAvailable,withReactionReservation,reactionEpoch} from './reaction-budget.mjs';
 import {reactionPermitted} from './reaction-restriction.mjs';
 import {AlreadyHandledError,UserFacingError,failedReply,replyError} from './errors.mjs';
+import {unlinkedTokenActors,deltaOrBase} from './actor-state-index.mjs';
 
 export const EAT_FORTUNE_SOURCES=Object.freeze({eat:'Compendium.pf2e.feats-srd.Item.rFmJVDdB313EibTs',assurance:'Compendium.pf2e.feats-srd.Item.W6Gl9ePmItfDHji0',chrono:'Compendium.pf2e.feats-srd.Item.ygdbkfPPgSoWxaBa',devise:'Compendium.pf2e.feat-effects.Item.XQpTyjXFYYNexyOk',clock:'Compendium.pf2e.feats-srd.Item.3aG0gkHulBIHqqGE'});
 const values=c=>Array.from(c?.values?.()??c??[]),own=d=>d?.flags?.[MODULE_ID]?.reactionChecks??{};
+const featSource=deltaOrBase(data=>values(data.items).some(item=>item?.type==='feat'&&getSourceId(item)===EAT_FORTUNE_SOURCES.eat));
 const activeItem=item=>!!item&&!item.suppressed&&!item.isSuppressed&&!item.system?.suppressed;
 const actorOf=context=>context.actor??(context.origin?.self?context.origin.actor:context.target?.actor);
 const tokenOf=context=>context.token??(context.origin?.self?context.origin.token:context.target?.token);
@@ -277,7 +279,7 @@ export function createEatFortune({game,reactionRestriction,fromUuid=globalThis.f
   content.append(details);
  }
  function register({Hooks,socket:socketApi}={}){
-  socket=socketApi;for(const actor of values(game.actors))track(actor);for(const scene of values(game.scenes))for(const token of values(scene.tokens))if(token.actor)track(token.actor);
+  socket=socketApi;for(const actor of values(game.actors))track(actor);for(const actor of unlinkedTokenActors(game,featSource))track(actor);
   const registrations=[],on=(name,fn)=>registrations.push([name,Hooks.on(name,fn)]);
   for(const event of ['createItem','updateItem','deleteItem'])on(event,item=>item.actor&&track(item.actor));on('createActor',track);on('createToken',token=>token.actor&&track(token.actor));on('deleteActor',actor=>reactors.delete(actor.uuid));
   // The hook itself is synchronous: suspend the Promise Check.roll awaits by

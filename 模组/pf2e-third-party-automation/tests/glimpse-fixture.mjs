@@ -1,7 +1,7 @@
 import {GLIMPSE_SOURCES as S} from '../scripts/glimpse-source.mjs';
 export function fixture(){
  const user={id:'u',active:true,isGM:true},users=new Map([['u',user]]);users.activeGM=user;
- const actor=(id,type)=>({id,uuid:`Actor.${id}`,type,items:new Map(),canAct:true,isDead:false,level:5,system:{traits:{value:[]}},testUserPermission:u=>u===user,isEnemyOf:a=>a.id==='enemy',isAllyOf:a=>a.id==='ally'});
+ const actor=(id,type)=>({id,uuid:`Actor.${id}`,type,hasPlayerOwner:type==='character',items:new Map(),canAct:true,isDead:false,level:5,system:{traits:{value:[]}},testUserPermission:u=>u===user,isEnemyOf:a=>a.id==='enemy',isAllyOf:a=>a.id==='ally'});
  const champion=actor('champion','character'),enemy=actor('enemy','npc'),ally=actor('ally','character'),actors=new Map([champion,enemy,ally].map(a=>[a.id,a]));
  const scene={id:'scene',tokens:new Map()},token=a=>{const t={id:a.id,uuid:`Scene.scene.Token.${a.id}`,documentName:'Token',actor:a,parent:scene,auras:new Map()};t.object={document:t};scene.tokens.set(t.id,t);return t;};
  const championToken=token(champion),enemyToken=token(enemy),allyToken=token(ally);championToken.auras.set('champions-aura',{radius:15,containsToken:()=>true});

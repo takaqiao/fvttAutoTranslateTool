@@ -32,7 +32,7 @@ test('a queued Shield Block cannot apply a stale contextual shield after the fir
 });
 
 function encounter(){
- const user={id:'gm',isGM:true},actor={uuid:'Actor.hero',id:'hero',type:'character',items:[],testUserPermission:u=>u===user,
+ const user={id:'gm',isGM:true},actor={uuid:'Actor.hero',id:'hero',type:'character',hasPlayerOwner:true,items:[],testUserPermission:u=>u===user,
   system:{resources:{reactions:{max:2}}},attributes:{shield:{itemId:'shield',raised:true}},hitPoints:{value:22}};
  const token={id:'token',uuid:'Scene.map.Token.token',documentName:'Token',actor},combatant={id:'fighter',actor,token,flags:{},
   async update(changes){for(const [path,value] of Object.entries(changes)){const [,module,field]=path.split('.');(this.flags[module]??={})[field]=structuredClone(value);}}};
@@ -48,26 +48,9 @@ test('GM corrects one estimated tracker entry without changing the tracker, anot
  const review=budget.reviewRows(actor,token);assert.equal(review.audit[0].estimated,true);assert.equal(review.audit[0].cost,2);
  assert.equal(budget.available(actor),false);await budget.correct(actor,token,review.epoch,review.audit[0],1);
  assert.equal(budget.available(actor),true);assert.deepEqual(combatant.flags[AAT].log,[original]);
- await assert.rejects(budget.correct(actor,token,review.epoch,review.audit[0],0),/改变/);
+ await assert.rejects(budget.correct(actor,token,review.epoch,review.audit[0],0),/改过/);
  combat.round++;assert.equal(budget.available(actor),false);
  game.user={id:'other',isGM:true};assert.throws(()=>budget.reviewRows(actor,token),/主 GM/);
-});
-test('GM can release an uncertain block without replaying damage or overwriting a later checker refresh',async()=>{
- const {game,budget,actor,token,combatant}=encounter(),hooks=new Map();let calls=0;
- game.modules.set('pf2e-reaction',{active:true});combatant.flags['pf2e-reaction']={state:true};
- game.messages.set('damage',{id:'damage',isDamageRoll:true,rolls:[{}]});
- budget.register({Hooks:{on:(name,fn)=>hooks.set(name,fn),off(){}}});
- await budget.applyDamage(actor,{token,damage:8,shieldBlockRequest:true},async()=>{calls++;return actor});
- const review=budget.reviewRows(actor,token),claim=review.audit[0].shield;
- assert.equal(claim.damageMessageId,'damage');assert.equal(claim.needsReview,true);assert.equal(combatant.flags['pf2e-reaction'].state,false);
- combatant.flags['pf2e-reaction'].state=true;
- await budget.correct(actor,token,review.epoch,review.audit[0],0);
- assert.equal(calls,1);assert.equal(combatant.flags['pf2e-reaction'].state,true);
- assert.equal(combatant.flags[MODULE_ID].shieldReactionOutcomes.at(-1).state,'released');
- const lines=[],root={ownerDocument:{createElement:()=>({})},querySelector(){},append:line=>lines.push(line.textContent)};
- hooks.get('renderChatMessageHTML')(game.messages.get('damage'),root);
- assert.match(lines[0],/普通反应.*已释放/);
- game.user={id:'other',isGM:false};hooks.get('renderChatMessageHTML')(game.messages.get('damage'),root);assert.equal(lines.length,1);
 });
 test('the GM bridge notice names the actual native damage consumer in a new world',()=>{
  const {game,actor}=encounter();game.world={id:'new-world'};game.actors=[actor];

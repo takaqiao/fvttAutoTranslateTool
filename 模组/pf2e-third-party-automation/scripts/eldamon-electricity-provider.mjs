@@ -1,8 +1,8 @@
 import {ELECTRICITY_MODULE_ID as ID,ELECTRICITY_SOURCES as S,ELECTRICITY_APPLY_PREFIX as APPLY,ELECTRICITY_SOURCE_PREFIX as SOURCE,
- classifyElectricityDamage,createElectricityLedger,electricityState,electricityEffects,electricityActorMembership,activeElectricityEffect,shockedAttackNote,receiptMatches,electricityEncounter,electricityPowerCheck} from './eldamon-electricity.mjs';
+ classifyElectricityDamage,createElectricityLedger,electricityState,electricityEffects,electricityActorMembership,mayHoldElectricity,activeElectricityEffect,shockedAttackNote,receiptMatches,electricityEncounter,electricityPowerCheck} from './eldamon-electricity.mjs';
 import {sourceUuid} from './metapower/rules.mjs';
 import {showNativeChoice,publicTargetName} from './native-context.mjs';
-import {watchActorDocuments} from './actor-state-index.mjs';
+import {watchActorDocuments,deltaOrBase} from './actor-state-index.mjs';
 import {createElectricityReceiptIndex} from './eldamon-electricity-receipts.mjs';
 import {showChatMessage} from './card-markup.mjs';
 import {UserFacingError,failedReply,replyError} from './errors.mjs';
@@ -33,7 +33,7 @@ export function createEldamonElectricityProvider({game,reactionRestriction,fromU
   return [...sourceCards.get(nonce)??[]].filter(message=>game.messages.get(message.id)===message&&message.flags?.[ID]?.electricitySource?.nonce===nonce);
  }
  const activeActors=new Map(),sourceActors=new Set();
- const actorDocuments=watchActorDocuments({game,memberships:[activeActors,sourceActors],remember(actor){
+ const actorDocuments=watchActorDocuments({game,memberships:[activeActors,sourceActors],mayMatch:deltaOrBase(mayHoldElectricity),remember(actor){
   if(!actor?.uuid)return;
   const {cleanup,sourceAvailable}=electricityActorMembership(actor);
   if(cleanup)activeActors.set(actor.uuid,actor);else activeActors.delete(actor.uuid);

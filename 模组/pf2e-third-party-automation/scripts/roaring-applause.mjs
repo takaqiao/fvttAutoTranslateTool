@@ -3,7 +3,7 @@ import {createRoaringSource,reduceRoaringSource,projectRoaringConditions} from '
 import {createRoaringSaveEvidence} from './roaring-save-evidence.mjs';
 import {isActiveGM,getSourceId} from './native-context.mjs';
 import {SerialActions} from './runtime.mjs';
-import {watchActorDocuments} from './actor-state-index.mjs';
+import {watchActorDocuments,deltaOrBase} from './actor-state-index.mjs';
 import {ROARING_APPLAUSE_WORLDS} from './world-gates.mjs';
 import {failedReply} from './errors.mjs';
 
@@ -349,7 +349,8 @@ export function createRoaringApplause({game,fromUuid=globalThis.fromUuid,nativeC
   if(installed)return cleanup;installed=true;Hooks=api;socket=rpc;nativeCasts.addInvocationAdapter(KIND,{validate:validateInvocation,consumePolicy});evidence.register({Hooks,socket});
   electedGM=game.users.activeGM?.id??null;authorityGeneration++;
   const on=(name,fn)=>hooks.push([name,Hooks.on(name,fn)]),changed=()=>reconcile().catch(error=>{const key=String(error?.message??error);if(!reported.has(key)){reported.add(key);onError(error);}});
-  documents=watchActorDocuments({game,remember:indexActor,memberships:[messageMembership,pendingActors]});
+  const mayHoldSource=deltaOrBase(data=>Object.keys(data.flags?.[ID]?.roaringApplause?.sources??{}).length>0);
+  documents=watchActorDocuments({game,remember:indexActor,memberships:[messageMembership,pendingActors],mayMatch:mayHoldSource});
   documents.register({on(name,fn){
    // Source membership lives on Actor flags. Embedded Item changes cannot add a source.
    if(name.endsWith('Item')||name==='updateActor')return;

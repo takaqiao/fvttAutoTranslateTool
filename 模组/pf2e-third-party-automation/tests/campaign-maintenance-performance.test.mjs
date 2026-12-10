@@ -138,8 +138,8 @@ for(const hook of ['updateCombat','deleteCombat'])test(`${hook} visits world act
  const first=actor('base',[effect('first-effect')],'Scene.first.Token.unlinked.Actor.base');
  const second=actor('base',[effect('second-effect')],'Scene.second.Token.unlinked.Actor.base');
  const scenes=[
-  {id:'first',tokens:new Map([['linked',{actor:world.document,actorLink:true}],['unlinked',{actor:first.document,actorLink:false}]])},
-  {id:'second',tokens:new Map([['linked',{actor:world.document,actorLink:true}],['unlinked',{actor:second.document,actorLink:false}],['missing',{actor:null}]])},
+  {id:'first',tokens:new Map([['linked',{actor:world.document,actorLink:true,actorId:'world'}],['unlinked',{actor:first.document,actorLink:false,actorId:'base',_source:{delta:{items:[effect('first-effect')]}}}]])},
+  {id:'second',tokens:new Map([['linked',{actor:world.document,actorLink:true,actorId:'world'}],['unlinked',{actor:second.document,actorLink:false,actorId:'base',_source:{delta:{items:[effect('second-effect')]}}}],['missing',{actor:null,actorLink:false,actorId:'gone'}]])},
  ];
  const f=fixture(t,[world,base],scenes);
  await f.emit(hook,{},nextTurn);

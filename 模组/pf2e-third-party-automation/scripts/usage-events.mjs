@@ -2,6 +2,7 @@ import {MODULE_ID,SOURCES,hasSource} from './rules.mjs';
 import {registerNativeSheetHandlers} from './native-sheet-handlers.mjs';
 import {cardStatusHTML} from './card-markup.mjs';
 import {UserFacingError,isAlreadyHandled,isChoiceCancelled,isUserFacing} from './errors.mjs';
+import {unlinkedTokenActors} from './actor-state-index.mjs';
 
 export {AlreadyHandledError,UserFacingError,isAlreadyHandled,isUserFacing} from './errors.mjs';
 const STOPPED_NOTICE='没能自动完成，已停下。请照卡上已有结果手动完成。';
@@ -122,8 +123,16 @@ export function registerUsageEvents({game,Hooks,executeUsage,resolveAction=defau
    const seedActor=actor=>{for(const item of values(actor?.items))tracker.seed(item);};
    const seedScene=(scene,visit)=>{for(const token of values(scene?.tokens))visit(token.actor);};
    const seen=new WeakSet(),seedOnce=actor=>{if(actor&&!seen.has(actor)){seen.add(actor);seedActor(actor);}};
+   // An unlinked Token's Actor is built only where it could hold a tracked item: one stored
+   // in its delta, a base item the tracker matches, or a base item whose match may depend
+   // on a feature the delta adds.
+   const frequent=item=>!!item?.system?.frequency,trackedBases=new Map();
+   const baseTracked=base=>{if(!trackedBases.has(base))trackedBases.set(base,values(base.items).some(item=>frequent(item)&&tracksFrequency(item)));return trackedBases.get(base);};
+   const maySeed=(delta,base)=>values(delta.items).some(frequent)||baseTracked(base)||values(delta.items).length>0&&values(base.items).some(frequent);
    for(const actor of values(game.actors))seedOnce(actor);
-   for(const scene of new Set([...values(game.scenes),canvas?.scene]))seedScene(scene,seedOnce);
+   for(const actor of unlinkedTokenActors(game,maySeed))seedOnce(actor);
+   // The canvas has already built the Actors of the scene it shows.
+   seedScene(canvas?.scene,seedOnce);
    on('createItem',item=>tracker.seed(item));
    on('createActor',seedActor);
    on('createToken',token=>seedActor(token.actor));

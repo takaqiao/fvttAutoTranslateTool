@@ -25,15 +25,23 @@ function fixture(count=10,{fromUuid,socket}={}){
   const doc={id,uuid:`Actor.${id}`,type:'character',flags:{},items:new Map(),testUserPermission:()=>true,
    async deleteEmbeddedDocuments(type,ids){assert.equal(type,'Item');deleted.push([this.uuid,...ids]);for(const id of ids)this.items.delete(id);return ids},
    async update(changes){updates.push([this.uuid,changes]);for(const[path,value]of Object.entries(changes)){const keys=path.split('.');let at=this;for(const key of keys.slice(0,-1))at=at[key]??={};at[keys.at(-1)]=structuredClone(value)}await Hooks.emit('updateActor',this,changes);return this}};
-  const original=doc.items.values.bind(doc.items);doc.items.values=()=>{reads.set(doc.uuid,(reads.get(doc.uuid)??0)+1);return function*(){for(const item of original()){itemVisits.set(doc.uuid,(itemVisits.get(doc.uuid)??0)+1);yield item}}()};return doc;
+  const original=doc.items.values.bind(doc.items);doc.items.values=()=>{reads.set(doc.uuid,(reads.get(doc.uuid)??0)+1);return function*(){for(const item of original()){itemVisits.set(doc.uuid,(itemVisits.get(doc.uuid)??0)+1);yield item}}()};
+  // Stored data as plain objects, apart from the live documents and their counted iterator.
+  const source={items:[]};Object.defineProperty(doc,'_source',{get(){source.flags=doc.flags;return source}});return doc;
  }
  for(let i=0;i<count;i++){const doc=actor(`a${i}`);doc.items.set('ordinary',{id:'ordinary',type:'weapon'});game.actors.set(doc.id,doc)}
+ // Synthetic test Actors stand on an unlinked Token whose stored delta holds all of their data.
+ const unlinked=(token,actorId='base')=>{
+  if(!game.actors.has(actorId))game.actors.set(actorId,{id:actorId,uuid:`Actor.${actorId}`,type:'npc',flags:{},items:new Map()});
+  return Object.defineProperties(token,{actorLink:{value:false,writable:true},actorId:{value:actorId,writable:true},_source:{get(){return {delta:token.actor?._source??{}}}}});
+ };
  function effect(doc,id='expiry'){
-  const item={id,uuid:`${doc.uuid}.Item.${id}`,actor:doc,type:'effect',flags:{[M]:{knowledge:{timing:{combatId:combat.id,combatantId:'first',round:2}}}}};doc.items.set(id,item);return item;
+  const data=()=>({id,type:'effect',flags:{[M]:{knowledge:{timing:{combatId:combat.id,combatantId:'first',round:2}}}}});
+  const item={...data(),uuid:`${doc.uuid}.Item.${id}`,actor:doc};doc.items.set(id,item);doc._source?.items.push(data());return item;
  }
  let scans=0;for(const collection of [game.actors,game.scenes]){const original=collection.values.bind(collection);collection.values=()=>{scans++;return original()}}
  const provider=createKnowledgeAutomation({game,fromUuid,onError:error=>errors.push(error)});
- return {game,Hooks,gm,combat,provider,actor,effect,reads,itemVisits,deleted,updates,errors,reset(){scans=0;reads.clear();itemVisits.clear()},get scans(){return scans}};
+ return {game,Hooks,gm,combat,provider,actor,effect,unlinked,reads,itemVisits,deleted,updates,errors,reset(){scans=0;reads.clear();itemVisits.clear()},get scans(){return scans}};
 }
 
 function nativeHooks(){
@@ -79,7 +87,7 @@ for(const change of ['source replaced','synthetic rebound','recipient replaced',
  let resume,entered;const waiting=new Promise(resolve=>resume=resolve),started=new Promise(resolve=>entered=resolve);
  const f=fixture(2,{fromUuid:async uuid=>{assert.equal(uuid,'Actor.a1');entered();return waiting}}),source=f.game.actors.get('a0'),recipient=f.game.actors.get('a1');
  if(change==='synthetic rebound'){
-  source.isToken=true;source.uuid='Scene.scene.Token.token.Actor.a0';const scene={id:'scene',tokens:new Map()},token={id:'token',uuid:'Scene.scene.Token.token',actor:source,parent:scene};source.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);f.game.actors.delete(source.id);
+  source.isToken=true;source.uuid='Scene.scene.Token.token.Actor.a0';const scene={id:'scene',tokens:new Map()},token=f.unlinked({id:'token',uuid:'Scene.scene.Token.token',actor:source,parent:scene});source.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);f.game.actors.delete(source.id);
  }
  source.flags[M]={knowledge:{strategistStates:[{id:'state',status:'consumed',combatId:f.combat.id,settledClaim:{id:'claim',actorUuid:recipient.uuid},cleanupDone:false}]}};
  recipient.items.set('claim',{id:'claim',type:'effect',flags:{[M]:{knowledge:{kind:'strategist-claim',claim:'claim'}}}});
@@ -167,7 +175,7 @@ test('a world actor replaced before a turn cannot expire items on the old docume
 });
 test('scene token imports and delta changes are discovered on the next maintenance batch',async()=>{
  const f=fixture(),scene={id:'scene',tokens:new Map()};f.game.scenes.set(scene.id,scene);const release=f.provider.register({Hooks:f.Hooks});
- const synthetic=f.actor('synthetic');synthetic.isToken=true;synthetic.uuid='Scene.scene.Token.token.Actor.a0';const token={id:'token',uuid:'Scene.scene.Token.token',actor:synthetic,parent:scene};synthetic.token=token;scene.tokens.set(token.id,token);f.effect(synthetic);
+ const synthetic=f.actor('synthetic');synthetic.isToken=true;synthetic.uuid='Scene.scene.Token.token.Actor.a0';const token=f.unlinked({id:'token',uuid:'Scene.scene.Token.token',actor:synthetic,parent:scene});synthetic.token=token;scene.tokens.set(token.id,token);f.effect(synthetic);
  await f.Hooks.emit('updateScene',scene,{tokens:[{_id:token.id}]});await f.Hooks.emit('updateCombat',f.combat,{turn:0});assert.deepEqual(f.deleted,[[synthetic.uuid,'expiry']]);
  const replacement=f.actor('synthetic');replacement.isToken=true;replacement.uuid=synthetic.uuid;replacement.token=token;token.actor=replacement;f.effect(replacement,'later');
  await f.Hooks.emit('updateToken',token,{delta:{items:[]}});await f.Hooks.emit('updateCombat',f.combat,{round:2});assert.deepEqual(f.deleted,[[synthetic.uuid,'expiry'],[replacement.uuid,'later']]);release();
@@ -191,7 +199,7 @@ test('ordinary actor notification preserves an unknown claim without doing maint
 
 for(const client of ['player','non-active-GM'])test(`${client} ordinary notifications do not inspect actors or dependent tokens`,async()=>{
  const f=fixture(1),base=f.game.actors.get('a0'),synthetic=f.actor('synthetic'),item=f.effect(base);synthetic.isToken=true;synthetic.uuid='Scene.scene.Token.token.Actor.a0';f.effect(synthetic);
- const scene={id:'scene',tokens:new Map()},token={id:'token',uuid:'Scene.scene.Token.token',actor:synthetic,parent:scene};synthetic.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);
+ const scene={id:'scene',tokens:new Map()},token=f.unlinked({id:'token',uuid:'Scene.scene.Token.token',actor:synthetic,parent:scene});synthetic.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);
  let dependents=0;base.getDependentTokens=()=>{dependents++;return [token]};f.game.user={id:client,isGM:client!=='player'};
  const release=f.provider.register({Hooks:f.Hooks});f.reset();
  const events=[['createActor',base],['updateActor',base,{futureField:true}],['deleteActor',base],['createItem',item],['updateItem',item,{'-=sourceId':null}],['deleteItem',item],['createToken',token],['updateToken',token,{actorLink:false}],['updateToken',token,{delta:{items:[]}}],['deleteToken',token],['createScene',scene],['updateScene',scene,{tokens:[{_id:token.id}]}],['deleteScene',scene]];
@@ -233,10 +241,10 @@ test('recovery includes new timing and source loss while leaving deleted sources
 
 test('recovery observes scene imports and current synthetic replacements skipped during lost authority',async()=>{
  const f=fixture(1),base=f.game.actors.get('a0'),old=f.actor('old'),scene={id:'scene',tokens:new Map()};old.isToken=true;old.uuid='Scene.scene.Token.token.Actor.a0';
- const token={id:'token',uuid:'Scene.scene.Token.token',actor:old,parent:scene};old.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);f.effect(old,'old');f.combat.round=1;
+ const token=f.unlinked({id:'token',uuid:'Scene.scene.Token.token',actor:old,parent:scene});old.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);f.effect(old,'old');f.combat.round=1;
  const release=f.provider.register({Hooks:f.Hooks});await f.Hooks.emit('updateCombat',f.combat,{round:1});f.game.users.activeGM={id:'other',isGM:true};await f.Hooks.emit('updateUser',f.game.users.activeGM,{role:4});f.reset();
  const current=f.actor('current');current.isToken=true;current.uuid=old.uuid;current.token=token;token.actor=current;f.effect(current,'current');
- const imported=f.actor('imported');imported.isToken=true;imported.uuid='Scene.scene.Token.imported.Actor.a0';const importedToken={id:'imported',uuid:'Scene.scene.Token.imported',actor:imported,parent:scene};imported.token=importedToken;scene.tokens.set(importedToken.id,importedToken);f.effect(imported,'imported');
+ const imported=f.actor('imported');imported.isToken=true;imported.uuid='Scene.scene.Token.imported.Actor.a0';const importedToken=f.unlinked({id:'imported',uuid:'Scene.scene.Token.imported',actor:imported,parent:scene});imported.token=importedToken;scene.tokens.set(importedToken.id,importedToken);f.effect(imported,'imported');
  let dependents=0;base.getDependentTokens=()=>{dependents++;return [token,importedToken]};
  await f.Hooks.emit('updateActor',base,{});await f.Hooks.emit('updateToken',token,{delta:{items:[]}});await f.Hooks.emit('updateScene',scene,{tokens:[{_id:importedToken.id}]});assert.equal(f.reads.size,0);assert.equal(dependents,0);
  f.game.users.activeGM=f.gm;await f.Hooks.emit('updateUser',f.gm,{role:4});f.combat.round=2;await f.Hooks.emit('updateCombat',f.combat,{round:2});
@@ -322,7 +330,7 @@ test('each cohort maintains only the last actor object with a shared UUID',async
  replacement.uuid=actor.uuid;replacement.isToken=true;
  for(let index=1;index<50;index++)actor.items.set(`item${index}`,{id:`item${index}`,type:'weapon'});
  for(let index=0;index<50;index++)replacement.items.set(`item${index}`,{id:`item${index}`,type:'weapon'});
- const token={id:'replacement',uuid:'Scene.scene.Token.replacement',actor:replacement,parent:scene};replacement.token=token;
+ const token=f.unlinked({id:'replacement',uuid:'Scene.scene.Token.replacement',actor:replacement,parent:scene},'a0');replacement.token=token;
  scene.tokens.set('linked',{actor,parent:scene});scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);
  let worldReads=0,syntheticReads=0;const worldValues=actor.items.values.bind(actor.items),syntheticValues=replacement.items.values.bind(replacement.items);
  actor.items.values=()=>{worldReads++;return worldValues()};replacement.items.values=()=>{syntheticReads++;return syntheticValues()};
@@ -587,7 +595,7 @@ for(const placement of ['before','after'])for(const change of ['replacement','au
 for(const placement of ['before','after'])test(`native combined token notification does no inventory work with an external ${placement}`,async t=>{
  const f=fixture(1),scene={id:'scene',tokens:new Map()},old=f.actor('old'),current=f.actor('current'),native=attachNative(f,t);
  old.isToken=current.isToken=true;old.uuid=current.uuid='Scene.scene.Token.token.Actor.a0';
- const token={id:'token',uuid:'Scene.scene.Token.token',actor:old,parent:scene};old.token=current.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);f.effect(old,'old');f.effect(current,'current');f.combat.round=1;
+ const token=f.unlinked({id:'token',uuid:'Scene.scene.Token.token',actor:old,parent:scene});old.token=current.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);f.effect(old,'old');f.effect(current,'current');f.combat.round=1;
  const release=f.provider.register({Hooks:native.api});let readsAtExternal,continued=0;
  const external=()=>native.api.on('updateToken',()=>{continued++;readsAtExternal=f.reads.get(current.uuid)??0});
  try{
@@ -617,7 +625,7 @@ test('native external timing error is isolated and the next cohort discovers the
 test('native combined token external error cannot suppress later listeners or current-cohort maintenance',async t=>{
  const f=fixture(1),scene={id:'scene',tokens:new Map()},old=f.actor('old'),current=f.actor('current'),native=attachNative(f,t);
  old.isToken=current.isToken=true;old.uuid=current.uuid='Scene.scene.Token.token.Actor.a0';
- const token={id:'token',uuid:'Scene.scene.Token.token',actor:old,parent:scene};old.token=current.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);f.effect(old,'old');f.effect(current,'current');f.combat.round=1;
+ const token=f.unlinked({id:'token',uuid:'Scene.scene.Token.token',actor:old,parent:scene});old.token=current.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);f.effect(old,'old');f.effect(current,'current');f.combat.round=1;
  const release=f.provider.register({Hooks:native.api});
  try{
   native.callAll('updateCombat',f.combat,{round:1});await native.drain();token.actor=current;
@@ -651,7 +659,7 @@ for(const change of ['loss and immediate regain','disconnect','token replacement
  let resume,entered;const waiting=new Promise(resolve=>resume=resolve),started=new Promise(resolve=>entered=resolve);let recipient;
  const socket=connection(),f=fixture(2,{socket,fromUuid:async uuid=>{assert.equal(uuid,'Actor.a1');return recipient}}),source=f.game.actors.get('a0');recipient=f.game.actors.get('a1');
  if(change==='token replacement'){
-  source.isToken=true;source.uuid='Scene.scene.Token.token.Actor.a0';const scene={id:'scene',tokens:new Map()},token={id:'token',uuid:'Scene.scene.Token.token',actor:source,parent:scene};source.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);f.game.actors.delete(source.id);
+  source.isToken=true;source.uuid='Scene.scene.Token.token.Actor.a0';const scene={id:'scene',tokens:new Map()},token=f.unlinked({id:'token',uuid:'Scene.scene.Token.token',actor:source,parent:scene});source.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);f.game.actors.delete(source.id);
  }
  f.effect(source);f.combat.round=1;const native=attachNative(f,t);let release=f.provider.register({Hooks:native.api});
  try{
@@ -710,7 +718,7 @@ for(const entry of ['scheduled','deleteItem'])for(const kind of ['world','synthe
  const f=fixture(1),actor=f.game.actors.get('a0');let replacement,replacementItem;
  if(kind==='synthetic'){
   actor.isToken=true;actor.uuid='Scene.scene.Token.token.Actor.a0';
-  const scene={id:'scene',tokens:new Map()},token={id:'token',uuid:'Scene.scene.Token.token',actor,parent:scene};
+  const scene={id:'scene',tokens:new Map()},token=f.unlinked({id:'token',uuid:'Scene.scene.Token.token',actor,parent:scene});
   actor.token=token;scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);f.game.actors.delete(actor.id);
  }
  const item=changeDuringExpiryRead(f,actor,()=>{

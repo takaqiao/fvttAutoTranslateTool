@@ -1,4 +1,5 @@
 import {UserFacingError} from '../errors.mjs';
+import {getSourceId as sourceUuid} from '../rules.mjs';
 /** Reviewed source identities. Names, slugs and partial IDs are never identities. */
 const PACK='Compendium.battlezoo-eldamon-pf2e.';
 export const METAPOWER_SOURCES=Object.freeze({
@@ -24,8 +25,7 @@ export const POWER_PROFILES=freeze(Object.fromEntries(entries.map(([id,profile])
  return [source,{sourceUuid:source,hasDuration:false,damageBasis:'native',...profile}];
 })));
 
-/** PF2e document identity first, with source-data and legacy fallbacks. */
-export function sourceUuid(item){return item?.sourceId??item?._stats?.compendiumSource??item?.flags?.core?.sourceId??null}
+export {sourceUuid};
 export function metapowerKind(item){const source=sourceUuid(item);return ['siphoning','widen'].find(kind=>METAPOWER_SOURCES[kind]===source)??null}
 export function powerProfile(item){const source=sourceUuid(item);return Object.hasOwn(POWER_PROFILES,source)?POWER_PROFILES[source]:null}
 

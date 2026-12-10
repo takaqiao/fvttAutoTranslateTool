@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 let createActorStateIndex;try{({createActorStateIndex}=await import('../scripts/actor-state-index.mjs'))}catch(e){if(e.code!=='ERR_MODULE_NOT_FOUND')throw e}
+// Scans read a Token's actor only for unlinked Tokens whose base Actor exists, as Foundry does.
+const unlinked=(actor,actorId='b')=>({actorLink:false,actorId,_source:{delta:null},actor});
 function fixture(){
  const active={id:'a',uuid:'Actor.a',active:true},idle={id:'b',uuid:'Actor.b'},synthetic={id:'c',uuid:'Scene.s.Token.c.Actor.c',active:true};
- const tokens=new Map([['linked',{actor:active}],['c',{actor:synthetic}]]),scene={id:'s',tokens},game={actors:new Map([['a',active],['b',idle]]),scenes:new Map([['s',scene]])};
+ const tokens=new Map([['linked',{actorLink:true,actorId:'a',actor:active}],['c',unlinked(synthetic)]]),scene={id:'s',tokens},game={actors:new Map([['a',active],['b',idle]]),scenes:new Map([['s',scene]])};
  const hooks=new Map();return {game,active,idle,synthetic,scene,hooks,Hooks:{on:(key,fn)=>hooks.set(key,fn)}};
 }
 test('active actor index seeds once including synthetic actors and never rescans on repeated reads',()=>{
@@ -43,7 +45,7 @@ test('token update without changed fields leaves membership intact without inspe
 test('invalidating membership recovers only current world and synthetic actors once',()=>{
  const f=fixture(),index=createActorStateIndex({game:f.game,matches:actor=>actor.active});index.register(f.Hooks);assert.deepEqual(index.values(),[f.active,f.synthetic]);
  assert.equal(typeof index.invalidate,'function');
- const replacement={id:'a',uuid:'Actor.a',active:true},synthetic={id:'d',uuid:'Scene.s.Token.d.Actor.d',active:true};f.game.actors.set('a',replacement);f.scene.tokens.clear();f.scene.tokens.set('d',{actor:synthetic});f.idle.active=true;
+ const replacement={id:'a',uuid:'Actor.a',active:true},synthetic={id:'d',uuid:'Scene.s.Token.d.Actor.d',active:true};f.game.actors.set('a',replacement);f.scene.tokens.clear();f.scene.tokens.set('d',unlinked(synthetic));f.idle.active=true;
  let scans=0;for(const collection of [f.game.actors,f.game.scenes]){const original=collection.values.bind(collection);collection.values=()=>{scans++;return original()}}
  index.invalidate();assert.equal(scans,0);assert.deepEqual(index.values(),[replacement,f.idle,synthetic]);assert.equal(scans,2);
  assert.deepEqual(index.values(),[replacement,f.idle,synthetic]);assert.equal(scans,2);f.idle.active=false;f.hooks.get('updateActor')(f.idle,{});assert.deepEqual(index.values(),[replacement,synthetic]);
@@ -54,14 +56,14 @@ test('explicit recovery uses its evaluator once and reports whether it seeded me
  f.game.actors.set('missing',{active:true});
  assert.equal(typeof index.recover,'function');
  assert.equal(index.recover(actor=>{evaluated.push(actor);return actor!==f.active}),true);
- assert.deepEqual(evaluated,[f.active,f.idle,f.active,f.synthetic]);assert.deepEqual(index.values(),[f.idle,f.synthetic]);
+ assert.deepEqual(evaluated,[f.active,f.idle,f.synthetic]);assert.deepEqual(index.values(),[f.idle,f.synthetic]);
  assert.equal(index.recover(()=>assert.fail('hot recovery must not evaluate')),false);
  index.invalidate();assert.equal(index.recover(),true);assert.deepEqual(index.values(),[f.active,f.synthetic]);
 });
 
 test('createScene with full Hook options uses the default membership predicate',()=>{
  const f=fixture(),index=createActorStateIndex({game:f.game,matches:actor=>actor.active});index.register(f.Hooks,{recover:false});
- const active={uuid:'Scene.imported.Token.active.Actor.active',active:true},idle={uuid:'Scene.imported.Token.idle.Actor.idle'},document={id:'imported',tokens:new Map([['active',{actor:active}],['idle',{actor:idle}]])};
+ const active={uuid:'Scene.imported.Token.active.Actor.active',active:true},idle={uuid:'Scene.imported.Token.idle.Actor.idle'},document={id:'imported',tokens:new Map([['active',unlinked(active)],['idle',unlinked(idle)]])};
  f.hooks.get('createScene')(document,{render:true,keepId:true},'gm');
  assert.deepEqual(index.values(),[active,f.active,f.synthetic]);
 });

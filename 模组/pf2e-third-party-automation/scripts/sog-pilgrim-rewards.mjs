@@ -3,6 +3,7 @@ import {showNativeChoice} from './native-context.mjs';
 import {isActualUseMessage} from './usage-events.mjs';
 import {EFFECTS,PILGRIM_FLAG,PILGRIM_SYNC,PilgrimError,activationOf,durationText,escapeHTML,values,rewardKey,usableReward,scarfBranch,serializeReward,sightBlocked,tokenDistance} from './sog-pilgrim-rules.mjs';
 import {SOG_PILGRIM_WORLDS} from './world-gates.mjs';
+import {unlinkedTokenActors,deltaOrBase} from './actor-state-index.mjs';
 
 const names={release:'灵魂连携 ◆◆',shift:'变型 ◆',tree:'余烬重生 ◆◆◆',restore:'恢复武器 ◇',scarf:'启动围巾 ◆',storm:'花瓣风暴 ◆◆'};
 const branches={ghost:'幽冥',astral:'星魂',ward:'护佑'};
@@ -353,7 +354,7 @@ export async function createPilgrimRewards({game,fromUuid,choose,onError=console
    return wrapped(data,operation);
   },'WRAPPER');
   for(const actor of values(game.actors))index(actor);
-  for(const scene of values(game.scenes))for(const token of values(scene.tokens))if(token.actor?.isToken)index(token.actor);
+  for(const actor of unlinkedTokenActors(game,deltaOrBase(data=>values(data.items).some(rewardKey))))index(actor);
   const on=(name,callback)=>Hooks.on(name,(...args)=>{
    try{return Promise.resolve(callback(...args)).catch(report);}catch(error){report(error);}
   });

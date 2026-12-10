@@ -53,7 +53,9 @@ function fixture({count=2,rank=3,showDamageDialogs=false,choose,nativeDialog=fal
  if(!nativeDialog)options.choose=choose??(async()=>({actions:3,allocations:targets.map((t,i)=>({targetUuid:t.uuid,count:[4,2,0][i]??0}))}));
  createForceBarrageBridge(options).register({Hooks});
  function render(message=card){
-  const nodes=[],doc={createElement:tag=>{const node={tag,dataset:{},listeners:{},addEventListener(name,fn){this.listeners[name]=fn},remove(){nodes.splice(nodes.indexOf(node),1)}};return node}};
+  const nodes=[],doc={createElement:tag=>{const node={tag,dataset:{},listeners:{},children:[],text:'',addEventListener(name,fn){this.listeners[name]=fn},remove(){nodes.splice(nodes.indexOf(node),1)},
+   get textContent(){return this.text+this.children.map(child=>typeof child==='string'?child:child.textContent).join('')},set textContent(value){this.text=value;this.children=[]},
+   setAttribute(name,value){this[name]=value},append(...children){this.children.push(...children)}};return node}};
   const content={ownerDocument:doc,append:node=>nodes.push(node),querySelector(selector){assert.equal(selector,'[data-tpa-force-barrage]');return nodes.find(node=>'tpaForceBarrage' in node.dataset)??null}};
   const damage={disabled:false,after:node=>nodes.push(node)};
   hooks.get('renderChatMessageHTML')(message,{querySelector:selector=>selector==='.message-content'?content:selector==='[data-action="spell-damage"]'?damage:null});
@@ -63,6 +65,7 @@ function fixture({count=2,rank=3,showDamageDialogs=false,choose,nativeDialog=fal
  return {game,player,stranger,actor,entry,base,spell,scene,token,targets,card,posted,rolls,updates,errors,post,damageCard,castCard,render,click,
   stamps:()=>posted.filter(message=>message.flags[ID]?.forceBarrageVolley)};
 }
+const statusLines=control=>{assert.equal(control.className,'tpa-card-status');assert.equal(control.role,'status');return control.children.map(row=>row.textContent)};
 function withDialog(t,wait,values){
  const prior={foundry:globalThis.foundry,FormData:globalThis.FormData};
  t.after(()=>Object.assign(globalThis,prior));
@@ -124,24 +127,24 @@ test('only the awaited roll is targeted; other cards and a roll that posts nothi
  assert.deepEqual(f.card.flags[ID].forceBarrageSplit.completed,1);assert.equal(f.card.flags[ID].forceBarrageSplit.state,'stopped');
  const later=f.post(f.damageCard());
  assert.equal(later.flags.pf2e.context.target,null,'a later native roll of the same spell is not targeted');assert.equal(later.flags[ID],undefined);
- assert.match(f.render().control.textContent,/^分弹没有完成（已出 1\/2 张伤害卡）：Goblin 1 4 枚、Goblin 2 2 枚。/);
+ assert.deepEqual(statusLines(f.render().control),['分弹：没能自动完成，已出 1/2 张伤害卡。','分配：Goblin 1 4 枚、Goblin 2 2 枚。','下一步：照这个分配手动补掷没出卡的目标。']);
 });
 
 test('a split card turns its button into a status line and cannot be split again',async()=>{
  const f=fixture(),first=f.render().control;
  await f.click(first);
  const after=f.render();
- assert.equal(after.control.tag,'p');assert.equal(after.control.textContent,'已分弹（3 动作）：Goblin 1 4 枚、Goblin 2 2 枚。');assert.equal(after.damage.disabled,true);
+ assert.deepEqual(statusLines(after.control),['分弹：已完成（3 动作）。','分配：Goblin 1 4 枚、Goblin 2 2 枚。']);assert.equal(after.damage.disabled,true);
  const updates=f.updates.length;
  await f.click(first);
  assert.equal(f.rolls.length,2);assert.equal(f.updates.length,updates);assert.deepEqual(f.errors,[]);
  const label=f.render(f.posted[0]).control;
- assert.equal(label.textContent,'目标：Goblin 1，4 枚飞弹。应用伤害时只选中这个目标。');
+ assert.deepEqual(statusLines(label),['目标：Goblin 1，4 枚飞弹。','下一步：应用伤害时只选中这个目标。']);
 });
 
 test('a card split by the 0.11 cast flow shows as split and keeps its native damage button disabled',()=>{
  const f=fixture();f.card.flags[ID]={forceBarrageCast:{bridgeNonce:'old',fingerprint:'a'.repeat(64)}};
- const old=f.render();assert.equal(old.control.tag,'p');assert.equal(old.control.textContent,'这次施法在施放时已经分弹，以聊天里的伤害卡为准。');assert.equal(old.damage.disabled,true);
+ const old=f.render();assert.deepEqual(statusLines(old.control),['分弹：施放时已完成，以聊天里的伤害卡为准。']);assert.equal(old.damage.disabled,true);
 });
 
 test('cancelling the split writes nothing, rolls nothing and leaves the spent slot alone',async()=>{

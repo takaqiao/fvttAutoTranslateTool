@@ -58,6 +58,11 @@ export function normalizeUuid(uuid) {
   return uuid.trim().replace(/^(Compendium\.[^.]+\.[^.]+)\.Item\./, "$1.");
 }
 
+/** Stored embedded items have no PF2e sourceId getter. */
+export function getSourceId(item) {
+  return item?.sourceId ?? item?._stats?.duplicateSource ?? item?._stats?.compendiumSource ?? item?.flags?.core?.sourceId ?? null;
+}
+
 export function hasSource(item, uuid) {
   const expected = normalizeUuid(uuid);
   if (!item || !expected) return false;

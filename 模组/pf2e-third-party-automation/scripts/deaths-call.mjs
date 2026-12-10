@@ -3,6 +3,7 @@ import {getSourceId,isActiveGM,showNativeChoice} from './native-context.mjs';
 import {SerialActions} from './runtime.mjs';
 import {BOB2_AUTOMATION_WORLDS} from './world-gates.mjs';
 import {UserFacingError} from './errors.mjs';
+import {unlinkedTokenActors,deltaOrBase} from './actor-state-index.mjs';
 
 export const DEATHS_CALL_SOURCE='Compendium.pf2e.spells-srd.Item.HG4afO9EOGEU9bZN';
 const KEY='deathsCall',INPUT='deathsCallInput';
@@ -102,8 +103,8 @@ export function createDeathsCall({game,fromUuid=globalThis.fromUuid,nativeCasts,
  function register({Hooks}={}){
   if(!enabled())return()=>{};
   if(game.user.isGM){
-   const actors=new Set([...values(game.actors),...values(game.scenes).flatMap(scene=>values(scene.tokens).map(token=>token.actor)).filter(Boolean)]);
-   for(const actor of actors)track(actor);
+   const marked=deltaOrBase(data=>values(data.items).some(item=>item?.flags?.[ID]?.[KEY]));
+   for(const actor of [...values(game.actors),...unlinkedTokenActors(game,marked)])track(actor);
   }
   const run=actor=>cleanup(actor).catch(onError),listeners=[];
   const on=(name,fn)=>listeners.push([name,Hooks.on(name,fn)]);

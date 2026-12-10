@@ -1,10 +1,15 @@
 import {VOLTAGE_MODULE_ID as ID,voltageRollOption} from './eldamon-voltage.mjs';
+import {unlinkedTokenActors} from './actor-state-index.mjs';
 const values=c=>Array.from(c?.values?.()??c??[]);
+// refresh() keeps only activations whose actorUuid is the Actor itself. A synthetic
+// Actor's own activations are written to its Token's delta; inherited base ones never match.
+const deltaActivations=delta=>Object.keys(delta.flags?.[ID]?.voltage?.activations??{}).length>0;
 const put=(map,key,value)=>{if(!key)return;let bucket=map.get(key);if(!bucket)map.set(key,bucket=new Set());bucket.add(value)};
 const drop=(map,key,value)=>{const bucket=map.get(key);bucket?.delete(value);if(bucket&&!bucket.size)map.delete(key)};
 export const canReadVoltageMessage=(message,user)=>!!user&&(user.isGM===true||!message?.blind&&message?.isContentVisible!==false&&(!message?.whisper?.length||message.whisper.includes(user.id)||(message.author?.id??message.user?.id)===user.id));
-/** These are lookup projections, never activity authority. Recover documents once;
- * subsequent state and message mutations update only their affected entries. */
+/** These are lookup projections, never activity authority. Recover documents once, at
+ * the first lookup; subsequent state and message mutations update only their affected
+ * entries, and the recovery rereads anything they touched first. */
 export function createVoltageContinuationIndex({game}){
  const entries=new Map(),sources=new Map(),participants=new Map(),tokens=new Map(),origins=new Map(),cards=new Map(),saveOptions=new Map();
  const attacks=new Map(),saves=new Map(),messages=new Map();let seeded=false,registered=false;
@@ -46,7 +51,7 @@ export function createVoltageContinuationIndex({game}){
  function seed(){
   if(seeded)return;seeded=true;
   for(const actor of values(game.actors))refresh(actor);
-  for(const scene of values(game.scenes))for(const token of values(scene.tokens))refresh(token.actor);
+  for(const actor of unlinkedTokenActors(game,deltaActivations))refresh(actor);
   for(const message of values(game.messages))remember(message);
  }
  const selected=keys=>[...keys??[]].map(key=>entries.get(key)).filter(Boolean);
@@ -60,7 +65,7 @@ export function createVoltageContinuationIndex({game}){
   return selected(keys);
  }
  function register(Hooks){
-  if(registered)return;registered=true;seed();
+  if(registered)return;registered=true;
   for(const name of ['createActor','updateActor'])Hooks.on(name,refresh);
   Hooks.on('deleteActor',actor=>{for(const key of sources.get(actor.uuid)??[])removeEntry(key);sources.delete(actor.uuid)});
   for(const name of ['createItem','updateItem','deleteItem'])Hooks.on(name,item=>refresh(item.actor??item.parent));

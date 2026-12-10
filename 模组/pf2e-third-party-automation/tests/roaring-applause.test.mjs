@@ -350,9 +350,11 @@ test('turn hooks reread only pending owners and resolve the original caster with
 
 test('scene import, delta, rebind and delete update hidden synthetic lifecycle membership and retain cleanup-only sources',async()=>{
  const f=await activeReactionSource(),c=f.clients.gm,model=copy([...f.records.values()][0]);
- const scene={id:'hidden',tokens:new Map()},token={id:'t',uuid:'Scene.hidden.Token.t',parent:scene,hidden:true,actorLink:false};scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);
+ // As in Foundry, the unlinked Token stores its sources in its delta over a base world Actor.
+ const scene={id:'hidden',tokens:new Map()},token={id:'t',uuid:'Scene.hidden.Token.t',parent:scene,hidden:true,actorLink:false,actorId:'base',_source:{delta:{flags:{[ID]:{roaringApplause:{sources:{}}}}}}};scene.tokens.set(token.id,token);f.game.scenes.set(scene.id,scene);
+ c.game.actors.set('base',{id:'base',uuid:'Actor.base',flags:{},items:new Map(),_source:{flags:{}}});
  const bind=id=>{const actor={id,uuid:token.uuid+'.Actor.'+id,isToken:true,token};token.actor=actor;return actor;};
- const add=(actor,nonce)=>{const rec=copy(model);rec.state.sourceNonce=nonce;rec.state.source.targetActorUuid=actor.uuid;rec.state.source.targetTokenUuid=token.uuid;rec.state.status='ended';rec.effects.status='created';f.records.set(nonce,rec);return rec;};
+ const add=(actor,nonce)=>{const rec=copy(model);rec.state.sourceNonce=nonce;rec.state.source.targetActorUuid=actor.uuid;rec.state.source.targetTokenUuid=token.uuid;rec.state.status='ended';rec.effects.status='created';f.records.set(nonce,rec);token._source.delta.flags[ID].roaringApplause.sources[nonce]=rec;return rec;};
  const first=bind('base'),a=add(first,'first');await c.hookMap.get('createScene')(scene);await c.provider.reconcile();assert.equal(a.effects.status,'ended');
  f.records.delete('first');await c.hookMap.get('updateActor')(first,{flags:{[ID]:{'-=roaringApplause':null}}});
  const b=add(first,'delta');await c.hookMap.get('updateToken')(token,{['delta.flags.'+ID+'.roaringApplause.sources.delta']:b});await c.provider.reconcile();assert.equal(b.effects.status,'ended');

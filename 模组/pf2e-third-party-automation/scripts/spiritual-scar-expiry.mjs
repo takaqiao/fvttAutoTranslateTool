@@ -4,8 +4,10 @@ import {SerialActions} from './runtime.mjs';
 import {createDirtyMaintenance} from './maintenance-events.mjs';
 import {UserFacingError} from './errors.mjs';
 import {reportError} from './usage-events.mjs';
+import {unlinkedTokenActors,deltaOrBase} from './actor-state-index.mjs';
 export const SCAR_SLOWED='Compendium.pf2e.conditionitems.Item.xYTAsEpcJE1Ccni3';
 const values=c=>Array.from(c?.values?.()??c??[]),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+const scarSource=deltaOrBase(data=>values(data.items).some(item=>item?.flags?.[M]?.spiritualScarExpiry));
 const order=c=>c.turns.map(t=>({id:t.id,initiative:Number.isFinite(t.initiative)?t.initiative:null}));
 export function spiritualScarExpiryFor(token,game){
  const matches=values(game.combats).filter(c=>c.started&&c.turns.some(t=>t.token===token&&t.actor===token.actor));
@@ -32,15 +34,17 @@ export function createSpiritualScarExpiry({game,onError=reportError}={}){
   const members=receipts.get(record.damageMessageId)??new Set();members.add(key);receipts.set(record.damageMessageId,members);
  };
  const forgetActors=matches=>{for(const [key,effect]of effects)if(matches(effect.actor))forget(key)};
+ const rememberOwn=actor=>{forgetActors(a=>a?.uuid===actor.uuid);for(const effect of values(actor.itemTypes?.effect??actor.items))remember(effect)};
  const rememberActor=actor=>{
   const seen=new Set(),visit=current=>{
-   if(!current?.uuid||seen.has(current))return;seen.add(current);forgetActors(a=>a?.uuid===current.uuid);
-   for(const effect of values(current.itemTypes?.effect??current.items))remember(effect);
+   if(!current?.uuid||seen.has(current))return;seen.add(current);rememberOwn(current);
    if(!current.isToken)for(const token of current.getDependentTokens?.({concreteOnly:true})??[])visit(token.actor);
   };visit(actor);
  };
- const rememberScene=scene=>{for(const token of values(scene?.tokens))rememberActor(token.actor)};
- function recover(){if(indexed)return;indexed=true;for(const actor of values(game.actors))rememberActor(actor);for(const scene of values(game.scenes))rememberScene(scene)}
+ // A scene scan builds only Token Actors whose stored items include a scar record.
+ const tokenActors=scenes=>unlinkedTokenActors(game,scarSource,scenes);
+ const rememberScene=scene=>{for(const actor of tokenActors([scene]))rememberActor(actor)};
+ function recover(){if(indexed)return;indexed=true;for(const actor of [...values(game.actors),...tokenActors()])rememberOwn(actor)}
  function exact(e,r){
   const s=e._source?.system??e.system,rules=s?.rules;
   return r?.schema===1&&['armed','fallback'].includes(r.status)&&/^[A-Za-z0-9-]{1,80}$/.test(r.nonce??'')&&Number.isFinite(r.startTime)&&Number.isInteger(r.startRound)&&r.startRound>0&&Number.isInteger(r.startTurn)&&r.startTurn>=0&&[r.startRound,r.startRound+1].includes(r.endRound)&&(r.baselineStarted===null||Number.isInteger(r.baselineStarted))&&Array.isArray(r.order)&&r.order.some(c=>c.id===r.combatantId)&&e.type==='effect'&&e.actor?.uuid===r.targetActorUuid&&s.slug===`tpa-spiritual-scar-${r.nonce.toLowerCase()}`&&s.context?.origin?.actor===r.actorUuid&&s.context.origin.token===r.tokenUuid&&s.context.origin.item===r.itemUuid&&rules?.length===1&&rules[0].key==='GrantItem'&&rules[0].uuid===SCAR_SLOWED&&rules[0].inMemoryOnly===true&&rules[0].allowDuplicate===true&&rules[0].alterations?.length===1&&rules[0].alterations[0].mode==='override'&&rules[0].alterations[0].property==='badge-value'&&rules[0].alterations[0].value===1;

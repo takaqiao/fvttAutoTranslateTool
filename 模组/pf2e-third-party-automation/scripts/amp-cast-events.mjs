@@ -486,7 +486,8 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
    };
    try{return await invoke(0);}finally{invocationOpen=false;}
   });
-  wrap('CONFIG.PF2E.Item.documentClasses.spellcastingEntry.prototype.consume',async function(wrapped,item,rank,slotId,capability){
+  const consumePath='CONFIG.PF2E.Item.documentClasses.spellcastingEntry.prototype.consume';
+  wrap(consumePath,async function(wrapped,item,rank,slotId,capability){
    if(capability===nativeCapability){
     const request=focusRequests.get(item.actor?.uuid)?.(),slotRequest=slotRequests.get(item.actor?.uuid)?.(),prior=focusCall,priorSlot=slotCall;
     if(request&&(request.actor!==item.actor||request.item!==item||request.entry!==this))throw Error('原生聚能消费对象已改变。');
@@ -505,7 +506,13 @@ export function createNativeCastEvents({game,fromUuid=globalThis.fromUuid,messag
    const task=consumeForCast(scope,scope?.input??input(item,{rank,slotId}));
    if(scope)trackConsume(scope,task);return task;
   });
-  return ()=>{for(const path of paths)libWrapper.unregister(MODULE_ID,path);if(slotHook!==undefined)Hooks?.off?.('updateItem',slotHook);if(publicationHook!==undefined)Hooks?.off?.('preCreateChatMessage',publicationHook);slotHookAvailable=false;installed=false;};
+  // A managed consume returns without calling wrapped on the casting client on
+  // purpose: the main GM's entry.consume(...,nativeCapability) re-enters this chain
+  // and calls wrapped, so the wrappers after this one still run once, there.
+  // Dailies only spends the slots of its Charges entries in consume, which works
+  // the same on the GM. Any other skipped package is still reported.
+  const conflictHook=Hooks?.on?.('libWrapper.ConflictDetected',(packageId,otherId,_target,targets)=>packageId===MODULE_ID&&otherId==='pf2e-dailies'&&targets?.includes(consumePath)?false:undefined);
+  return ()=>{for(const path of paths)libWrapper.unregister(MODULE_ID,path);if(slotHook!==undefined)Hooks?.off?.('updateItem',slotHook);if(publicationHook!==undefined)Hooks?.off?.('preCreateChatMessage',publicationHook);if(conflictHook!==undefined)Hooks?.off?.('libWrapper.ConflictDetected',conflictHook);slotHookAvailable=false;installed=false;};
  }
  // Paid policies run on the initiating client outside the resource queue.
  // Return {disrupted:true,reason?,eventId?} to stop this live cast after payment;

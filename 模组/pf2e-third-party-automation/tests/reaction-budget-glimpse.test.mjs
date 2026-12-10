@@ -6,7 +6,7 @@ import {MODULE_ID as M} from '../scripts/rules.mjs';
 function fixture({managed=true,paid=true}={}){
  const user={id:'gm',isGM:true},hooks=new Map(),errors=[];
  const update=function(changes){for(const[path,value]of Object.entries(changes)){let p=this;const keys=path.split('.');for(const k of keys.slice(0,-1))p=p[k]??={};p[keys.at(-1)]=structuredClone(value)}return Promise.resolve(this)};
- const actor={id:'pc',uuid:'Actor.pc',items:new Map(),flags:{},system:{resources:{reactions:{max:1}}},testUserPermission:u=>u===user};
+ const actor={id:'pc',uuid:'Actor.pc',hasPlayerOwner:true,items:new Map(),flags:{},system:{resources:{reactions:{max:1}}},testUserPermission:u=>u===user};
  const item={id:'glimpse',uuid:'Actor.pc.Item.glimpse',actor,sourceId:GLIMPSE_SOURCES.glimpse,system:{actionType:{value:'reaction'},slug:'glimpse-of-redemption'}};actor.items.set(item.id,item);
  const token={uuid:'Scene.scene.Token.pc',actor},claim={nonce:'nonce',claimKey:'glimpse:nonce',actorUuid:actor.uuid,itemUuid:item.uuid,tokenUuid:token.uuid,userId:user.id,combatId:'encounter',combatantId:'pc',epoch:'encounter:2',status:'paid',messageId:'card'};
  const combatant={id:'pc',actor,token,flags:{[M]:{glimpseClaims:paid?[claim]:[],reactionBudget:{epoch:'encounter:2',entries:paid?[{type:'reaction',cost:1,slug:'glimpse-of-redemption',claimKey:claim.claimKey}]:[]}}},update};

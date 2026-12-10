@@ -6,11 +6,12 @@ import {installActionEntrances,wrapSheetHandlers,createToolbeltEntrance,patchHud
 import {registerNativeSheetHandlers} from '../native-sheet-handlers.mjs';
 import {convertSiphonRoll,applyNativeOutcomeInPlace,SiphonMaterialChoice} from './damage.mjs';
 import {showNativeChoice,publicTargetName} from '../native-context.mjs';
-import {createActorStateIndex} from '../actor-state-index.mjs';
+import {createActorStateIndex,deltaOrBase} from '../actor-state-index.mjs';
 import {activeElectricityEffect} from '../eldamon-electricity.mjs';
 import {ELEMENTAL_POWERS_SOURCE} from '../eldamon-voltage.mjs';
 import {UserFacingError,failedReply,replyError} from '../errors.mjs';
 const values=c=>Array.from(c?.values?.()??c??[]);
+const metapowerPending=data=>{const state=data.flags?.[MODULE_ID]?.metapower;return !!(state?.armed||state?.pending||Object.values(state?.receipts??{}).some(r=>r.delivery&&r.delivery.status!=='done'))};
 const prefix=`${MODULE_ID}:metapower:`;
 const receiptSnapshot=(actor,nonce)=>structuredClone(actor.flags?.[MODULE_ID]?.metapower?.receipts?.[nonce]);
 const targetSnapshot=(actor,nonce)=>structuredClone(actor.flags?.[MODULE_ID]?.metapower?.receipts?.[nonce]?.selection?.targetUuids);
@@ -37,7 +38,7 @@ export function preserveMetapowerOnAlter(original,result){
 
 export function createMetapowerProvider({game,fromUuid,onError=console.error,selectChoice=showNativeChoice,onCommittedChannel=async()=>{},beforeChannel,validateSelection,supportsOriginalUse=()=>false,interceptDamageMessage=(_roll,data,options,native)=>native(data,options)}){
  const ledger=createMetapowerLedger({game,fromUuid,validateSelection}),deliveries=new Map();let socket;
- const activeActors=createActorStateIndex({game,matches:actor=>{const state=actor.flags?.[MODULE_ID]?.metapower;return !!(state?.armed||state?.pending||Object.values(state?.receipts??{}).some(r=>r.delivery&&r.delivery.status!=='done'))}});
+ const activeActors=createActorStateIndex({game,matches:metapowerPending,mayMatch:deltaOrBase(metapowerPending)});
  const eligible=actor=>actor?.type==='character'&&values(actor.items).some(item=>metapowerKind(item)||powerProfile(item)||sourceUuid(item)===ELEMENTAL_POWERS_SOURCE);
  const request=async(method,payload)=>{
   if(!socket||!game.users.activeGM)throw new UserFacingError('威能调整自动化需要在线的主GM与socketlib。');

@@ -4,9 +4,10 @@ import {selectedRuneWeaponId,isCuttingWeapon} from './rune-transfer.mjs';
 import {manualDamageRoll as rollManualDamage,manualDamagePrivacy,nativeRollEvent,restrictNativePrivacy} from './manual-native-roll.mjs';
 import {nativeRemovesExpired,safeDeleteEffects} from './runtime.mjs';
 import {ChoiceCancelled,cancelledUsage} from './native-context.mjs';
-import {showChatMessage} from './card-markup.mjs';
+import {cardButtons,showChatMessage} from './card-markup.mjs';
 import {attackNumberLabel,strikeAttackMaps} from './strike-choice-fields.mjs';
 import {AlreadyHandledError,UserFacingError} from './errors.mjs';
+import {unlinkedTokenActors,deltaOrBase} from './actor-state-index.mjs';
 
 export const CAMPAIGN_SOURCES=Object.freeze({
  keenEye:'Compendium.pf2e.feats-srd.Item.X9UprPmeU3ovOgwb',
@@ -44,6 +45,9 @@ const parentCondition=c=>c.isLocked||c.inMemoryOnly||c.system?.references?.paren
 const conditionValue=c=>c.value??c.system?.value?.value??0;
 const labels={sickened:'恶心',enfeebled:'力竭',clumsy:'笨拙',frightened:'惊惧',stunned:'震慑',stupefied:'呆滞',drained:'流失'};
 const randomId=()=>globalThis.foundry?.utils?.randomID?.()??globalThis.crypto.randomUUID().replaceAll('-','').slice(0,16);
+const TRIP_NEXT='想摔绊就点本卡的「猛烈摔击」按钮：目标倒地并受摔绊伤害。不摔绊就不用点。';
+const TRIP_UNCONFIRMED='摔绊伤害已掷出；目标是否倒地、摔绊伤害是否已应用待 GM 确认。';
+const tripLabel=die=>die==='d6'?'猛烈摔击：倒地＋1d6 钝击':`猛烈摔击：倒地＋1${die} 钝击（武器骰）`;
 
 export function inspectKeenEye(actor){
  const items=values(actor?.items),old=items.filter(i=>own(i).campaignKey==='keen-eye');
@@ -106,7 +110,7 @@ function captureTokenActor(token,game){
 }
 
 /** Normal-use provider. All document mutations run on the elected GM. */
-export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,runNative,manualDamageRoll=rollManualDamage,onError=error=>console.error(MODULE_ID,error)}={}){
+export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,runNative,manualDamageRoll=rollManualDamage,refresh=message=>globalThis.ui?.chat?.updateMessage?.(message,{notify:false}),onError=error=>console.error(MODULE_ID,error)}={}){
  const queues=new Map(),hooks=[];
  const serial=(key,callback)=>{const pending=(queues.get(key)??Promise.resolve()).catch(()=>{}).then(callback);queues.set(key,pending);pending.finally(()=>{if(queues.get(key)===pending)queues.delete(key)}).catch(()=>{});return pending};
  const gm=()=>{if(!activeGM(game))throw Error('此能力必须由当前主GM统一结算。')};
@@ -146,6 +150,10 @@ export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,ru
  const userFor=message=>message.author??game.users?.get?.(message.user?.id??message.user);
  const messageItem=async message=>message.item??(message.flags?.pf2e?.origin?.uuid?await fromUuid(message.flags.pf2e.origin.uuid):null);
  const recordResult=(message,text)=>message.update({[`flags.${MODULE_ID}.campaignResult`]:text,...own(message).usage?{[`flags.${MODULE_ID}.usage`]:{...own(message).usage,result:text}}:{}});
+ // One write for the Slam state and, when given, the card's status line; `next` shows only while waiting.
+ const saveSlam=(usage,strike,{status='waiting',result,next=null}={})=>usage.update({[`flags.${MODULE_ID}.campaignStrike`]:strike,...result?{
+  [`flags.${MODULE_ID}.campaignResult`]:result,
+  ...own(usage).usage?{[`flags.${MODULE_ID}.usage`]:{...own(usage).usage,status,result,next,...status==='error'?{error:result,userFacing:true}:{}}}:{}}:{}});
  const damageRollClass=()=>game.pf2e?.DamageRoll??globalThis.CONFIG?.Dice?.rolls?.find(c=>c.name==='DamageRoll');
  async function postDamage({actor,item,target,formula,options=[],checkId=null,usageId=null,outcome='success',minimumPrivacy,validate}){
   const requester=game.user,targetActor=target.actor,sources=[...new Set([checkId,usageId,minimumPrivacy?.id].filter(Boolean))].map(id=>game.messages.get(id));
@@ -421,7 +429,8 @@ export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,ru
    }
   }else roll=await strike.variants[map].roll({target:target.object,options:[marker],event:nativeRollEvent(game),callback:settle});
   if(!roll)throw new UserFacingError('已取消本次打击。');
-  return state.degree>=2?(action==='shatter'?'粉碎防御已命中；在伤害卡上应用伤害时结算附加效果。':'摔击已命中。应用原打击伤害后选择普通摔绊或猛烈摔击。两者沿用本打击的 MAP，之后计入两次攻击。'):'本次打击未命中，没有附加效果。';
+  if(state.degree<2)return '本次打击未命中，没有附加效果。';
+  return action==='shatter'?'粉碎防御已命中；在伤害卡上应用伤害时结算附加效果。':{status:'waiting',result:'摔击命中。',next:'在伤害卡上应用伤害，之后本卡会出现猛烈摔击按钮。'};
  }
 
  async function linkDamageCard(message){
@@ -475,7 +484,7 @@ export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,ru
    const usageId=own(source).campaignUsageId,usage=usageId?game.messages.get(usageId):null,state=own(usage).campaignStrike;
    if(!state||state.status!=='awaiting-damage'||state.checkId!==check.id||state.actorUuid!==actor.uuid||state.itemUuid!==sourceItem.uuid||state.targetUuid!==target.actor.uuid||state.degree<2)return;
    if(receipt?.isReverted||receipt?.isHealing||state.action==='shatter'&&amount<=0)return;
-   if(state.action==='slam')return serial(`slam:${usage.id}`,()=>settleSlam({usage,check,actor,target,damageCard:source,message,amount,state}));
+   if(state.action==='slam')return serial(`slam:${usage.id}`,()=>settleSlam({usage,actor,target,damageCard:source,message,amount,state}));
    await saveFlag(usage,'campaignStrike',{...state,status:'done',receiptId:message.id});
    if(state.action==='shatter'){
     const effect=baseEffect('粉碎防御：措手不及','campaign-shatter',[{key:'GrantItem',uuid:OFF_GUARD,inMemoryOnly:true,predicate:['self:condition:frightened']}]);
@@ -495,47 +504,97 @@ export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,ru
   });
  }
 
- async function settleSlam({usage,check,actor,target,damageCard,message,amount,state}){
-  if(own(usage).campaignStrike.status!=='awaiting-damage')return;
-  const user=userFor(usage),patient=target.actor,crashing=feature(actor,'crashing'),marker=`${MODULE_ID}:trip:${usage.id}`;
-  if(!crashing||state.targetTokenUuid!==target.uuid)return;
-  const guard=()=>{
-   owner(actor,user);
-   if(game.messages.get(usage.id)!==usage||game.messages.get(check.id)!==check||game.messages.get(damageCard.id)!==damageCard||game.messages.get(message.id)!==message||message.flags?.pf2e?.appliedDamage?.isReverted||target.actor!==patient||feature(actor,'crashing')!==crashing||own(usage).campaignStrike.status==='reverted')throw new UserFacingError('原打击、目标或伤害已改变，摔绊需要重新裁定。');
-  };
-  guard();
-  let progress={...state,status:'choosing-trip',receiptId:message.id};
-  const stage=async changes=>{progress={...progress,...changes};await saveFlag(usage,'campaignStrike',progress);};
-  await stage({});
-  if(amount===0){
-   const ruling=await choose({actor,user:game.user,title:'摔击',prompt:'命中但实际伤害为零，由 GM 裁定是否摔绊。',choices:[{value:'allow',label:'允许在本次命中后摔绊'},{value:'stop',label:'结束本次摔击'}],cancel:'stop'});guard();
-   if(ruling!=='allow'){await stage({status:'done'});await recordResult(usage,'原打击实际伤害为零，未结算摔绊。');return;}
-  }
-  const weaponDie=state.tripWeaponDie,choices=[{value:'trip',label:'普通摔绊 · 用摔绊动作掷骰'},{value:'d6',label:'猛烈摔击 · 大成功，1d6 钝击'}];
-  if(/^d(?:4|8|10|12)$/.test(weaponDie))choices.push({value:weaponDie,label:`猛烈摔击 · 大成功，1${weaponDie} 武器骰钝击`});
-  if(!Object.hasOwn(state,'tripWeaponDie'))choices.push({value:'manual',label:'旧攻击卡 · 按打击时的握持与武器骰手动结算'});
-  const choice=await choose({actor,user,title:'摔击',prompt:'选择摔绊结果',choices});guard();
-  if(!choice||choice==='trip'){
-   await stage({status:'done',trip:choice??'cancelled'});
-   await recordResult(usage,choice?`请对同一目标使用摔绊，沿用本打击的 MAP（按本回合第 ${state.map+1} 次攻击算）。`:'已取消摔绊，原打击伤害保留。');return;
-  }
-  if(!choices.some(row=>row.value===choice))throw new UserFacingError('摔绊选项已失效。');
-  if(choice==='manual'){
-   await stage({status:'done',trip:'manual'});await recordResult(usage,'请按本次打击的实际握持与武器骰手动结算猛烈摔击。');return;
-  }
-  try{
-   const minimumPrivacy=[check,damageCard,message].reduce((privacy,card)=>restrictNativePrivacy(privacy,card,user.id),null);
-   const {roll,message:damage,assertLive}=await postDamage({actor,item:crashing,target,formula:`1${choice}[bludgeoning]`,options:[marker],usageId:usage.id,minimumPrivacy,validate:guard});
-   await assertLive();guard();await stage({status:'applying-trip',trip:choice,tripDamageId:damage.id});guard();
-   if(!patient.hasCondition?.('prone'))await patient.increaseCondition('prone');
-   guard();await patient.applyDamage({damage:roll,token:target,item:crashing,rollOptions:new Set(['item:trait:attack',marker])});
-   const receipt=values(game.messages).find(m=>m.flags?.pf2e?.context?.type==='damage-taken'&&m.speaker?.actor===patient.id&&opts(m).includes(marker));
-   guard();await stage({status:'done',tripReceiptId:receipt?.id??null});
-   await recordResult(usage,'猛烈摔击已使目标倒地，独立摔绊伤害见本卡。');
-  }catch(error){
-   if(own(usage).campaignStrike.status!=='reverted')await recordResult(usage,progress.tripDamageId?'独立摔绊伤害已掷出；倒地和伤害是否已应用待 GM 确认。':'打击已结算，尚未施加倒地或独立摔绊伤害。');
-   throw error;
-  }
+ // Applying the Strike damage only offers Crashing Slam on the Slam card; nothing rolls until someone clicks.
+ async function settleSlam({usage,actor,target,damageCard,message,amount,state}){
+  if(own(usage).campaignStrike.status!=='awaiting-damage'||!feature(actor,'crashing')||state.targetTokenUuid!==target.uuid)return;
+  const settled={...state,receiptId:message.id,damageCardId:damageCard.id};
+  // Cards saved before the grip was recorded cannot tell a two-handed Strike apart.
+  if(!Object.hasOwn(state,'tripWeaponDie'))return saveSlam(usage,{...settled,status:'done',trip:'manual'},{result:'摔击命中，伤害已应用。',next:'请按本次打击的实际握持与武器骰手动结算猛烈摔击。'});
+  settled.tripOptions=['d6',.../^d(?:4|8|10|12)$/.test(state.tripWeaponDie)?[state.tripWeaponDie]:[]];
+  // Slam trips only a creature the Strike damaged; the GM may still allow it.
+  if(amount===0)return saveSlam(usage,{...settled,status:'zero-damage'},{result:'摔击命中，但实际伤害为 0，按规则不能摔绊。',next:'GM 决定是否放行：放行就点「GM 允许摔绊」，不放行就不用点。'});
+  return saveSlam(usage,{...settled,status:'trip-ready'},{result:'摔击命中，伤害已应用。',next:TRIP_NEXT});
+ }
+
+ // A trip run lives in this client's slam queue; a GM reload or drop leaves its last state on the card.
+ const tripRunning=usage=>queues.has(`slam:${usage.id}`);
+ const tripLost=(usage,strike)=>strike?.action==='slam'&&strike.status==='applying-trip'&&activeGM(game)&&!tripRunning(usage)&&own(usage).campaignResult!==TRIP_UNCONFIRMED;
+ const markTripUnconfirmed=usage=>serial(`slam:${usage.id}`,async()=>{
+  gm();const state=own(usage).campaignStrike;
+  if(state?.status!=='applying-trip'||own(usage).campaignResult===TRIP_UNCONFIRMED)return;
+  await saveSlam(usage,state,{status:'error',result:TRIP_UNCONFIRMED});
+ });
+
+ /** A Slam card button, run on the elected GM. `choice` is 'allow', 'resume' or one of the saved trip dice. */
+ async function tripSlam(usage,choice,clicker){
+  gm();
+  await serial(`slam:${usage.id}`,async()=>{
+   gm();const state=own(usage).campaignStrike,marker=`${MODULE_ID}:trip:${usage.id}`;
+   if(game.messages.get(usage.id)!==usage||state?.action!=='slam')throw new UserFacingError('这张摔击卡已失效。');
+   const actor=await fromUuid(state.actorUuid);gm();
+   if(!clicker||game.users.get(clicker.id)!==clicker||!clicker.isGM&&!actor?.testUserPermission?.(clicker,'OWNER'))throw new UserFacingError('只有这个角色的玩家或 GM 能结算这次猛烈摔击。');
+   if(choice==='allow'){
+    if(!clicker.isGM)throw new UserFacingError('只有 GM 能允许摔绊。');
+    if(state.status!=='zero-damage')throw new AlreadyHandledError('这次摔击已经放行或结束。');
+    await saveSlam(usage,{...state,status:'trip-ready',allowedBy:clicker.id},{result:'摔击命中，实际伤害为 0，GM 已允许摔绊。',next:TRIP_NEXT});return;
+   }
+   // Earlier runs on this client finished before this queue entry, so a rolling-trip seen here was lost.
+   if(choice==='resume'){
+    if(!clicker.isGM)throw new UserFacingError('只有 GM 能重新给出摔绊按钮。');
+    if(state.status!=='rolling-trip')throw new AlreadyHandledError('这次猛烈摔击没有中断。');
+    // The die may have been posted just before its id was saved.
+    const rolled=state.tripDamageId??values(game.messages).find(m=>own(m).campaignUsageId===usage.id&&opts(m).includes(marker))?.id;
+    if(rolled){
+     await saveSlam(usage,{...state,status:'applying-trip',tripDamageId:rolled},{status:'error',result:TRIP_UNCONFIRMED});
+     throw new UserFacingError('摔绊伤害已掷出，没有重新给出按钮；请核对目标是否倒地、摔绊伤害是否已应用。');
+    }
+    await saveSlam(usage,{...state,status:'trip-ready'});return;
+   }
+   if(state.status!=='trip-ready')throw new AlreadyHandledError('这张摔击卡现在没有可结算的猛烈摔击。');
+   if(!state.tripOptions?.includes(choice))throw new UserFacingError('这个摔绊选项已失效。');
+   const user=userFor(usage),check=game.messages.get(state.checkId),damageCard=game.messages.get(state.damageCardId),receipt=game.messages.get(state.receiptId);
+   // The trip die is the Slam player's roll, whoever clicked.
+   if(!user||user.active===false)throw new UserFacingError('摔绊伤害由发动摔击的玩家掷骰，等这位玩家在线再点。');
+   const target=await fromUuid(state.targetTokenUuid),patient=target?.actor,crashing=feature(actor,'crashing');
+   const guard=()=>{
+    owner(actor,user);
+    if(!crashing||!check||!damageCard||!receipt||patient?.uuid!==state.targetUuid||game.messages.get(usage.id)!==usage||game.messages.get(check.id)!==check||game.messages.get(damageCard.id)!==damageCard||game.messages.get(receipt.id)!==receipt||receipt.flags?.pf2e?.appliedDamage?.isReverted||target.actor!==patient||feature(actor,'crashing')!==crashing||own(usage).campaignStrike?.status==='reverted')throw new UserFacingError('原打击、目标或伤害已改变，没有摔绊。');
+   };
+   guard();
+   let progress={...state,status:'rolling-trip',tripRun:randomId()};
+   await saveSlam(usage,progress);
+   try{
+    guard();
+    // The trip die is shown like the Slam's own damage roll. PF2e may keep the target's damage-taken card to the GM;
+    // that card stays linked only for those who can see it.
+    const minimumPrivacy=[check,damageCard].reduce((privacy,card)=>restrictNativePrivacy(privacy,card,user.id),null);
+    const {roll,message:damage,assertLive}=await postDamage({actor,item:crashing,target,formula:`1${choice}[bludgeoning]`,options:[marker],usageId:usage.id,minimumPrivacy,validate:guard});
+    await assertLive();guard();progress={...progress,status:'applying-trip',trip:choice,tripBy:clicker.id,tripDamageId:damage.id};await saveSlam(usage,progress);guard();
+    if(!patient.hasCondition?.('prone'))await patient.increaseCondition('prone');
+    guard();await patient.applyDamage({damage:roll,token:target,item:crashing,rollOptions:new Set(['item:trait:attack',marker])});
+    const tripReceipt=values(game.messages).find(m=>m.flags?.pf2e?.context?.type==='damage-taken'&&m.speaker?.actor===patient.id&&opts(m).includes(marker));
+    await saveSlam(usage,{...progress,status:'done',tripReceiptId:tripReceipt?.id??null},{status:'done',result:'目标已倒地，摔绊伤害见本卡。'});
+   }catch(error){
+    // Until the trip die is posted nothing has changed, so the buttons come back.
+    // An undo another GM recorded, or a run a newer GM started after recovering this one, stays as written.
+    const current=own(usage).campaignStrike;
+    if(current?.status!=='reverted'&&current?.tripRun===progress.tripRun){
+     if(progress.tripDamageId)await saveSlam(usage,progress,{status:'error',result:TRIP_UNCONFIRMED});
+     else await saveSlam(usage,state);
+    }
+    throw error;
+   }
+  });
+ }
+
+ async function revertSlam(usage,receiptId){
+  const state=own(usage).campaignStrike;
+  if(state?.receiptId!==receiptId||state.status==='reverted')return;
+  // Nothing was tripped yet, so the card waits for the damage to be applied again.
+  // Flag updates merge into the stored object: the undone receipt is cleared with null, not left out.
+  if(['trip-ready','zero-damage'].includes(state.status))return saveSlam(usage,{...state,status:'awaiting-damage',receiptId:null,damageCardId:null,tripOptions:null,allowedBy:null},{result:'打击伤害已撤销。',next:'重新应用伤害后会再出现按钮。'});
+  const reverted={...state,status:'reverted'};
+  return saveSlam(usage,reverted,{result:'打击伤害已撤销。',next:state.tripDamageId?'GM 手动撤销摔绊伤害和倒地（摔绊伤害的记录见本卡）。':'如果已经结算了摔绊，GM 手动撤销它。'});
  }
 
  async function beforeDamage(actor,params){
@@ -592,13 +651,13 @@ export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,ru
     globalThis.ui?.notifications?.warn?.('渴饮吾敌之血的那次伤害已撤销，已恢复的 HP 请对照解放卡手动调整。');
    }
    const state=own(usage).campaignStrike;if(state?.receiptId!==message.id||state.status==='reverted')continue;
-   if(state.action==='shatter'){
-    const target=await fromUuid(state.targetTokenUuid);
-    const effects=values(target?.actor?.items).filter(i=>own(i).sourceMessageId===usage.id&&['campaign-shatter','campaign-frightened-floor'].includes(own(i).kind));
-    if(effects.length)await safeDeleteEffects(target.actor,effects.map(i=>i.id));
-   }
+   // Waits for a Crashing Slam click in progress, which stops itself once it sees the undo.
+   if(state.action==='slam'){await serial(`slam:${usage.id}`,()=>revertSlam(usage,message.id));continue;}
+   const target=await fromUuid(state.targetTokenUuid);
+   const effects=values(target?.actor?.items).filter(i=>own(i).sourceMessageId===usage.id&&['campaign-shatter','campaign-frightened-floor'].includes(own(i).kind));
+   if(effects.length)await safeDeleteEffects(target.actor,effects.map(i=>i.id));
    await saveFlag(usage,'campaignStrike',{...state,status:'reverted'});
-   await recordResult(usage,state.action==='slam'?(state.tripDamageId||!state.trip&&state.status==='done'?'打击伤害已撤销。摔绊的独立伤害和倒地请在摔绊伤害卡上手动处理。':'打击伤害已撤销，后续摔绊请手动处理。'):'打击伤害已撤销，粉碎防御的附加效果已清理。');
+   await recordResult(usage,'打击伤害已撤销，粉碎防御的附加效果已清理。');
   }
  }
 
@@ -620,14 +679,44 @@ export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,ru
   if(ctx.action==='campaign:battle-medicine')return battleMedicine(ctx).catch(cancelledUsage);
   throw Error('此能力的自动结算尚未就绪。');
  }
- function register({Hooks,onError:report=onError}={}){
+ function register({Hooks,socket,onError:report=onError}={}){
   const on=(name,callback)=>hooks.push([name,Hooks.on(name,callback)]);
   const safe=callback=>(...args)=>{try{Promise.resolve(callback(...args)).catch(report)}catch(e){report(e)}};
   on('createChatMessage',safe(async message=>{await recordOtherAction(message);await processCheck(message);await linkDamageCard(message);await processDamageReceipt(message)}));
   on('updateChatMessage',safe(undoReceipt));
+  socket?.register('campaign-slam-trip',async function({messageId,choice}={}){
+   const usage=game.messages.get(messageId),clicker=game.users.get(this.socketdata.userId);
+   if(!usage||!clicker)throw new UserFacingError('这张摔击卡已失效。');
+   await tripSlam(usage,choice,clicker);
+  });
+  const pressing=new Set();
+  const slamButton=(message,label,choice)=>({label,owner:choice!=='allow',onClick:async(event,button)=>{
+   event?.preventDefault?.();if(pressing.has(message.id))return;
+   pressing.add(message.id);button.disabled=true;
+   try{
+    if(activeGM(game))await tripSlam(message,choice,game.user);
+    else{
+     const elected=game.users.activeGM;
+     if(!socket||!elected)throw new UserFacingError('主 GM 在线时才能结算猛烈摔击。');
+     await socket.executeAsUser('campaign-slam-trip',elected.id,{messageId:message.id,choice});
+    }
+   }catch(error){report(error)}
+   finally{pressing.delete(message.id);button.disabled=false}
+  }});
+  // PF2e's owner visibility does not reach feat cards, so only owners and GMs get these buttons.
+  const slamButtons=(message,strike)=>{
+   if(strike?.action!=='slam')return [];
+   if(strike.status==='zero-damage')return game.user.isGM?[slamButton(message,'GM 允许摔绊','allow')]:[];
+   // Only the elected GM can tell a trip run its client lost from one still in progress.
+   if(strike.status==='rolling-trip')return activeGM(game)&&!tripRunning(message)?[slamButton(message,'摔绊中断了：重新给出按钮','resume')]:[];
+   const actor=message.actor??game.actors?.get?.(message.speaker?.actor);
+   if(strike.status!=='trip-ready'||!game.user.isGM&&!actor?.testUserPermission?.(game.user,'OWNER'))return [];
+   return (strike.tripOptions??[]).map(die=>slamButton(message,tripLabel(die),die));
+  };
   on('renderChatMessageHTML',(message,html)=>{
    const {campaignDrink:drink,campaignStrike:strike,campaignMedicine:medicine}=own(message);
-   if(!drink&&!strike?.tripDamageId&&!medicine)return;
+   if(tripLost(message,strike))markTripUnconfirmed(message).catch(report);
+   if(!drink&&!strike?.tripDamageId&&!medicine&&!['trip-ready','zero-damage','rolling-trip'].includes(strike?.status))return;
    const root=html?.[0]??html;
    if(!root?.ownerDocument||message.visible===false||message.isContentVisible===false)return;
    root.querySelector('.tpa-campaign-receipts')?.remove();
@@ -646,10 +735,19 @@ export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,ru
     }
     link(drink.checkId,'原荒冢神锋打击');link(drink.healingId,'治疗应用记录');
    }
-   if(strike){link(strike.tripDamageId,'摔绊伤害骰');link(strike.tripReceiptId,'摔绊伤害应用／撤销');}
+   if(strike){
+    link(strike.tripDamageId,'摔绊伤害骰');link(strike.tripReceiptId,'摔绊伤害应用／撤销');
+    const buttons=slamButtons(message,strike);if(buttons.length)details.append(cardButtons(root.ownerDocument,buttons));
+   }
    if(medicine)link(medicine.checkId,'原战地医疗检定');
    if(details.childNodes.length)(root.querySelector('.message-content')??root).append(details);
   });
+  // The chat log draws its latest cards before ready, without the hook above. Redraw only those still
+  // waiting on this client: a Slam button, or the elected GM's check of a lost trip roll.
+  for(const message of values(game.messages)){
+   const strike=own(message).campaignStrike;
+   if(message.logged&&(slamButtons(message,strike).length||tripLost(message,strike)))Promise.resolve(refresh(message)).catch(report);
+  }
   on('preCreateChatMessage',message=>{
    if(parseCampaignStrike(message))message.updateSource({'flags.xdy-pf2e-workbench.noAutoDamageRoll':true});
    const prefix=`${MODULE_ID}:campaign-damage:`,markers=opts(message).filter(o=>typeof o==='string'&&o.startsWith(prefix));
@@ -663,7 +761,8 @@ export function createCampaignFeats({game,fromUuid=globalThis.fromUuid,choose,ru
   });
   const maintenance=safe(async item=>{if(activeGM(game)&&item?.actor)await cleanEffects(item.actor)});
   on('createItem',maintenance);on('updateItem',maintenance);on('deleteItem',maintenance);
-  const allActors=()=>[...values(game.actors),...values(game.scenes).flatMap(scene=>values(scene.tokens).map(t=>t.actor).filter(Boolean))];
+  const cleaned=deltaOrBase(data=>values(data.items).some(item=>['campaign-cutting','campaign-frightened-floor','campaign-shatter'].includes(own(item).kind)));
+  const allActors=()=>[...values(game.actors),...unlinkedTokenActors(game,cleaned)];
   // Round effects expire with the turn order or the active encounter; frightened ending reaches shatter through the item hooks.
   on('updateCombat',safe(async(_combat,changes={})=>{if(!activeGM(game)||!['round','turn','active'].some(key=>Object.hasOwn(changes,key)))return;for(const actor of new Map(allActors().map(a=>[a.uuid,a])).values())await cleanEffects(actor)}));
   on('deleteCombat',safe(async()=>{if(!activeGM(game))return;for(const actor of new Map(allActors().map(a=>[a.uuid,a])).values())await cleanEffects(actor)}));
