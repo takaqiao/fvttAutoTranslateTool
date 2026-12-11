@@ -41,6 +41,12 @@ function workbench(){
 test('the original owner opens the public Workbench macro without overriding its canvas, dialog or dice',async()=>{
  const f=workbench();assert.deepEqual(await f.invoke(),{status:'handoff'});assert.deepEqual(f.calls,[[]]);
 });
+test('the public Workbench 7.7.6 medical macro is used after the compendium IDs changed',async()=>{
+ const f=workbench();
+ f.macro.uuid='Compendium.xdy-pf2e-workbench.asymonous-benefactor-macros.Macro.yM4uEoHRD36PjyBr';
+ assert.deepEqual(await f.invoke(),{status:'handoff'});
+ assert.deepEqual(f.calls,[[]]);
+});
 for(const [label,change] of Object.entries({
  'different healer':f=>f.canvas.tokens.controlled=[{document:f.target}],
  'different patient':f=>f.user.targets=new Set([{document:f.healer}]),

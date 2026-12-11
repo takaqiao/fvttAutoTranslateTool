@@ -14,6 +14,7 @@ const scoped=(original,overrides)=>{
 };
 export const pinnedMedicTarget=token=>scoped(token.actor,{getActiveTokens:()=>[token]});
 export const BATTLE_MEDICINE_MACRO='Compendium.xdy-pf2e-workbench.asymonous-benefactor-macros.Macro.XL8lq9m1HqyfxZZa';
+const WORKBENCH_776_MEDICINE='Compendium.xdy-pf2e-workbench.asymonous-benefactor-macros.Macro.yM4uEoHRD36PjyBr';
 
 export function checkWorkbenchSelection(game,healer,target,canvas=globalThis.canvas){
  const controlled=canvas?.tokens?.controlled??[],selected=Array.from(game.user?.targets??[]);
@@ -26,11 +27,15 @@ export function createMedicNative({game,choose,fromUuid=globalThis.fromUuid,canv
   if(!user?.id||game.user?.id!==user.id)throw Error('原生医疗必须在原操作者客户端执行。');
   if(branch==='battle-medicine'){
    if(!game.modules.get('xdy-pf2e-workbench')?.active)throw new UserFacingError('请按桌上规则完成战地医疗。');
-   const macro=await fromUuid(BATTLE_MEDICINE_MACRO);
-   if(macro?.uuid!==BATTLE_MEDICINE_MACRO||typeof macro.execute!=='function'||macro.canExecute===false)throw new UserFacingError('无法执行 Workbench 的公开战地医疗宏，请由原操作者手动施治。');
-   validate();checkWorkbenchSelection(game,healer,target,canvas);
-   await macro.execute();
-   return {status:'handoff'};
+   for(const uuid of [WORKBENCH_776_MEDICINE,BATTLE_MEDICINE_MACRO]){
+    const macro=await fromUuid(uuid);
+    if(!macro)continue;
+    if(macro.uuid!==uuid||typeof macro.execute!=='function'||macro.canExecute===false)break;
+    validate();checkWorkbenchSelection(game,healer,target,canvas);
+    await macro.execute();
+    return {status:'handoff'};
+   }
+   throw new UserFacingError('无法执行 Workbench 的公开战地医疗宏，请由原操作者手动施治。');
   }
   if(!['treat-poison','administer-first-aid'].includes(branch))throw Error('无效的医师探访原生分支。');
   const action=game.pf2e?.actions?.get?.(branch);if(!action?.use)throw Error('缺少原生医疗动作接口。');
