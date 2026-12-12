@@ -23,7 +23,7 @@ import {installStealthyHideSlugsPatch} from './scripts/patches/stealthy-hide-slu
 import {installChatOffscreenPatch} from './scripts/patches/chat-offscreen.mjs';
 
 const ID='av-v14-hotfix';
-const state={version:'0.6.43',patches:{patreon:{status:'retired',detail:'Upstream 3.2.29 includes the relationship refresh guards.'},wayfinderFog:{status:'retired',detail:'Wayfinder 14.1.1 replaced the old fog implementation; the 14.0.1 adapter is retired.'},grid:{status:'retired',detail:'Use Grid 2.3.1 distance and undrawn-token aura handling.'},bbmmLocks:{status:'retired',detail:'Use BBMM 1.4.11 submenu hard locks and notifications.'},babele:{status:'retired',detail:'Translation 3.2.3 replaces changed document index entries itself.'},duration:{status:'retired',detail:'The timestamp formatter cache saved a few milliseconds per refresh and no longer matched core 14.369.'},legacyAdventureSettings:{status:'retired',detail:'The Murder in Metal City importer setting pre-registration is retired; legacy keeps the chat type and scene field migrations.'},soundStop:{status:'retired',detail:'Core 14.370 _stop stops a buffer source in the STOPPING state itself (core #14763).'},turnLifecycleReaction:{status:'retired',detail:'No world enables Reaction Checker; turnLifecycle keeps the Sustain and Summons parts.'},battleFormSize:{status:'retired',detail:'PF2e 8.7.1 applies a battle form size in beforePrepareData, before the token size is queued (PF2e #23678).'}}};
+const state={version:'0.6.44',patches:{patreon:{status:'retired',detail:'Upstream 3.2.29 includes the relationship refresh guards.'},wayfinderFog:{status:'retired',detail:'Wayfinder 14.1.1 replaced the old fog implementation; the 14.0.1 adapter is retired.'},grid:{status:'retired',detail:'Use Grid 2.3.1 distance and undrawn-token aura handling.'},bbmmLocks:{status:'retired',detail:'Use BBMM 1.4.11 submenu hard locks and notifications.'},babele:{status:'retired',detail:'Translation 3.2.3 replaces changed document index entries itself.'},duration:{status:'retired',detail:'The timestamp formatter cache saved a few milliseconds per refresh and no longer matched core 14.369.'},legacyAdventureSettings:{status:'retired',detail:'The Murder in Metal City importer setting pre-registration is retired; legacy keeps the chat type and scene field migrations.'},soundStop:{status:'retired',detail:'Core 14.370 _stop stops a buffer source in the STOPPING state itself (core #14763).'},turnLifecycleReaction:{status:'retired',detail:'No world enables Reaction Checker; turnLifecycle keeps the Sustain and Summons parts.'},battleFormSize:{status:'retired',detail:'PF2e 8.7.1 applies a battle form size in beforePrepareData, before the token size is queued (PF2e #23678).'}}};
 // Patches report under their own names; status keys follow the world switches.
 const ALIASES={'legacy-compat':'legacy','turn-lifecycle':'turnLifecycle'};
 // Everything else means a repair that should be running is not, and is warned about.
@@ -66,8 +66,72 @@ const status=()=>{
 };
 
 Hooks.once('init',()=>{
-  for(const [key,name] of Object.entries({legacy:'旧导入器数据兼容',itemNames:'PF2e 物品名称性能优化',sundry:'Sundry 效果图标刷新优化',timestamps:'聊天时间戳 DOM 更新优化',chat:'批量删除聊天性能优化',tokenizerChat:'Tokenizer2 聊天头像缩放与遮罩修正',dsnQualityLocks:'BBMM / DsN 画质硬锁适配',turnLifecycle:'共享回合与奴仆到期兼容修正',dsnChat:'DsN 动画失败后恢复聊天与队列',tokenDirectory:'原生 Token 目录移动更新优化',tokenDirectoryHidden:'原生 Token 目录：侧栏看不见时延后重绘（需同时开启上一项）',calendariaHud:'Calendaria HUD 文本更新优化',calendariaPartyRest:'Calendaria：PF2e 团队休息只推进一次时间',toolbeltCover:'Toolbelt 自动掩护：开着的门与潜行重复加值修正',toolbeltSplitLayout:'Toolbelt 拆分叠放物品：渲染角色卡时不再逐行强制排版',bobTileCache:'亵渎堡垒地图：卸载久未看到的瓦片',hudTracker:'PF2e HUD 浮动先攻栏：合并重绘、内容不变不重画',itemActivationsCn:'Item Activations：中文描述生成的启动项去掉多余破折号、补上特征',tokenImageScale:'PF2e：未开自动缩放的 Token 也套用 TokenImage 的缩放（#23627）',packageMacroCopies:'核心 14.371：模组复制执行的系统/模组合集宏免审批（绕梁组曲等）',tokenTextureCap:'Token 图片：长边超过 2048 像素的加载时等比缩小（省内存和显存，不改文件和世界数据）',lagRecorderResume:'卡顿记录仪：页面刷新后自动接着记（只对 GM，停止记录后不再续）',stealthyHideSlugs:'PF2e Stealthy：补上藏匿结算缺的 SLUGS，掷藏匿时不再报错',chatOffscreen:'聊天栏：滚出视野的消息卡片不参与样式和排版（聊天多了不再拖慢整页）'}))
-    game.settings.register(ID,key,{name,scope:'world',config:true,type:Boolean,default:true,requiresReload:true});
+  for(const [key,setting] of Object.entries({
+    legacy:{name:'旧导入器数据兼容'},
+    itemNames:{name:'PF2e 物品名称性能优化'},
+    sundry:{name:'Sundry 效果图标刷新优化'},
+    timestamps:{name:'聊天时间戳 DOM 更新优化'},
+    chat:{name:'批量删除聊天性能优化'},
+    tokenizerChat:{name:'Tokenizer2 聊天头像缩放与遮罩修正'},
+    dsnQualityLocks:{name:'BBMM / DsN 画质硬锁适配'},
+    turnLifecycle:{name:'共享回合与奴仆到期兼容修正'},
+    dsnChat:{name:'DsN 动画失败后恢复聊天与队列'},
+    tokenDirectory:{name:'原生 Token 目录移动更新优化'},
+    tokenDirectoryHidden:{
+      name:'原生 Token 目录延后重绘',
+      hint:'需同时开启「原生 Token 目录移动更新优化」。侧栏和弹窗都没显示目录时，移动或选中 Token 可延后重绘目录。'
+    },
+    calendariaHud:{name:'Calendaria HUD 文本更新优化'},
+    calendariaPartyRest:{
+      name:'Calendaria 团队休息计时',
+      hint:'PF2e 同一次团队休息只推进一次时间，休息时长沿用 Calendaria 设置。'
+    },
+    toolbeltCover:{
+      name:'Toolbelt 自动掩护修正',
+      hint:'按移动限制判断掩护时，开着的门不提供掩护。Stealthy 选用 Toolbelt 时，藏匿和潜行对每名观察者只算一次掩护。'
+    },
+    toolbeltSplitLayout:{
+      name:'Toolbelt 拆分叠放物品',
+      hint:'启用拆分选项后，渲染角色卡时不再逐行重排物品栏。'
+    },
+    bobTileCache:{
+      name:'亵渎堡垒地图瓦片缓存',
+      hint:'缓存超限时优先卸载久未看到的瓦片，回到视野后再加载。'
+    },
+    hudTracker:{
+      name:'PF2e HUD 浮动先攻栏',
+      hint:'合并重绘请求，内容不变时跳过重绘。'
+    },
+    itemActivationsCn:{
+      name:'Item Activations 中文启动项',
+      hint:'从中文描述生成启动项时，去掉名称中多余的破折号，补上能识别的特征。已有启动项保持原样。'
+    },
+    tokenImageScale:{
+      name:'PF2e TokenImage 缩放',
+      hint:'未开启自动缩放的 Token 也应用 TokenImage 指定的缩放（#23627）。'
+    },
+    packageMacroCopies:{
+      name:'合集宏副本沿用原宏审批',
+      hint:'核心 14.371 起，临时副本（如绕梁组曲）的 ID、保存和执行的命令都须与已批准的系统或模组合集脚本宏一致。仍需副本执行权限。'
+    },
+    tokenTextureCap:{
+      name:'Token 图片长边上限',
+      hint:'加载时将长边超过 2048 像素的位图等比缩小，节省内存和显存。原文件和世界数据保持不变。'
+    },
+    lagRecorderResume:{
+      name:'卡顿记录仪自动续记',
+      hint:'仅 GM。刷新页面后，如有 12 小时内的记录标记且有权执行原宏，则尝试继续记录。手动停止后不再续记。'
+    },
+    stealthyHideSlugs:{
+      name:'PF2e Stealthy 藏匿结算',
+      hint:'Stealthy 引用未定义的 SLUGS 时补上它，避免掷藏匿时报错。'
+    },
+    chatOffscreen:{
+      name:'聊天栏延后绘制旧卡片',
+      hint:'旧消息滚出视野后跳过排版和绘制，滚回时再显示。最新 20 条照常绘制。'
+    }
+  }))
+    game.settings.register(ID,key,{...setting,scope:'world',config:true,type:Boolean,default:true,requiresReload:true});
   game.modules.get(ID).api={status};
   // World documents, tokens included, are prepared before setup; this applies while they are.
   void run('tokenImageScale',()=>installTokenImageScalePatch({moduleId:ID,report}));

@@ -25,6 +25,18 @@ test('diagnostic version matches the package manifest',async()=>{
  const f=await boot(),manifest=JSON.parse(fs.readFileSync(new URL('../module.json',import.meta.url),'utf8'));
  assert.equal(f.status.version,manifest.version);
 });
+test('repairs stay distinct world switches and the hidden directory hint names its prerequisite',async()=>{
+ const {settings}=await boot([],14,{globals:{Boolean}});
+ const labels=new Set();
+ for(const [key,setting] of settings){
+  const {name,hint,...options}=setting;
+  assert.deepEqual(options,{scope:'world',config:true,type:Boolean,default:true,requiresReload:true},key);
+  assert(name.trim()&&!labels.has(name),key);
+  labels.add(name);
+  if(hint!==undefined)assert(hint.trim(),key);
+ }
+ assert(settings.get('tokenDirectoryHidden').hint.includes(settings.get('tokenDirectory').name));
+});
 test('retired index, duration, adventure-setting, sound-stop, Reaction and battle form repairs keep a reason but no switch, installer or module file',async()=>{
  const f=await boot();
  for(const key of ['babele','duration','soundStop','turnLifecycleReaction','battleFormSize'])assert.equal(f.settings.has(key),false,key);
