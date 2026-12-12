@@ -82,13 +82,13 @@ test('applying Heal pushes no window and offers the second recipient on the heal
  await f.press(roll);
  assert.equal(f.choices.length,1);assert.equal(f.choices[0].user,f.player);assert.equal(f.choices[0].title,'共享治疗 · 恢复 3 HP');
  assert.equal(f.secondary.system.attributes.hp.value,13);assert.equal(f.applied[0].params.damage,-3);assert.equal(f.applied[0].params.final,true);
- assert.equal(source.flags[ID].communalHealing.status,'applied');assert.deepEqual(f.lines(roll),['共享治疗：secondary 恢复 3 HP。']);assert.deepEqual(f.errors,[]);
+ assert.equal(source.flags[ID].communalHealing.status,'applied');assert.deepEqual(f.lines(roll),['共享治疗：已为 secondary 应用 3 HP 治疗。']);assert.deepEqual(f.errors,[]);
 });
 test('only owners of the caster and GMs see the offer, and everyone sees the result',async()=>{
  const f=fixture(),source=await f.cast(),roll=f.rollCard(source);await f.emit('createChatMessage',f.result(source),{},'player');
  assert.equal(f.offerButton(roll,f.player).dataset.visibility,'owner');assert.ok(f.offerButton(roll,f.gm));assert.equal(f.render(roll,f.other),null);
  await f.press(roll);
- assert.deepEqual(f.lines(roll,f.other),['共享治疗：secondary 恢复 3 HP。']);assert.equal(f.offerButton(roll,f.gm),null);
+ assert.deepEqual(f.lines(roll,f.other),['共享治疗：已为 secondary 应用 3 HP 治疗。']);assert.equal(f.offerButton(roll,f.gm),null);
 });
 test('a user who does not own the caster cannot list or settle the offer',async()=>{
  const f=fixture(),source=await f.cast();await f.emit('createChatMessage',f.result(source),{},'player');
@@ -149,7 +149,49 @@ test('hostile tokens are not offered as the second recipient',async()=>{
 test('the result line names the recipient only as each viewer may see it',async()=>{
  const f=fixture();f.game.pf2e={settings:{tokens:{nameVisibility:true}}};f.secondary.testUserPermission=user=>user===f.gm;
  const {roll}=await f.run();assert.equal(f.secondary.system.attributes.hp.value,13);
- assert.deepEqual(f.lines(roll,f.player),['共享治疗：目标 恢复 3 HP。']);assert.deepEqual(f.lines(roll,f.gm),['共享治疗：secondary 恢复 3 HP。']);
+ assert.deepEqual(f.lines(roll,f.player),['共享治疗：已为 目标 应用 3 HP 治疗。']);assert.deepEqual(f.lines(roll,f.gm),['共享治疗：已为 secondary 应用 3 HP 治疗。']);
+});
+test('a hidden recipient chosen by the GM cannot reveal a name or full health on the shared card',async()=>{
+ const f=fixture();f.tokens[2].hidden=true;f.secondary.testUserPermission=user=>user===f.gm;f.secondary.system.attributes.hp.value=30;
+ const {roll}=await f.run({user:f.gm});
+ assert.deepEqual(f.lines(roll,f.gm),['共享治疗：secondary 已满血，没有恢复。']);
+ assert.deepEqual(f.lines(roll,f.player),['共享治疗：已处理。']);
+});
+test('a bystander cannot learn the name or health of an off-screen recipient from the roll',async()=>{
+ const f=fixture(),target=f.tokens[2];
+ f.secondary.testUserPermission=user=>user===f.gm;
+ f.secondary.system.attributes.hp.value=30;
+ target.playersCanSeeName=true;
+ const {roll}=await f.run({user:f.gm});
+ const full=['共享治疗：secondary 已满血，没有恢复。'];
+ assert.deepEqual(f.lines(roll,f.other),full);
+ target.object.isVisible=false;
+ assert.deepEqual(f.lines(roll,f.other),['共享治疗：已处理。']);
+ assert.deepEqual(f.lines(roll,f.gm),full);
+ target.object=null;
+ assert.deepEqual(f.lines(roll,f.other),['共享治疗：已处理。']);
+ assert.deepEqual(f.lines(roll,f.gm),full);
+});
+test('both the casting card and the roll must be readable for an offer or receipt',async()=>{
+ const f=fixture(),source=await f.cast(),roll=f.rollCard(source);
+ await f.emit('createChatMessage',f.result(source),{},'player');
+ for(const step of ['offer','result']){
+  for(const card of [source,roll])for(const [key,value] of [['visible',false],['isContentVisible',false],['blind',true]]){
+   card[key]=value;
+   assert.equal(f.render(roll,f.player),null,step+' '+key);
+   if(key==='blind')assert.ok(f.render(roll,f.gm));
+   delete card[key];
+  }
+  if(step==='offer')await f.press(roll);
+ }
+ assert.equal(f.applied.length,1);
+ assert.deepEqual(f.lines(roll),['共享治疗：已为 secondary 应用 3 HP 治疗。']);
+});
+test('the caster is identified in the list without revealing hit points or overstating a capped heal',async()=>{
+ const f=fixture();f.secondary.system.attributes.hp.value=29;
+ const {roll}=await f.run();assert.equal(f.secondary.system.attributes.hp.value,30);
+ assert.deepEqual(f.choices[0].choices.map(c=>c.label),['caster（施法者）','secondary']);
+ assert.deepEqual(f.lines(roll),['共享治疗：已为 secondary 应用 3 HP 治疗。']);
 });
 test('no eligible recipient opens no window and heals nobody',async()=>{
  const f=fixture();f.caster.isDead=true;f.secondary.modeOfBeing='undead';const {source,roll}=await f.run();
@@ -188,7 +230,7 @@ test('a claimed application is not repeated after a lost applyDamage reply',asyn
  const f=fixture();f.secondary.applyDamage=async params=>{f.applied.push(params);throw Error('reply lost');};
  const {source,message,roll}=await f.run();await f.emit('createChatMessage',message,{},'player');
  assert.equal(f.applied.length,1);assert.equal(f.errors.length,1);assert.equal(source.flags[ID].communalHealing.status,'uncertain');
- assert.equal(f.offerButton(roll),null);assert.deepEqual(f.lines(roll),['共享治疗：没能自动完成，不确定secondary是否恢复了 3 HP。','下一步（GM）：核对secondary的 HP，没恢复就手动恢复 3 HP。']);
+ assert.equal(f.offerButton(roll),null);assert.deepEqual(f.lines(roll),['共享治疗：未确认是否已为 secondary 应用 3 HP 治疗。','下一步（GM）：核对治疗记录和 HP，确认未应用再手动治疗。']);
  await assert.rejects(f.answer(APPLY,'player',{messageId:source.id,targetUuid:f.tokens[2].uuid}),{name:'AlreadyHandledError'});assert.equal(f.applied.length,1);
 });
 test('changing the chosen recipient to undead while choosing stops the application',async()=>{
@@ -238,7 +280,7 @@ test('a viewer who cannot see the roll card content gets neither the offer nor t
  await f.emit('createChatMessage',f.result(source),{},'player');
  assert.equal(f.render(roll,f.player),null);assert.ok(f.offerButton(roll,f.gm));
  await f.press(roll,f.gm);assert.equal(source.flags[ID].communalHealing.status,'applied');
- assert.equal(f.render(roll,f.player),null);assert.deepEqual(f.lines(roll,f.gm),['共享治疗：secondary 恢复 3 HP。']);
+ assert.equal(f.render(roll,f.player),null);assert.deepEqual(f.lines(roll,f.gm),['共享治疗：已为 secondary 应用 3 HP 治疗。']);
 });
 test('a detached or display-only healing roll cannot acquire a cast marker',async()=>{
  const f=fixture(),source=await f.cast({consume:false});

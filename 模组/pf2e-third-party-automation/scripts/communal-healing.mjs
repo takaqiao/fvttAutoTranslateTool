@@ -6,7 +6,7 @@ import {isSuppressedItem} from './exploration/capabilities.mjs';
 import {SerialActions,requireOwner} from './runtime.mjs';
 import {COMMUNAL_HEALING_WORLDS,worldFeatureEnabled} from './world-gates.mjs';
 import {AlreadyHandledError,UserFacingError} from './errors.mjs';
-import {cardButtons,cardStatusElement} from './card-markup.mjs';
+import {canReadCard,canSeeToken,cardButtons,cardStatusElement} from './card-markup.mjs';
 
 const HEAL='Compendium.pf2e.spells-srd.Item.rfZpqmj0AIIdkVIs',FEAT='Compendium.pf2e.feats-srd.Item.yExxOkHN1PN37hUa';
 export {FEAT as COMMUNAL_HEALING_SOURCE};
@@ -107,7 +107,11 @@ export function createCommunalHealing({game,fromUuid=globalThis.fromUuid,show=sh
  const recipientChoices=(cast,user)=>withOffer(cast,user,async context=>{
   const targets=candidates(context),injured=[],full=[];
   if(!targets.length)throw new UserFacingError('场景里没有可以选的第二人。');
-  for(const token of targets)(fullHealth(token.actor)?full:injured).push({value:token.uuid,label:publicTargetName(token,{game,user})});
+  for(const token of targets){
+   const name=publicTargetName(token,{game,user});
+   const label=token.actor.uuid===context.actor.uuid?`${name}（施法者）`:name;
+   (fullHealth(token.actor)?full:injured).push({value:token.uuid,label});
+  }
   return {title:`共享治疗 · 恢复 ${context.rank} HP`,choices:injured.concat(full)};
  });
  const apply=(cast,user,targetUuid)=>withOffer(cast,user,async context=>{
@@ -158,21 +162,27 @@ export function createCommunalHealing({game,fromUuid=globalThis.fromUuid,show=sh
     return pick(cast).catch(onError).finally(()=>{button.disabled=false;});
    }}]);
   }
-  const name=publicTargetName(tokenAt(state.targetUuid),{game}),hp=`${state.rank} HP`;
+  const token=tokenAt(state.targetUuid);
+  if(!game.user.isGM&&!canSeeToken(token,game.user)&&!token?.actor?.testUserPermission?.(game.user,'OWNER')){
+   const text={applying:'处理中。',applied:'已处理。',full:'已处理。',cancelled:'已取消。',uncertain:'请 GM 核对结果。'}[state.status];
+   return text?cardStatusElement(doc,[{label:'共享治疗',text}]):null;
+  }
+  const name=publicTargetName(token,{game}),hp=`${state.rank} HP`;
   const lines={
-   applying:[{label:'共享治疗',text:`正在为${name}恢复 ${hp}。`}],
-   applied:[{label:'共享治疗',text:`${name} 恢复 ${hp}。`}],
+   applying:[{label:'共享治疗',text:`正在为 ${name} 应用 ${hp} 治疗。`}],
+   applied:[{label:'共享治疗',text:`已为 ${name} 应用 ${hp} 治疗。`}],
    full:[{label:'共享治疗',text:`${name} 已满血，没有恢复。`}],
    cancelled:[{label:'共享治疗',text:'已取消。'}],
-   uncertain:[{label:'共享治疗',text:`没能自动完成，不确定${name}是否恢复了 ${hp}。`},{label:'下一步（GM）',text:`核对${name}的 HP，没恢复就手动恢复 ${hp}。`}],
+   uncertain:[{label:'共享治疗',text:`未确认是否已为 ${name} 应用 ${hp} 治疗。`},{label:'下一步（GM）',text:'核对治疗记录和 HP，确认未应用再手动治疗。'}],
   }[state.status];
   return lines?cardStatusElement(doc,lines):null;
  }
- /** The offer is shown on the healing roll card, where its Apply Healing button was used. */
+ /** The offer is stored on the cast but displayed on the roll. Both cards must be readable. */
  function render(message,html){
-  // A viewer who cannot see the roll does not see the offer or its outcome either.
-  const castId=rollCastId(message);if(!castId||!enabled()||message.isContentVisible===false)return;
-  const cast=game.messages.get(castId),state=cast?.flags?.[ID]?.communalHealing,content=(html?.[0]??html)?.querySelector?.('.message-content');
+  const castId=rollCastId(message);if(!castId||!enabled()||!canReadCard(message,game.user))return;
+  const cast=game.messages.get(castId);
+  if(!canReadCard(cast,game.user))return;
+  const state=cast.flags?.[ID]?.communalHealing,content=(html?.[0]??html)?.querySelector?.('.message-content');
   if(!state||!content)return;
   const block=statusBlock(cast,state,content.ownerDocument);
   if(block){block.dataset.tpaCommunalHealing='';content.append(block);}

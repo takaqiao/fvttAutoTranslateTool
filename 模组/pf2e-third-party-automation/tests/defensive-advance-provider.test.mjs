@@ -40,6 +40,12 @@ function armEnemy(f){
 async function original(f){const m=f.message();await f.Hooks.emit('preCreateChatMessage',m);return m}
 const receipt=m=>m.flags[MODULE_ID].defensiveAdvance;
 const strike=(f,m,target,user=f.user)=>f.provider.continueUsage(m,user,{nonce:receipt(m).nonce,targetUuid:target.uuid});
+function checkCancelled(m){
+ const r=receipt(m);
+ assert.equal(r.status,'cancelled');assert.equal(r.cost,2);assert.equal(r.flourish,true);
+ assert.match(r.result,/已取消.*打击.*2 个动作.*华丽/);
+ assert.equal(m.flags[MODULE_ID].usage.result,r.result);
+}
 
 test('one weapon is read-only, multiple weapons share the MAP form, and closing or skipping returns no Strike',async t=>{
  const previous=globalThis.foundry;t.after(()=>{globalThis.foundry=previous});
@@ -51,6 +57,8 @@ test('one weapon is read-only, multiple weapons share the MAP form, and closing 
  }}}}};
  const form={target:'守卫',weapons:[sword,axe]};
  assert.deepEqual(await showDefensiveAdvanceSetup(form),{weaponKey:'axe',map:2});assert.match(config.window.title,/守卫/);
+ assert.match(config.content,/关闭.*略过.*打击/);
+ assert.deepEqual(config.classes,['tpa-native-choice','tpa-advance-setup'],'wrap long labels within the setup row');
  assert.match(config.content,/<select name="weapon">/);assert.match(config.content,/&lt;&amp;斧&gt;/);assert.match(config.content,/触及内/);
  assert.deepEqual(config.buttons.map(b=>b.action),['map-0','map-1','map-2','skip']);
  assert.deepEqual(config.buttons.map(b=>b.label).slice(0,3),['第 1 次（无减值）','第 2 次（MAP -5，灵巧 -4）','第 3 次及以后（MAP -10，灵巧 -8）']);
@@ -95,8 +103,19 @@ test('native map movement during the real weapon choice writes no activity recei
 
 test('closing the setup preserves the original two actions and never rolls twice',async()=>{
  const f=fixture({choose:async()=>null}),enemy=armEnemy(f),m=await original(f);await f.run(m);
+ m.flags[MODULE_ID].usage={status:'waiting'};
  const result=await strike(f,m,enemy.target);assert.equal(result.status,'cancelled');assert.equal(receipt(m).status,'cancelled');assert.equal(receipt(m).cost,2);assert.equal(enemy.calls.length,0);
+ checkCancelled(m);
  await f.run(m);assert.equal(f.requests.length,1);assert.equal(enemy.calls.length,0);assert.equal(f.actor.flags[MODULE_ID].defensiveAdvanceUses.length,1);assert.deepEqual(f.movementCalls,[]);
+});
+
+test('cancelling the native Strike keeps the action and flourish receipt',async()=>{
+ const f=fixture(),enemy=armEnemy(f),m=await original(f);await f.run(m);
+ m.flags[MODULE_ID].usage={status:'waiting'};
+ f.actor.system.actions[0].variants[0].roll=async()=>null;
+ await strike(f,m,enemy.target);
+ checkCancelled(m);
+ assert.equal(f.actor.flags[MODULE_ID].defensiveAdvanceUses.length,1);
 });
 
 test('the native shield executor can finish during movement before setup opens',async()=>{
@@ -178,6 +197,51 @@ test('the original player executes the bound native Strike and a duplicate owner
  assert.equal(enemy.calls.length,1);assert.equal(f.game.messages.get('attack').author,player);assert.equal(receipt(m).userId,'player');assert.equal(receipt(m).status,'done');
 });
 
+test('the setup title uses the operator’s current sight and card access, even for an owner',async()=>{
+ for(const mode of ['seen','lost','owner','private','unnamed','blind','message','content','missing','gm']){
+  const f=fixture({choose:()=>null}),enemy=armEnemy(f),t=enemy.target;
+  const reader=mode==='gm'?f.user:{id:'player',active:true,isGM:false};
+  f.game.users.set(reader.id,reader);f.game.pf2e={settings:{tokens:{nameVisibility:true}}};
+  f.actor.testUserPermission=u=>u===reader||u===f.user;
+  t.name=mode==='unnamed'?'':'守卫';t.playersCanSeeName=mode!=='private';
+  t.actor.name='非公开角色名';t.actor.testUserPermission=u=>mode==='owner'&&u===reader;
+  t.object.isVisible=true;
+  const m=await original(f);m.author=reader;
+  await f.provider.executeUsage({actor:f.actor,item:f.item,message:m,user:reader,action:'defensive-advance'});
+  assert.equal(receipt(m).targetUuid,t.uuid);
+  if(['lost','owner','gm'].includes(mode))t.object.isVisible=false;
+  if(mode==='blind')m.blind=true;
+  if(mode==='content')m.isContentVisible=false;
+  if(mode==='message')m.visible=false;
+  if(mode==='missing'){
+   t.object=null;
+   await assert.rejects(strike(f,m,t,reader),/敌方目标/);
+   assert.equal(f.requests.length,0);
+   continue;
+  }
+  if(!reader.isGM){
+   const rpc=new Map(),provider=createDefensiveAdvance({game:{...f.game,user:reader},fromUuid:async uuid=>f.documents.get(uuid),
+    showSetup:async request=>{f.requests.push(request);return null}});
+   provider.register({Hooks:f.Hooks,socket:{register:(name,fn)=>rpc.set(name,fn)}});
+   f.socket.executeAsUser=(name,id,payload)=>rpc.get(name).call({socketdata:{userId:f.user.id}},payload);
+  }
+  await strike(f,m,t,reader);
+  assert.equal(f.requests[0].target,['seen','gm'].includes(mode)?'守卫':'目标',mode);
+  assert.doesNotMatch(JSON.stringify(m.flags),/守卫|非公开角色名/);
+  assert.equal(enemy.calls.length,0);
+ }
+});
+
+test('an invisible card and a player’s blind card do not offer a continuation',async()=>{
+ const f=fixture();armEnemy(f);
+ const m=await original(f);await f.run(m);
+ const user={id:'owner',isGM:false};f.game.user=user;receipt(m).userId=user.id;
+ for(const hidden of [{visible:false},{isContentVisible:false},{blind:true}]){
+  const root={ownerDocument:{createElement(){assert.fail('invisible continuation')}},querySelector(){return null},append(){}};
+  await f.Hooks.emit('renderChatMessageHTML',{...m,...hidden},root);
+ }
+});
+
 test('display and previous flourish cannot enter continuation',async()=>{
  for(const mode of ['display','flourish']){const f=fixture(),m=await original(f);
   if(mode==='display'){m.flags[MODULE_ID].usageInput.actualUse=false;m.flags.pf2e.origin.rollOptions=[]}
@@ -231,6 +295,7 @@ test('the user can skip directly on a deferred card while preserving its two act
  const f=fixture(),enemy=armEnemy(f);f.user.targets.clear();const m=await original(f);await f.run(m);
  m.flags[MODULE_ID].usage={status:'waiting'};
  await f.provider.continueUsage(m,f.user,{nonce:receipt(m).nonce,skip:true});
+ checkCancelled(m);
  assert.equal(receipt(m).status,'cancelled');assert.equal(m.flags[MODULE_ID].usage.status,'cancelled');assert.equal(f.requests.length,0);assert.equal(enemy.calls.length,0);
  assert.equal(f.actor.flags[MODULE_ID].defensiveAdvanceUses[0].cost,2);
 });

@@ -2,6 +2,28 @@
   max-width: calc(100vw - 32px);
 }
 
+.tpa-advance-setup .form-footer {
+  align-items: stretch;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
+.tpa-advance-setup .form-footer button {
+  flex: 1 1 0;
+  min-width: 0;
+  height: auto;
+  min-height: 2.75rem;
+  padding: 0.4rem;
+  line-height: 1.4;
+  white-space: normal;
+}
+
+.tpa-advance-setup .form-footer button span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
 .tpa-option-buttons .form-footer {
   flex-direction: column;
   flex-wrap: nowrap;

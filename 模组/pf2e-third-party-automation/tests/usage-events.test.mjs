@@ -147,6 +147,27 @@ test('a result and its next step render as two lines; a lone result keeps one li
  // A provider that finishes the usage spreads the waiting flag, so its old next step is still stored.
  assert.equal(render({status:'done',result:'已结算。',next:'在伤害卡上应用伤害。'}),'<div class="tpa-card-status third-party-usage-result" role="status"><p><strong>已完成</strong>：已结算。</p></div>');
 });
+test('unreadable source cards cannot reveal medical or Defensive Advance summaries',()=>{
+ const h=harness({active:false}),render=h.callbacks.get('renderChatMessageHTML');
+ const lines=[],html={querySelector:()=>null,insertAdjacentHTML:(_where,text)=>lines.push(text)};
+ for(const field of ['medicInput','defensiveAdvance']){
+  h.m.flags[MODULE_ID]={[field]:{},usage:{status:'waiting',result:'private'}};
+  for(const guard of [{visible:false},{isContentVisible:false},{blind:true}])render({...h.m,...guard},html);
+ }
+ assert.deepEqual(lines,[]);
+ render(h.m,html);assert.equal(lines.length,1);
+ h.unregister();
+});
+test('the live medical handoff takes precedence over the original waiting line without hiding other results',()=>{
+ const h=harness(),render=h.callbacks.get('renderChatMessageHTML');
+ const usage={action:'medic:doctors-visitation',status:'waiting',result:'earlier'};
+ h.m.flags[MODULE_ID]={medicInput:{nonce:'a'},usage};
+ const inserted=[],html={querySelector:s=>s==='.medic-activity'?{}:null,insertAdjacentHTML:(_where,text)=>inserted.push(text)};
+ render(h.m,html);assert.deepEqual(inserted,[]);
+ usage.status='error';render(h.m,html);assert.equal(inserted.length,1);
+ h.m.isContentVisible=false;render(h.m,html);assert.equal(inserted.length,1);
+ h.unregister();
+});
 test('UserFacingError is recognized across module copies; reportError warns only the current client',t=>{
  const UserFacingError=usage.UserFacingError,isUserFacing=fn('isUserFacing'),reportError=fn('reportError');
  const error=new UserFacingError('请用 T 选定目标。');

@@ -37,8 +37,7 @@
  gap:12px;
  font-weight:bold;
 }
-.quick-recovery-budget input {width:6em}
-.tpa-quick-recovery summary {cursor:pointer}
+.tpa-quick-recovery .quick-recovery-budget input {flex:0 0 6em;width:6em}
 .quick-recovery-validation:empty {display:none}
 .quick-recovery-clock:not([hidden]) {display:flex;align-items:center;gap:8px}
 .quick-recovery-clock button {flex:none}

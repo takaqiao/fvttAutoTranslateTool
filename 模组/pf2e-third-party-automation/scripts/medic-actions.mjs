@@ -7,6 +7,7 @@ import {createMedicNative,pinnedMedicTarget,checkWorkbenchSelection} from './med
 import {createMedicOwner} from './medic-owner.mjs';
 import {UserFacingError} from './errors.mjs';
 import {reportError} from './usage-events.mjs';
+import {canReadCard,canSeeToken,cardButtons,cardStatusElement} from './card-markup.mjs';
 
 const sessions=new WeakMap();
 const own=m=>m?.flags?.[MODULE_ID]?.medic;
@@ -20,10 +21,22 @@ const turn=game=>game.combat?.started?`${game.combat.id}:${game.combat.round}:${
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 /** This dialog exists only on the authority client. No facts are persisted on the public activity. */
-async function nativeFacts({condition,committed}){
+async function nativeFacts({actor,target,condition,committed}){
  const Dialog=globalThis.foundry?.applications?.api?.DialogV2;
- if(!Dialog)throw Error('缺少GM来源事实对话框。');
- return Dialog.wait({window:{title:'处理状态 · GM来源事实'},content:`<p>状态：${esc(condition.name??condition.slug)}。接触距离与来源由 GM 裁定。${committed?'本次探访已记录动作与华丽。':'确认可施治后记录 2 动作，再由原使用者盲骰，仅 GM 可见结果。现在取消不会记录动作。'}</p><label>来源DC <input name="dc" type="number" min="1" required></label><label><input name="restricted" type="checkbox">神器或高于 20 级的效果</label><label><input name="continuous" type="checkbox">产生状态的持续情境仍存在（处理无效）</label>`,buttons:[{action:'confirm',label:'确认事实',callback:(_event,button)=>{const f=new FormData(button.form);return {dc:Number(f.get('dc')),restricted:f.has('restricted'),continuous:f.has('continuous')};}},{action:'cancel',label:'取消',callback:()=>false}],rejectClose:false});
+ if(!Dialog)throw Error('缺少 GM 裁定对话框。');
+ const cost=committed?'医师探访已记录动作与华丽，取消也会保留。':'可施治时才记录 2 动作，取消不消耗动作。';
+ const content=`<p><strong>${esc(actor.name)} → ${esc(target.name??target.actor.name)}</strong> · ${esc(condition.name??condition.slug)}</p>
+ <p>请确认能接触患者，并核对状态来源。${cost}原使用者掷盲骰，仅 GM 可见结果。</p>
+ <label>来源 DC <input name="dc" type="number" min="1" required></label>
+ <label><input name="restricted" type="checkbox">来源是神器或高于 20 级的效果（需传奇医师，DC 自动 +10）</label>
+ <label><input name="continuous" type="checkbox">导致状态的情境仍存在（处理无效）</label>`;
+ return Dialog.wait({window:{title:'处理状态 · GM 裁定'},content,rejectClose:false,buttons:[
+  {action:'confirm',label:'确认裁定',callback:(_event,button)=>{
+   const f=new FormData(button.form);
+   return {dc:Number(f.get('dc')),restricted:f.has('restricted'),continuous:f.has('continuous')};
+  }},
+  {action:'cancel',label:'取消',callback:()=>false},
+ ]});
 }
 
 /** Original Use is the sole entry. Authority and durable nonce checks also apply to card continuation. */
@@ -56,7 +69,7 @@ export function createMedicActions({game,fromUuid=globalThis.fromUuid,choose,req
   const scene=healer.parent;
   if(healer.actor?.uuid!==actor.uuid||!scene||game.scenes?.get(scene.id)!==scene||scene.tokens?.get(healer.id)!==healer||target.parent!==scene||scene.tokens.get(target.id)!==target)throw new UserFacingError('这张卡对应的场景里需要仍有施术者和医疗目标的指示物。');
  }
- async function targetFor(ctx){const targets=await resolveMessageTargets(ctx.message,{fromUuid});if(targets.length!==1)throw new UserFacingError('请在原始Use时选定一个医疗目标。');return targets[0];}
+ async function targetFor(ctx){const targets=await resolveMessageTargets(ctx.message,{fromUuid});if(targets.length!==1)throw new UserFacingError('请先选中一名患者，再使用医疗专长。');return targets[0];}
  async function commit(ctx,cost,flourish){
   validate(ctx);const {actor,message}=ctx,key=input(message).nonce,ledger=actor.flags?.[MODULE_ID]?.medicUses??{};
   if(ledger[key])throw new UserFacingError('本次医疗动作已有记录，请看卡上的进度。');
@@ -156,7 +169,7 @@ export function createMedicActions({game,fromUuid=globalThis.fromUuid,choose,req
   return finishTreatment(ctx,healer,target);
  });const status=own(ctx.message)?.status;return status==='cancelled'?{status:'cancelled',result}:status&&status!=='done'?{status:'waiting',result}:result;}
  async function handoffBattleMedicine(ctx,healer,target){
-  const result='已记录医师探访的 1 动作与华丽。原操作者使用战地医疗后，请在实际结果卡应用治疗与免疫。';
+  const result='已记录医师探访的 1 动作与华丽。战地医疗由原使用者另行处理。';
   await save(ctx.message,{status:'handoff',branch:'battle-medicine',healerUuid:healer.uuid,targetUuid:target.uuid,targetActorUuid:target.actor.uuid,result});
   return result;
  }
@@ -203,34 +216,48 @@ export function createMedicActions({game,fromUuid=globalThis.fromUuid,choose,req
  function renderChatMessage(message,html){
   const state=own(message),el=html?.[0]??html;if(!state||!el?.querySelector)return;
   el.querySelector('.medic-activity')?.remove();
+  if(!canReadCard(message,game.user))return;
   const glyph=el.querySelector('.action-glyph');if(glyph&&state.cost)glyph.textContent=state.cost===2?'D':'A';
-  if(state.branch!=='battle-medicine'||!['handoff','manual','uncertain'].includes(state.status)||(!game.user.isGM&&game.user.id!==state.userId)||message.isContentVisible===false)return;
+  const original=game.user.id===state.userId;
+  if(state.branch!=='battle-medicine'||!['handoff','treatment','manual','uncertain'].includes(state.status)||(!game.user.isGM&&!original))return;
   const scene=game.scenes.get(message.speaker.scene),target=scene?.tokens.get(state.targetUuid?.split('.').at(-1));
-  const visible=target?.uuid===state.targetUuid&&(!target.hidden||game.user.isGM||target.actor?.testUserPermission?.(game.user,'OWNER'));
+  const actor=scene?.tokens.get(message.speaker.token)?.actor;
+  const patient=target?.uuid===state.targetUuid&&target?.actor?.uuid===state.targetActorUuid?target?.actor:null;
+  const visible=patient&&(canSeeToken(target,game.user)||patient.testUserPermission?.(game.user,'OWNER'));
   const name=visible?publicTargetName(target,{game}):'原患者';
-  const section=document.createElement('section');section.className='medic-activity';
-  const note=document.createElement('p');
-  const actor=scene?.tokens.get(message.speaker.token)?.actor,patient=target?.actor;
-  const notes=[`原患者：${name}。请在宏中选择战地医疗，或手动施治。`];
-  if(activeFeat(actor,'medic'))notes.push(`若患者已免疫，医师入门${(actor.skills?.medicine?.rank??0)>=3?'每小时':'每日'}一次的例外待 GM 确认。`);
-  if((game.user.isGM||patient?.testUserPermission?.(game.user,'OBSERVER'))&&(actor===patient||patient?.isAllyOf?.(actor))&&(activeFeat(patient,'robust')||activeFeat(patient,'godless')))notes.push('患者对该治疗者的免疫为 1 小时。');
-  if(activeFeat(actor,'paragon'))notes.push('成功后按原结果处理典范战地医疗。');
-  if(activeFeat(actor,'paragon')&&activeFeat(actor,'mortal'))notes.push('人本主义疗法的适用状态待 GM 确认。');
-  note.textContent=notes.join('');
-  section.append(note);
-  if(state.status==='handoff'&&game.user.id===state.userId&&game.modules.get('xdy-pf2e-workbench')?.active){
-   const button=document.createElement('button');button.type='button';button.textContent='打开 Workbench 战地医疗';section.append(button);
-   button.addEventListener('click',async()=>{
+  const workbench=game.modules.get('xdy-pf2e-workbench')?.active;
+  const lines=[{label:'战地医疗',text:`${name} · 已记录 1 动作与华丽。`}];
+  if(state.status==='handoff'){
+   const text=!workbench?'手动施治，按结果处理治疗和免疫。':original?'只控制施治者，选中原患者，在宏中选「战地医疗」。':'从本卡打开 Workbench，选择「战地医疗」。';
+   lines.push({label:original?'下一步':'下一步（原使用者）',text});
+  }else if(state.status==='treatment')lines.push({label:'正在请求 Workbench',text:'请勿重复施治。'});
+  else if(state.status==='manual')lines.push({label:'已交给 Workbench',text:'原使用者按结果卡应用治疗和免疫，GM 核对结算。'});
+  else lines.push({label:'结果未确认',text:'请 GM 先核对检定、治疗和免疫，避免重复施治。'});
+  const notes=[];
+  if(activeFeat(actor,'medic'))notes.push(`若患者已免疫，请 GM 确认医师入门的例外（${(actor.skills?.medicine?.rank??0)>=3?'每小时':'每日'}一次）。`);
+  if(visible&&(game.user.isGM||patient.testUserPermission?.(game.user,'OBSERVER'))&&(actor===patient||patient.isAllyOf?.(actor))&&(activeFeat(patient,'robust')||activeFeat(patient,'godless')))notes.push('患者对该治疗者的免疫为 1 小时。');
+  if(activeFeat(actor,'paragon')){
+   notes.push('成功后按原结果处理典范战地医疗。');
+   if(activeFeat(actor,'mortal'))notes.push('请 GM 确认人本主义疗法适用的状态。');
+  }
+  if(notes.length)lines.push({label:'专长',text:notes.join('')});
+  const doc=el.ownerDocument,section=doc.createElement('section');section.className='medic-activity';
+  section.append(cardStatusElement(doc,lines));
+  if(state.status==='handoff'&&original&&workbench){
+   section.append(cardButtons(doc,[{label:'打开 Workbench 战地医疗',owner:true,onClick:async(event,button)=>{
+    event.preventDefault();event.stopPropagation();
     button.disabled=true;
     try{
      const healer=await fromUuid(state.healerUuid);
+     if(!game.users.activeGM)throw new UserFacingError('请等 GM 上线后从本卡继续。');
+     if(!isActiveGM(game)&&!socket?.executeAsUser)throw new UserFacingError('无法连接 GM。请刷新后从本卡继续。');
      checkWorkbenchSelection(game,healer,target);
      const args={messageId:message.id,nonce:state.nonce,openWorkbench:true};
      if(isActiveGM(game))await continueUsage(message,game.user,args);
      else await socket.executeAsUser('continueMedic',game.users.activeGM.id,args);
     }catch(error){onError(error);button.disabled=own(message)?.status!=='handoff';}
-   });
-  }else if(state.status!=='handoff'){const result=document.createElement('p');result.textContent=state.result;section.append(result);}
+   }}]));
+  }
   (el.querySelector('.message-content')??el).append(section);
  }
  async function maintain(){if(!isActiveGM(game))return;restoreMovements();for(const m of [...movementCards.values()]){if(game.messages.get(m.id)!==m||own(m)?.status!=='movement'){movementCards.delete(m.id);continue;}if(own(m).turn!==turn(game))await save(m,{status:'cancelled',result:'回合已改变，后续医疗已过期。'});}}

@@ -1,8 +1,20 @@
+import {publicTargetName} from './native-context.mjs';
+import {canReadCard,canSeeToken} from './card-markup.mjs';
+
 const escape=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 export const attackNumberLabel='本回合第几次攻击';
 const ordinals=['第 1 次','第 2 次','第 3 次及以后'];
 const signed=value=>value<0?String(value):`+${value}`;
+
+/** Resolve the recorded token on the recipient's canvas. The GM's line of sight may differ. */
+export function originalTargetField(uuid,{game,message}={}){
+ const [,sceneId,tokenId]=/^Scene\.([^.]+)\.Token\.([^.]+)$/.exec(uuid)??[];
+ const token=game?.scenes?.get(sceneId)?.tokens?.get(tokenId);
+ const visible=message?.isContentVisible===true&&canReadCard(message,game?.user)&&token?.name&&canSeeToken(token,game?.user);
+ const name=visible?publicTargetName(token,{game}):'目标';
+ return `<p><strong>原目标</strong> · ${escape(name==='目标'?'名称不可见':name)}</p>`;
+}
 
 /** Penalty written as on PF2e's strike buttons ("MAP -5"); `total` is the attack modifier with it applied, omitted for a maneuver. */
 export function attackNumberText(map,penalty,total){

@@ -215,7 +215,7 @@ export function createQuickRest({game,fromUuid,hpPools,random=Math.random,checkC
    if(elapsedSeconds===null)notes.push('请看一眼日历；少走了时间就手动补上。');
    else if(result.worldDeltaSeconds!==elapsedSeconds)notes.push('请看一眼日历和角色卡。');
    else if(actual.some(row=>Number.isFinite(row.hpAfter)&&row.hpAfter<row.hpLimit||Number.isFinite(row.focusAfter)&&row.focusAfter<row.focusMax)){
-    notes.push('先查看待处理成员的角色卡。确认仍有缺口后，可从角色表重新打开「快速休息」。');
+    notes.push('先核对待处理成员的角色卡。仍需恢复时，从当前队伍卡重新打开「快速休息」。');
    }else notes.push('请在角色卡上看一眼本次写入的资源、效果和状态。');
   }
   if(status==='complete'){

@@ -125,6 +125,82 @@ test('Visitation records battle medicine once and waits for its author to open W
  assert.deepEqual(f.records.delegated,[['battle-medicine',f.actor.uuid,f.target.uuid,f.owner.id]]);assert.deepEqual(f.records.commits,[1]);
  await f.create().executeUsage(f.context(m,f.visit));assert.equal(f.records.nativeClients.length,1);
 });
+function medicalCard(api,message){
+ const make=tag=>({tag,dataset:{},children:[],textContent:'',append(...nodes){this.children.push(...nodes);},setAttribute(key,value){this[key]=value;},addEventListener(type,fn){this[type]=fn;}});
+ const text=node=>typeof node==='string'?node:node.textContent+node.children.map(text).join('');
+ const root=make('div'),buttons=[];
+ root.ownerDocument={createElement:tag=>{const el=make(tag);if(tag==='button')buttons.push(el);return el;}};
+ root.querySelector=()=>null;
+ api.renderChatMessage(message,root);
+ return {text:text(root),buttons};
+}
+test('Visitation shows the original author one Workbench button, then points to the result without inviting a second treatment',async()=>{
+ const f=fixture({branch:'battle-medicine'}),m=f.message(f.visit),player=f.create(f.ownerGame);
+ f.target.name='患者甲';f.target.object={isVisible:true};f.game.modules.set('xdy-pf2e-workbench',{active:true});
+ await f.api.executeUsage(f.context(m,f.visit));
+ const ready=medicalCard(player,m),gm=medicalCard(f.api,m);
+ assert.equal(ready.buttons.length,1);assert.equal(ready.buttons[0].dataset.visibility,'owner');
+ assert.match(ready.text,/患者甲/);assert.match(ready.text,/只控制.*选中/);assert.match(ready.text,/1 动作与华丽/);
+ assert.equal(gm.buttons.length,0);assert.match(gm.text,/原使用者/);
+ assert.equal(medicalCard(f.create({...f.game,user:{id:'other'}}),m).text,'');
+ await f.api.continueUsage(m,f.owner,{openWorkbench:true});
+ const manual=medicalCard(player,m);assert.equal(manual.buttons.length,0);assert.match(manual.text,/结果卡/);assert.match(manual.text,/治疗和免疫/);
+ assert.doesNotMatch(manual.text,/或手动施治|打开 Workbench/);
+ m.isContentVisible=false;assert.equal(medicalCard(player,m).text,'');assert.equal(medicalCard(f.api,m).text,'');
+});
+test('a lost Workbench reply directs the GM to check existing results and leaves no action to repeat',async()=>{
+ const f=fixture({branch:'battle-medicine'}),m=f.message(f.visit);
+ f.game.modules.set('xdy-pf2e-workbench',{active:true});
+ f.deps.delegateTreatment=async()=>{throw Error('lost')};
+ await f.api.executeUsage(f.context(m,f.visit));
+ await assert.rejects(f.api.continueUsage(m,f.owner,{openWorkbench:true}));
+ const owner=medicalCard(f.create(f.ownerGame),m),gm=medicalCard(f.api,m);
+ assert.equal(owner.buttons.length,0);assert.match(owner.text,/GM.*核对/);assert.match(gm.text,/检定.*治疗.*免疫/);assert.doesNotMatch(owner.text,/或手动施治|lost/);
+});
+test('a hidden or replaced patient cannot supply a name or immunity hint to a player',async()=>{
+ const f=fixture({branch:'battle-medicine'}),m=f.message(f.visit),player=f.create(f.ownerGame);
+ f.target.name='秘密患者';f.target.hidden=true;f.patient.testUserPermission=(_user,permission)=>permission==='OBSERVER';
+ f.patient.isAllyOf=()=>true;
+ const {CAMPAIGN_SOURCES}=await import('../scripts/campaign-feats.mjs');
+ f.patient.items.set('robust',{type:'feat',sourceId:CAMPAIGN_SOURCES.robust});
+ await f.api.executeUsage(f.context(m,f.visit));
+ assert.doesNotMatch(medicalCard(player,m).text,/秘密患者|1 小时/);
+ assert.match(medicalCard(f.api,m).text,/秘密患者.*1 小时/);
+ f.target.hidden=false;f.target.object={isVisible:false};
+ assert.doesNotMatch(medicalCard(player,m).text,/秘密患者|1 小时/);
+ f.target.object=null;
+ assert.doesNotMatch(medicalCard(player,m).text,/秘密患者|1 小时/);
+ f.target.object={isVisible:true};
+ assert.match(medicalCard(player,m).text,/秘密患者.*1 小时/);
+ m.blind=true;assert.equal(medicalCard(player,m).text,'');
+ assert.match(medicalCard(f.api,m).text,/秘密患者.*1 小时/);
+ m.blind=false;m.visible=false;assert.equal(medicalCard(player,m).text,'');
+ m.visible=true;f.target.actor={...f.patient,uuid:'Actor.other'};
+ assert.doesNotMatch(medicalCard(player,m).text,/秘密患者|1 小时/);
+});
+test('an unavailable GM leaves the original handoff available and explains how to continue',async()=>{
+ const f=fixture({branch:'battle-medicine'}),m=f.message(f.visit),errors=[];
+ f.game.modules.set('xdy-pf2e-workbench',{active:true});
+ await f.api.executeUsage(f.context(m,f.visit));f.game.users.activeGM=null;
+ const player=createMedicActions({...f.deps,game:f.ownerGame,onError:error=>errors.push(error)});
+ const [button]=medicalCard(player,m).buttons;await button.click({preventDefault(){},stopPropagation(){}});
+ assert.equal(button.disabled,false);assert.equal(errors[0].name,'UserFacingError');assert.match(errors[0].message,/GM/);
+ f.game.users.activeGM=f.gm;await button.click({preventDefault(){},stopPropagation(){}});
+ assert.equal(button.disabled,false);assert.match(errors[1].message,/连接/);
+ assert.equal(m.flags[M].medic.status,'handoff');assert.deepEqual(f.records.nativeClients,[]);
+});
+for(const committed of [false,true])test(`GM review names and source stay off the activity when cancelled ${committed?'during Visitation':'before paying'}`,async t=>{
+ const f=fixture(),feat=committed?f.visit:f.treat,m=f.message(feat),previous=globalThis.foundry;
+ f.actor.name='A <healer>';f.target.name='B & patient';f.condition.name='Secret condition';delete f.deps.requestFacts;
+ let dialog;
+ globalThis.foundry={applications:{api:{DialogV2:{wait:async config=>{dialog=config;return false}}}}};
+ t.after(()=>{globalThis.foundry=previous});
+ const result=await f.create().executeUsage(f.context(m,feat));
+ assert.match(dialog.content,/A &lt;healer&gt;.*B &amp; patient.*Secret condition/);
+ assert.match(dialog.content,committed?/已记录动作与华丽/:/取消不消耗动作/);
+ assert.doesNotMatch(JSON.stringify(m.flags[M]),/Secret condition|B & patient|<healer>|"dc"/);
+ assert.equal(result.status,'cancelled');assert.deepEqual(f.records.commits,committed?[2]:[]);assert.equal(f.records.rolls,0);
+});
 for(const [label,change] of Object.entries({
  'turn ended':f=>f.game.combat.round++,
  'patient changed':f=>f.target.actor={uuid:'Actor.other'},
@@ -186,17 +262,15 @@ test('an uncommitted Visitation choice leaves the flourish available to the foll
 test('the original card opens battle medicine only when its author controls the healer and targets the original patient',async t=>{
  const f=fixture({branch:'battle-medicine'}),m=f.message(f.visit);
  await f.api.executeUsage(f.context(m,f.visit));f.game.modules.set('xdy-pf2e-workbench',{active:true});
- const requests=[],errors=[],parts=[];
- const node=()=>({append(...children){parts.push(...children)},addEventListener(_event,fn){this.click=fn}});
- const canvas={tokens:{controlled:[{document:f.healer}]}},originalCanvas=globalThis.canvas,originalDocument=globalThis.document;
- globalThis.canvas=canvas;globalThis.document={createElement:node};
- t.after(()=>{globalThis.canvas=originalCanvas;globalThis.document=originalDocument});
+ const requests=[],errors=[],event={preventDefault(){},stopPropagation(){}};
+ const originalCanvas=globalThis.canvas;
+ globalThis.canvas={tokens:{controlled:[{document:f.healer}]}};
+ t.after(()=>{globalThis.canvas=originalCanvas});
  const owner=createMedicActions({...f.deps,game:f.ownerGame,onError:error=>errors.push(error.message)});
  owner.register({Hooks:{on(_event,fn){return fn},off(){}},socket:{register(){},executeAsUser(...args){requests.push(args)}}});
- owner.renderChatMessage(m,{...node(),querySelector:()=>null});
- const button=parts.find(part=>part.click);assert.ok(button);
- f.owner.targets=new Set([{document:f.healer}]);await button.click();assert.match(errors[0],/原患者/);assert.equal(requests.length,0);
- f.owner.targets=new Set([{document:f.target}]);await button.click();
+ const [button]=medicalCard(owner,m).buttons;assert.ok(button);
+ f.owner.targets=new Set([{document:f.healer}]);await button.click(event);assert.match(errors[0],/原患者/);assert.equal(requests.length,0);
+ f.owner.targets=new Set([{document:f.target}]);await button.click(event);
  assert.deepEqual(requests,[['continueMedic',f.gm.id,{messageId:m.id,nonce:'use',openWorkbench:true}]]);
- parts.length=0;m.isContentVisible=false;owner.renderChatMessage(m,{...node(),querySelector:()=>null});assert.equal(parts.length,0);
+ m.isContentVisible=false;assert.equal(medicalCard(owner,m).buttons.length,0);
 });

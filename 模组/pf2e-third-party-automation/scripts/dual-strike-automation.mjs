@@ -91,10 +91,10 @@ export function createDualStrikeAutomation({game,fromUuid=globalThis.fromUuid,ch
   if(!changed)return {status:'unchanged'};
   await feat.update({'system.rules':next});return {status:'repaired'};
  }
- async function setup({actor,user,message,twin,weapons}){
-  const form={twin,weapons};
+ async function setup({actor,user,message,twin,weapons,target}){
+  const form={twin,weapons,...twin?{}:{targetUuid:target.uuid}};
   if(chooseSetup)return chooseSetup({actor,user,message,...form});
-  if(user.id===game.user.id)return showDualStrikeSetup(form);
+  if(user.id===game.user.id)return showDualStrikeSetup(form,{game,message});
   if(!socket?.executeAsUser)throw new UserFacingError('双武器活动需要原操作者在线选择武器和减值。');
   return socket.executeAsUser('dual-strike:setup',user.id,{actorUuid:actor.uuid,messageId:message.id,form});
  }
@@ -107,16 +107,16 @@ export function createDualStrikeAutomation({game,fromUuid=globalThis.fromUuid,ch
    const twin=action==='dual:twin-takedown';
    const targets=await resolveMessageTargets(message,{game,fromUuid});
    if(targets.length!==1||!targets[0].object)throw new UserFacingError('请为此活动选定一个场景目标。');
-   const target=targets[0];
+   const target=targets[0],targetActorUuid=target.actor.uuid;
    const requirePrey=()=>{if(twin&&!target.actor.getRollOptions?.(['all']).includes(`self:prey:${actor.signature}`))throw new UserFacingError('双重攻击只能针对本角色已确认的猎杀目标。');};
    requirePrey();
    const wielded=()=>values(actor.system.actions).filter(heldMeleeStrike);
    const weapons=Array.from(new Map(wielded().map(s=>[s.item.id,{value:s.item.id,label:s.item.name}])).values());
    if(weapons.length<2)throw new UserFacingError('此活动需要两把分别单手持用的近战武器。');
-   const choice=await setup({actor,user,message,twin,weapons});if(!choice)return {status:'cancelled',result:'已取消。'};
+   const choice=await setup({actor,user,message,twin,weapons,target});if(!choice)return {status:'cancelled',result:'已取消。'};
    const {first,second,map}=choice;
    if(![0,1,2].includes(map)||first===second||![first,second].every(id=>weapons.some(w=>w.value===id)))throw Error('无效的双武器顺序或起始多重攻击减值。');
-   const selected=[first,second],origin=await sourceToken(actor,message,target),targetActorUuid=target.actor.uuid;
+   const selected=[first,second],origin=await sourceToken(actor,message,target);
    const requireLive=()=>{
     if(!isActiveGM(game)||!actor.testUserPermission(user,'OWNER')||user.active===false)throw Error('双武器活动的操作者或主 GM 已改变。');
     requireSceneTarget(actor,origin,target);
@@ -315,7 +315,7 @@ export function createDualStrikeAutomation({game,fromUuid=globalThis.fromUuid,ch
    if(this.socketdata.userId!==game.users.activeGM?.id)throw Error('双武器活动选择必须来自当前主 GM。');
    const actor=await fromUuid(actorUuid),message=game.messages.get(messageId);
    if(authorId(message)!==game.user.id||!actor?.testUserPermission(game.user,'OWNER'))throw new UserFacingError('此双武器活动的操作者已改变。');
-   return showDualStrikeSetup(form);
+   return showDualStrikeSetup(form,{game,message});
   });
   socket?.register('dual-strike:precision',function(id){return resumePrecision(id,game.users.get(this.socketdata.userId));});
   const hook=Hooks?.on('renderChatMessageHTML',(message,html)=>{

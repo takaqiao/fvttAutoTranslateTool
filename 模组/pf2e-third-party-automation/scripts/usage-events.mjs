@@ -1,6 +1,6 @@
 import {MODULE_ID,SOURCES,hasSource} from './rules.mjs';
 import {registerNativeSheetHandlers} from './native-sheet-handlers.mjs';
-import {cardStatusHTML} from './card-markup.mjs';
+import {canReadCard,cardStatusHTML} from './card-markup.mjs';
 import {UserFacingError,isAlreadyHandled,isChoiceCancelled,isUserFacing} from './errors.mjs';
 import {unlinkedTokenActors} from './actor-state-index.mjs';
 
@@ -258,8 +258,11 @@ export function registerUsageEvents({game,Hooks,executeUsage,resolveAction=defau
 
  on('renderChatMessageHTML',(message,html)=>{
   const element=html?.[0]??html,flags=message.flags?.[MODULE_ID];
-  const markup=message.isContentVisible===false&&flags?.spellCombinationUse?.maneuver?'':usageStatusHTML(flags?.usage,flags?.spellCombinationUse);
   element?.querySelector?.('.third-party-usage-result')?.remove();
+  if((flags?.spellCombinationUse?.maneuver||flags?.medicInput||flags?.defensiveAdvance)&&!canReadCard(message,game.user))return;
+  // Workbench handoffs advance on the medical card while usage still says waiting.
+  if(flags?.usage?.action==='medic:doctors-visitation'&&flags.usage.status==='waiting'&&element?.querySelector?.('.medic-activity'))return;
+  const markup=usageStatusHTML(flags?.usage,flags?.spellCombinationUse);
   if(markup)(element?.querySelector?.('.message-content')??element)?.insertAdjacentHTML?.('beforeend',markup);
  });
 

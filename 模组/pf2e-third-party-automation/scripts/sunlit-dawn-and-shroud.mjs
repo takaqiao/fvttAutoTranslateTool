@@ -2,6 +2,7 @@ import {MODULE_ID, hasSource} from './rules.mjs';
 import {isSuppressedItem} from './exploration/capabilities.mjs';
 import {isActiveGM, publicTargetName, upsertOwnedEffect} from './native-context.mjs';
 import {SerialActions} from './runtime.mjs';
+import {canReadCard, canSeeToken} from './card-markup.mjs';
 import {nextOwnTurnTiming} from './campaign-feats.mjs';
 import {CONTINGENT_SHROUD_WORLDS, SUNLIT_DAWN_WORLDS} from './world-gates.mjs';
 import {UserFacingError, failedReply, replyError} from './errors.mjs';
@@ -134,12 +135,15 @@ export function createSunlitDawnAndShroud({game, fromUuid = globalThis.fromUuid,
  }
 
  function renderReceipt(message, html) {
+  if (!canReadCard(message, game.user)) return;
   const receipt = message.flags?.[MODULE_ID]?.sunlitDawn, root = html?.[0] ?? html;
-  const body = receipt && message.isContentVisible !== false ? root?.querySelector?.('.message-content') : null;
+  const body = receipt && root?.querySelector?.('.message-content');
   if (!body || body.querySelector('[data-tpa-sunlit-dawn]')) return;
+  const target = fromUuidSync(receipt.targetUuid);
+  const name = canSeeToken(target, game.user) ? publicTargetName(target, {game}) : '目标';
   const line = body.ownerDocument.createElement('p');
   line.dataset.tpaSunlitDawn = '';
-  line.textContent = `日出之魔宠：${publicTargetName(fromUuidSync(receipt.targetUuid), {game})}目眩，至${receipt.master}下回合开始。`;
+  line.textContent = `日出之魔宠：${name}目眩，至${receipt.master}下回合开始。`;
   body.append(line);
  }
 

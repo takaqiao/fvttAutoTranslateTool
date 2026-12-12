@@ -1,14 +1,14 @@
 import {validateNativeChoices} from './native-context.mjs';
-import {attackMaps,attackNumberLabel} from './strike-choice-fields.mjs';
+import {attackMaps,attackNumberLabel,originalTargetField} from './strike-choice-fields.mjs';
 
 const escape=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-export async function showDualStrikeSetup({twin,weapons}){
+export async function showDualStrikeSetup({twin,weapons,targetUuid},context){
  const choices=validateNativeChoices(weapons);
  const options=list=>list.map(({value,label})=>`<option value="${escape(value)}">${escape(label)}</option>`).join('');
  const result=await globalThis.foundry.applications.api.DialogV2.wait({
   classes:['tpa-native-choice'],position:{width:520},window:{title:twin?'双重攻击':'双重切割'},
-  content:`<label>第一击<select name="first">${options(choices)}</select></label>
+  content:`${twin?'':originalTargetField(targetUuid,context)}<label>第一击<select name="first">${options(choices)}</select></label>
 <label>第二击<select name="second">${options(choices.slice(1))}</select></label>
 <label>${attackNumberLabel}<select name="map">${options(attackMaps)}</select></label>`,
   render:(_event,dialog)=>{

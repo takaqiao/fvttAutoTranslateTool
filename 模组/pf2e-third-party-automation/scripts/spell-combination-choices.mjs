@@ -1,7 +1,7 @@
 import {isActiveGM} from './native-context.mjs';
 import {telekineticManeuvers} from './telekinetic-maneuver.mjs';
 import {requireOwner} from './runtime.mjs';
-import {attackMaps as maps,attackNumberField,followWeaponMaps,strikeChoiceField as select} from './strike-choice-fields.mjs';
+import {attackMaps as maps,attackNumberField,followWeaponMaps,originalTargetField,strikeChoiceField as select} from './strike-choice-fields.mjs';
 import {UserFacingError} from './errors.mjs';
 
 const escape=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -24,9 +24,10 @@ function targetOptions(capacity,targets){
  return capacity==='multiple'?[both]:capacity==='single'?options:[...options,both];
 }
 
-export async function showSpellCombinationSetup(form){
+export async function showSpellCombinationSetup(form,context){
  const {kind,weapons,fists,spells,targets}=form;
  const controls=[select('weapon','打击',weapons)];
+ if(kind==='strike')controls.unshift(originalTargetField(targets[0]?.value,context));
  if(spells.length)controls.push(select('spell','灌注法术、法术位与变体',spells));
  const hasManeuver=kind==='strike'&&spells.some(spell=>spell.telekineticManeuver);
  if(hasManeuver)controls.push(`<div data-telekinetic-maneuver${spells[0].telekineticManeuver?'':' hidden'}>${select('maneuver','念动战技',telekineticManeuvers)}</div>`);
@@ -88,13 +89,13 @@ export function createSpellCombinationSetup({game,fromUuid,show=showSpellCombina
    const actor=await fromUuid(actorUuid),message=game.messages.get(messageId);
    requireOwner(actor,game.user);
    if((message?.author?.id??message?.user?.id??message?.user)!==game.user.id)throw new UserFacingError('组合活动的原操作者已经改变。');
-   return show(form);
+   return show(form,{game,message});
   });
  }
  async function choose(actor,user,message,form){
   if(!isActiveGM(game))throw Error('组合活动的主 GM 已改变。');
   requireOwner(actor,user);
-  if(user.id===game.user.id)return show(form);
+  if(user.id===game.user.id)return show(form,{game,message});
   if(!socket)throw Error('缺少组合活动的原操作者连接。');
   return socket.executeAsUser('spell-combination:setup',user.id,{actorUuid:actor.uuid,messageId:message.id,form});
  }

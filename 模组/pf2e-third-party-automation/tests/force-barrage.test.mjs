@@ -11,7 +11,7 @@ function setPath(doc,changes){
 }
 function place(scene,{id,name,actor}){
  const doc={id,uuid:`Scene.${scene.id}.Token.${id}`,documentName:'Token',parent:scene,name,actor};
- doc.object={document:doc};scene.tokens.set(id,doc);return doc;
+ doc.object={document:doc,isVisible:true};scene.tokens.set(id,doc);return doc;
 }
 
 function fixture({count=2,rank=3,showDamageDialogs=false,choose,nativeDialog=false,volley}={}){
@@ -92,9 +92,10 @@ for(const showDamageDialogs of [false,true])test(`each target gets one native ro
  const recipients=f.targets.map(t=>({actor:t.actor.uuid,token:t.uuid}));
  assert.deepEqual(f.posted.map(m=>m.flags.pf2e.context.target),recipients);
  assert.deepEqual(f.posted.map(m=>m.flags.pf2e.target),recipients);
- assert.deepEqual(f.posted.map(m=>m.flags[ID].forceBarrageVolley),[{count:4},{count:2}]);
- assert.deepEqual(f.updates[0],{rolled:0,changes:{[SPLIT]:{actions:3,targets:[{token:f.targets[0].uuid,count:4},{token:f.targets[1].uuid,count:2}],completed:0,state:'rolling'}}},'the card is marked before the first roll');
- assert.deepEqual(f.card.flags[ID].forceBarrageSplit,{actions:3,targets:[{token:f.targets[0].uuid,count:4},{token:f.targets[1].uuid,count:2}],completed:2,state:'done'});
+ assert.deepEqual(f.posted.map(m=>m.flags[ID].forceBarrageVolley),[{count:4,targetNumber:1},{count:2,targetNumber:2}]);
+ const targets=[{token:f.targets[0].uuid,count:4,targetNumber:1},{token:f.targets[1].uuid,count:2,targetNumber:2}];
+ assert.deepEqual(f.updates[0],{rolled:0,changes:{[SPLIT]:{actions:3,targets,completed:0,state:'rolling'}}},'the card is marked before the first roll');
+ assert.deepEqual(f.card.flags[ID].forceBarrageSplit,{actions:3,targets,completed:2,state:'done'});
  assert.equal(f.entry.system.slots.slot3.value,1,'the native cast already spent the slot');
 });
 
@@ -127,19 +128,109 @@ test('only the awaited roll is targeted; other cards and a roll that posts nothi
  assert.deepEqual(f.card.flags[ID].forceBarrageSplit.completed,1);assert.equal(f.card.flags[ID].forceBarrageSplit.state,'stopped');
  const later=f.post(f.damageCard());
  assert.equal(later.flags.pf2e.context.target,null,'a later native roll of the same spell is not targeted');assert.equal(later.flags[ID],undefined);
- assert.deepEqual(statusLines(f.render().control),['分弹：没能自动完成，已出 1/2 张伤害卡。','分配：Goblin 1 4 枚、Goblin 2 2 枚。','下一步：照这个分配手动补掷没出卡的目标。']);
+ assert.deepEqual(statusLines(f.render().control),['分弹：没能自动完成，已出 1/2 张伤害卡。','分配：Goblin 1（4 枚）、Goblin 2（2 枚）。','下一步：照这个分配手动补掷没出卡的目标。']);
 });
 
 test('a split card turns its button into a status line and cannot be split again',async()=>{
  const f=fixture(),first=f.render().control;
  await f.click(first);
  const after=f.render();
- assert.deepEqual(statusLines(after.control),['分弹：已完成（3 动作）。','分配：Goblin 1 4 枚、Goblin 2 2 枚。']);assert.equal(after.damage.disabled,true);
+ assert.deepEqual(statusLines(after.control),['分弹：已完成（3 动作）。','分配：Goblin 1（4 枚）、Goblin 2（2 枚）。']);assert.equal(after.damage.disabled,true);
  const updates=f.updates.length;
  await f.click(first);
  assert.equal(f.rolls.length,2);assert.equal(f.updates.length,updates);assert.deepEqual(f.errors,[]);
  const label=f.render(f.posted[0]).control;
  assert.deepEqual(statusLines(label),['目标：Goblin 1，4 枚飞弹。','下一步：应用伤害时只选中这个目标。']);
+});
+
+test('both receipts keep the chooser number across zero shares and resolve names for the current reader only',async t=>{
+ const f=fixture({rank:1,nativeDialog:true});
+ f.game.pf2e={settings:{tokens:{nameVisibility:true}}};
+ const second=f.targets[1];
+ second.playersCanSeeName=true;
+ second.hidden=true;
+ withDialog(t,async config=>{
+  assert.match(config.content,/目标 1 <input.*目标 2 <input/);
+  assert.doesNotMatch(config.content,/Goblin/);
+  return config.buttons.find(b=>b.action==='split').callback(null,{form:{}});
+ },()=>({actions:'1',target0:'0',target1:'1'}));
+ await f.click(f.render().control);
+ assert.deepEqual(f.errors,[]);
+ assert.equal(f.stamps().length,1);
+ const [volley]=f.stamps();
+ assert.equal(volley.flags.pf2e.context.target.token,second.uuid);
+ const check=name=>{
+  assert.equal(statusLines(f.render().control)[1],'分配：'+name+'（1 枚）。');
+  assert.equal(statusLines(f.render(volley).control)[0],(name.startsWith('目标')?'':'目标：')+name+'，1 枚飞弹。');
+ };
+ check('目标 2');
+ f.game.user={id:'gm',isGM:true};
+ check('Goblin 2');
+ f.game.user=f.stranger;
+ f.game.pf2e.settings.tokens.nameVisibility=false;
+ check('目标 2');
+ second.hidden=false;
+ second.object={isVisible:false};
+ check('目标 2');
+ second.object=null;
+ check('目标 2');
+ second.object={isVisible:true};
+ check('Goblin 2');
+ f.game.pf2e.settings.tokens.nameVisibility=true;
+ second.playersCanSeeName=false;
+ check('目标 2');
+ second.actor.testUserPermission=(user,level)=>user===f.stranger&&level==='OWNER';
+ check('Goblin 2');
+ second.hidden=true;
+ check('目标 2');
+ second.hidden=false;
+ second.object.isVisible=false;
+ check('目标 2');
+ second.object={};
+ check('目标 2');
+ delete second.object;
+ check('目标 2');
+ f.scene.tokens.delete(second.id);
+ check('目标 2');
+ assert.doesNotMatch(JSON.stringify([f.updates,volley.flags]),/Goblin/);
+});
+
+test('allocation order cannot change the original target numbers or redirect a volley',async()=>{
+ const f=fixture({count:3,choose:async({targets})=>({actions:2,allocations:targets.map((t,i)=>({targetUuid:t.uuid,count:[1,0,3][i]})).reverse()})});
+ f.game.pf2e={settings:{tokens:{nameVisibility:true}}};
+ await f.click(f.render().control);
+ assert.deepEqual(f.errors,[]);
+ assert.equal(statusLines(f.render().control)[1],'分配：目标 3（3 枚）、目标 1（1 枚）。');
+ assert.deepEqual(f.stamps().map(m=>m.flags.pf2e.context.target.token),[f.targets[2].uuid,f.targets[0].uuid]);
+ assert.deepEqual(f.stamps().map(m=>statusLines(f.render(m).control)[0]),['目标 3，3 枚飞弹。','目标 1，1 枚飞弹。']);
+});
+
+test('older receipts never guess a missing chooser number, and visible names still work',()=>{
+ const f=fixture(),token=f.targets[1].uuid;
+ f.card.flags[ID]={forceBarrageSplit:{actions:1,targets:[{token,count:2}],completed:1,state:'done'}};
+ const volley=f.damageCard();
+ volley.flags.pf2e.context.target={token};
+ f.game.pf2e={settings:{tokens:{nameVisibility:true}}};
+ assert.equal(statusLines(f.render().control)[1],'分配：目标（2 枚）。');
+ for(const key of ['forceBarrageVolley','forceBarrage']){
+  volley.flags[ID]={[key]:{count:2}};
+  assert.equal(statusLines(f.render(volley).control)[0],'目标，2 枚飞弹。');
+ }
+ f.game.user={id:'gm',isGM:true};
+ assert.equal(statusLines(f.render().control)[1],'分配：Goblin 2（2 枚）。');
+ assert.equal(statusLines(f.render(volley).control)[0],'目标：Goblin 2，2 枚飞弹。');
+});
+
+test('invisible cards expose no split control, receipt or damage target',async()=>{
+ const f=fixture();
+ await f.click(f.render().control);
+ for(const card of [f.castCard(),f.card,f.stamps()[0]]){
+  for(const visibility of [{visible:false},{isContentVisible:false},{blind:true}]){
+   const {control,damage}=f.render({...card,author:f.player,...visibility});
+   assert.equal(control,null);
+   assert.equal(damage.disabled,false);
+  }
+ }
 });
 
 test('a card split by the 0.11 cast flow shows as split and keeps its native damage button disabled',()=>{

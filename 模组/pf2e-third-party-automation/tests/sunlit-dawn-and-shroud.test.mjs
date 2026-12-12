@@ -158,6 +158,37 @@ test('a hex cast dazzles the one targeted enemy until the master\'s next turn, w
  assert.deepEqual(t.render(message, 'player'), ['日出之魔宠：目标目眩，至女巫下回合开始。']);
 });
 
+test('Sunlit Dawn resolves a publicly named enemy only while the reader can see it', async () => {
+ const t = dawnTable();
+ const token = t.place(makeActor(t.people, 'npc', '巡逻员乙', 'opposition'), 10);
+ t.target(token);
+ const message = t.cast();
+ await t.post(message);
+ const flags = structuredClone(message.flags);
+ const named = ['日出之魔宠：巡逻员乙目眩，至女巫下回合开始。'];
+ const generic = ['日出之魔宠：目标目眩，至女巫下回合开始。'];
+ token.object.isVisible = true;
+ assert.deepEqual(t.render(message, 'player'), named);
+ token.playersCanSeeName = false;
+ assert.deepEqual(t.render(message, 'player'), generic);
+ token.playersCanSeeName = true;
+ for (const state of [{hidden:true}, {hidden:false,object:{isVisible:false}}, {object:null}]) {
+  Object.assign(token, state);
+  assert.deepEqual(t.render(message, 'gm'), named);
+  assert.deepEqual(t.render(message, 'player'), generic);
+ }
+ assert.deepEqual(message.flags, flags);
+});
+
+test('unreadable spell cards and blind cards for players get no Sunlit Dawn receipt', () => {
+ const t = dawnTable();
+ const message = {flags:{[MODULE_ID]:{sunlitDawn:{targetUuid:'missing', master:t.master.name}}}};
+ for (const guard of [{visible:false}, {isContentVisible:false}, {blind:true}]) {
+  assert.deepEqual(t.render({...message,...guard}, 'player'), []);
+ }
+ assert.equal(t.render({...message,blind:true}, 'gm').length, 1);
+});
+
 test('Sustain posted from the familiar ability also dazzles, still with the master as origin', async () => {
  const t = dawnTable();
  const enemy = makeActor(t.people, 'npc', '敌人', 'opposition');

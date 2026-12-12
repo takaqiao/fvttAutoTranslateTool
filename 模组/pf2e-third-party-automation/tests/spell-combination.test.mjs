@@ -249,6 +249,50 @@ for(const action of ['cancel','close'])test(`native dialog ${action} leaves both
   assert.equal(f.actor.flags[NS].nativeCasts[0].state,'used');assert.deepEqual(f.calls,[]);
  });
 });
+for(const kind of ['strike','double-slice'])test(`${kind} shows the original target only in the recipient’s visible setup`,async t=>{
+ const previous=globalThis.foundry;t.after(()=>{globalThis.foundry=previous;});
+ let html;
+ globalThis.foundry={applications:{api:{DialogV2:{wait:config=>{html=config.content;return false;}}}}};
+ await setup({},async f=>{
+  const target=f.targetDocs[0],user=f.message.author;
+  target.name='桥卫 <甲>';target.actor.name='秘密本名';target.object.isVisible=true;target.playersCanSeeName=true;
+  f.message.isContentVisible=true;
+  const game={...f.game,user,pf2e:{settings:{tokens:{nameVisibility:true}}}};
+  user.targets=new Set([{document:{name:'新目标'}}]);
+  const chooseSetup=async form=>{
+   const show=kind==='strike'?showSpellCombinationSetup:showDualStrikeSetup;
+   const data=kind==='strike'?form:{twin:form.twin,weapons:form.weapons,targetUuid:form.targetUuid};
+   assert.doesNotMatch(JSON.stringify(data),/桥卫|秘密本名/);
+   const render=async (context={game,message:f.message})=>{
+    assert.equal(await show(data,context),null);
+    assert.doesNotMatch(html,/新目标|秘密本名|Scene\.s\.Token|<甲>|name="target/);
+    return html;
+   };
+   assert.match(await render(),/原目标.*桥卫 &lt;甲&gt;/);
+   target.playersCanSeeName=false;assert.doesNotMatch(await render(),/桥卫/);
+   target.actor.testUserPermission=(u,p)=>u===user&&p==='OWNER';assert.match(await render(),/桥卫/);
+   target.hidden=true;assert.doesNotMatch(await render(),/桥卫/);
+   assert.match(await render({game:f.game,message:f.message}),/桥卫/);
+   target.hidden=false;target.object.isVisible=false;assert.doesNotMatch(await render(),/桥卫/);
+   target.object.isVisible=true;f.message.blind=true;assert.doesNotMatch(await render(),/桥卫/);
+   f.message.blind=false;f.message.isContentVisible=false;assert.doesNotMatch(await render(),/桥卫/);
+   assert.doesNotMatch(await render({game}),/桥卫/);
+   return null;
+  };
+  const use=kind==='strike'?runWith(f,{chooseSetup}):dualUse(f,{chooseSetup});
+  assert.equal((await use()).status,'cancelled');assert.deepEqual(f.calls,[]);assert.deepEqual(f.messages,[]);
+  assert.doesNotMatch(JSON.stringify(f.message.flags),/桥卫|秘密本名/);
+ });
+});
+test('Double Slice stops before spending the activity if its token changes actor during setup',()=>setup({},async f=>{
+ const use=dualUse(f,{chooseSetup:()=>{
+  f.targetDocs[0].actor={id:'other',uuid:'Actor.other'};
+  return {first:f.weapons[0].id,second:f.weapons[1].id,map:0};
+ }});
+ await assert.rejects(use(),/目标角色已改变/);
+ assert.equal(f.actor.flags[NS].dualStrikeUses,undefined);
+ assert.deepEqual(f.calls,[]);assert.deepEqual(f.messages,[]);
+}));
 test('a missed paid Spellstrike keeps one native spell card for a later kept reroll',()=>setup({outcomes:['failure']},async f=>{
  await f.use();
  const cards=f.messages.filter(message=>message.flags?.[NS]?.spellCombination);

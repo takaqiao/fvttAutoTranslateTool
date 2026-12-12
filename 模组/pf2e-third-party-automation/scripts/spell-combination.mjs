@@ -206,7 +206,7 @@ export function createSpellCombination({game,fromUuid=globalThis.fromUuid,Hooks=
   if(!available.length)throw new UserFacingError('没有可用于此活动的武器。');
   if(kind==='combination'&&!fists.length)throw new UserFacingError('没有可用的拳头攻击。');
   if(['strike','swipe'].includes(kind)&&!spells.length)throw new UserFacingError('没有合法的灌注法术或可用法术位。');
-  const form={kind,targets:spellCombinationTargetChoices({game,targets,user}),
+  const form={kind,targets:kind==='strike'?[{value:targets[0].uuid}]:spellCombinationTargetChoices({game,targets,user}),
    // Overwhelming Combination's first attack may be the fist, so its attack numbers stay generic.
    weapons:available.map(s=>({value:strikeKey(s),label:nativeStrikeChoiceLabel(s)+(kind==='strike'&&heldFirearm(s)?'（选择即确认目标在第一射程增量内）':''),...kind==='combination'?{}:{maps:strikeAttackMaps(s)}})),
    fists:fists.map(s=>({value:strikeKey(s),label:nativeStrikeChoiceLabel(s)})),

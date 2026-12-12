@@ -30,7 +30,7 @@ function fixture({count=2,chooseMap=()=>1,adjust=false,secret=false,outcomes=[],
  const actor={id:'self',uuid:'Actor.self',type:'character',items:new Map(),itemTypes:{weapon:[weapon]},testUserPermission:u=>u===user};
  const feat={id:'feat',uuid:'Actor.self.Item.feat',type:'feat',sourceId:source};actor.items.set(feat.id,feat);
  function token(id,actor){
-  const doc={id,uuid:'Scene.here.Token.'+id,name:id,actor};doc.object={document:doc};scene.tokens.set(id,doc);
+  const doc={id,uuid:'Scene.here.Token.'+id,name:id,actor};doc.object={document:doc,isVisible:true};scene.tokens.set(id,doc);
   actor.getActiveTokens=()=>[doc];return doc;
  }
  const origin=token('origin',actor),targets=[];
@@ -132,6 +132,32 @@ test('cancelling setup or changing targets during confirmation leaves the card a
  assert.match(changed.errors[0],/选敌已改变/);assert.equal(changed.writes.length,0);
 });
 
+test('a retained target can lose visibility before confirmation or a receipt redraw',async()=>{
+ let labels;
+ const f=fixture({count:3,chooseMap:({names})=>{labels=names;return 1;}});
+ const [a,b,c]=f.targets;
+ a.hidden=true;b.object.isVisible=false;
+ await f.click(f.render());
+ assert.deepEqual(labels,['第 1 个目标','第 2 个目标',c.name]);
+ assert.equal(f.rolls.length,3);
+ assert.match(f.render().textContent,/第 1 个目标、第 2 个目标、target-3/);
+ a.hidden=false;b.object.isVisible=true;c.object.isVisible=false;
+ assert.doesNotMatch(f.render().textContent,/target-/);
+ c.object.isVisible=true;
+ f.game.pf2e.settings.tokens={nameVisibility:true};
+ assert.doesNotMatch(f.render().textContent,/target-/);
+ c.playersCanSeeName=true;
+ assert.match(f.render().textContent,/target-3/);
+ f.scene.tokens.delete(c.id);
+ assert.doesNotMatch(f.render().textContent,/target-/);
+ assert.doesNotMatch(JSON.stringify(f.writes),/target-/);
+});
+test('unreadable Clear the Way cards do not offer a new interaction',()=>{
+ const f=fixture();
+ f.message.blind=true;assert.equal(f.render(),undefined);
+ f.game.user.isGM=true;assert.equal(f.render().tag,'button');
+ f.message.visible=false;assert.equal(f.render(),undefined);
+});
 test('a critical failure keeps its receipt and leaves remaining targets for manual adjudication',async()=>{
  const f=fixture({count:4,outcomes:['failure','criticalFailure','success']});await f.click(f.render());
  assert.equal(f.rolls.length,2);assert.equal(f.receipt().completed,2);assert.equal(f.receipt().state,'result');

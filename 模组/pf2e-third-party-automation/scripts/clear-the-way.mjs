@@ -1,5 +1,6 @@
 import {MODULE_ID} from './rules.mjs';
 import {publicTargetName} from './native-context.mjs';
+import {canReadCard,canSeeToken} from './card-markup.mjs';
 import {originalFeatCardActor,claimFeatCard,selectedTargetList} from './selected-target-card.mjs';
 import {nativeRollEvent} from './manual-native-roll.mjs';
 import {attackNumberLabel,maneuverMaps,strikeChoiceField} from './strike-choice-fields.mjs';
@@ -56,8 +57,9 @@ function confirmedCheck(results,{game,actor,origin,target,marker}){
  return card;
 }
 
+const numberedTarget=index=>`第 ${index+1} 个目标`;
 function progressText(receipt,names){
- names??=Array.from({length:receipt.total},(_,index)=>`第 ${index+1} 个目标`);
+ names??=Array.from({length:receipt.total},(_,index)=>numberedTarget(index));
  const count=receipt.completed,next=names[count];
  const lines=[`${attackNumberLabel}：${maneuverMaps[receipt.map].label}。已收到 ${count}/${names.length} 张推撞卡。`];
  if(count)lines.push('已掷：'+names.slice(0,count).join('、')+'。');
@@ -73,6 +75,10 @@ function progressText(receipt,names){
 
 export function registerClearTheWay({game,Hooks,canvas=globalThis.canvas,chooseSetup=chooseShoveSetup,locks=globalThis.navigator?.locks,onError=reportError}){
  const busy=new Set(),namesByCard=new WeakMap();
+ function targetLabel(token,index){
+  const name=canSeeToken(token,game.user)?publicTargetName(token,{game}):'目标';
+  return name==='目标'?numberedTarget(index):name;
+ }
  async function run(message,actor){
   if(started(message))return;
   const targets=Array.from(game.user.targets,t=>t.document);
@@ -80,14 +86,14 @@ export function registerClearTheWay({game,Hooks,canvas=globalThis.canvas,chooseS
   checkTargets(context);
   const shove=game.pf2e?.actions?.get('shove')?.toActionVariant?.({cost:'free'});
   if(typeof shove?.use!=='function')throw new UserFacingError('推撞动作不可用，请逐个目标手动掷运动对抗强韧 DC。');
-  const names=targets.map(t=>publicTargetName(t,{game})),setup=await chooseSetup({names}),map=setup?.map;
+  const names=targets.map(targetLabel),setup=await chooseSetup({names}),map=setup?.map;
   if(![0,1,2].includes(map)||started(message))return;
   checkTargets(context);
   if(game.user.targets.size!==targets.length||targets.some(t=>!game.user.targets.has(t.object)))throw new UserFacingError('确认期间选敌已改变，请重新确认目标。');
   const runId=foundry.utils.randomID(),marker=`${MODULE_ID}:clear-the-way:${message.id}:${runId}`;
   const receipt={runId,map,total:targets.length,completed:0,state:'rolling'};
   await claimFeatCard(game,message,'clearTheWay',runId,manualClaim);
-  namesByCard.set(message,{runId,names});
+  namesByCard.set(message,{runId,labels:targets.map((t,i)=>({id:t.id,actor:t.actor.uuid,name:names[i]}))});
   await message.update({[flag]:receipt});
   function assertRun(){if(progress(message)?.runId!==runId||game.messages.get(message.id)!==message)throw new UserFacingError('这张卡或本次推撞记录已改变，请先看已掷的推撞卡。');}
   async function save(state){assertRun();receipt.state=state;await message.update({[flag]:{...receipt}});}
@@ -113,6 +119,7 @@ export function registerClearTheWay({game,Hooks,canvas=globalThis.canvas,chooseS
  }
 
  const hook=Hooks.on('renderChatMessageHTML',(message,html)=>{
+  if(!canReadCard(message,game.user))return;
   const actor=originalActor(game,message,true);
   if(!actor)return;
   const root=html?.[0]??html,content=root?.querySelector('.message-content');
@@ -122,7 +129,12 @@ export function registerClearTheWay({game,Hooks,canvas=globalThis.canvas,chooseS
   control.dataset.tpaClearTheWay='';
   if(receipt){
    const local=namesByCard.get(message);
-   control.textContent=progressText(receipt,local?.runId===receipt.runId?local.names:undefined);
+   // A redraw must not expose a newly hidden target or a replacement token.
+   const names=local&&local.runId===receipt.runId?local.labels.map(({id,actor,name},index)=>{
+    const token=game.scenes.get(message.speaker.scene)?.tokens.get(id);
+    return token?.actor?.uuid===actor&&targetLabel(token,index)===name?name:numberedTarget(index);
+   }):undefined;
+   control.textContent=progressText(receipt,names);
   }else if(requests.length)control.textContent=requests.length>1||requests.includes('review')?manualClaim:'已收到推撞请求，请等掷骰窗口结算。若已中断，请先看已掷的推撞卡，再手动完成余下推撞。';
   else {
    control.type='button';control.textContent='猪突猛进 · 推撞选定目标';

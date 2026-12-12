@@ -407,22 +407,33 @@ Hooks.once('ready',async()=>{
  if(pilgrim.enabled){pilgrim.register({Hooks,socket});game.modules.get(MODULE_ID).api.pilgrim=pilgrim;}
  await maintenance().catch(report);
 });
-// 第三方维护 shows only while the character has something to fix. An AppV1 sheet
-// builds its header once per opening, so a fix shows there after reopening.
-Hooks.on('getHeaderControlsApplicationV2',(app,controls)=>{
- const actor=app.actor??app.document,api=game.modules.get(MODULE_ID)?.api;
- if(!api||!game.user.isGM||actor?.documentName!=='Actor'||actor.type!=='character')return;
- if(api.exploration?.open)controls.push({action:'explorationRecovery',label:'快速休息',icon:'fa-solid fa-clock',onClick:()=>api.exploration.open()});
- if(hasMaintenanceGap(actor,api))controls.push({action:'thirdPartyAutomation',label:'第三方维护',icon:'fa-solid fa-wand-magic-sparkles',onClick:()=>api.open(actor)});
-});
-Hooks.on('getActorSheetHeaderButtons',(app,buttons)=>{
- if(!game.user.isGM||app.actor?.type!=='character')return;
+// AppV1 keeps its header when combat ends or the active party changes.
+// Evaluate those conditions again when the button is clicked.
+function sheetControl(actor){
+ if(!game.user.isGM||actor?.documentName!=='Actor')return;
  const api=game.modules.get(MODULE_ID)?.api;
  if(!api)return;
- buttons.unshift(
-  ...api.exploration?.open?[{label:'快速休息',class:'exploration-recovery',icon:'fa-solid fa-clock',onclick:()=>api.exploration.open()}]:[],
-  ...hasMaintenanceGap(app.actor,api)?[{label:'第三方维护',class:'third-party-automation',icon:'fa-solid fa-wand-magic-sparkles',onclick:()=>api.open(app.actor)}]:[]
- );
+ if(actor.type==='party'&&actor===game.actors.party&&api.exploration?.open){
+  return {label:'快速休息',icon:'fa-solid fa-clock',action:'explorationRecovery',class:'exploration-recovery',onClick:()=>{
+   if(!game.user.isGM)return;
+   if(actor!==game.actors.party)return ui.notifications.warn('当前队伍已切换，请从新的队伍卡打开快速休息。');
+   if(game.combat?.started)return ui.notifications.warn('请等遭遇结束后再快速休息。');
+   return api.exploration.open();
+  }};
+ }
+ if(actor.type==='character'&&hasMaintenanceGap(actor,api)){
+  return {label:'第三方维护',icon:'fa-solid fa-wand-magic-sparkles',action:'thirdPartyAutomation',class:'third-party-automation',onClick:()=>api.open(actor)};
+ }
+}
+Hooks.on('getHeaderControlsApplicationV2',(app,controls)=>{
+ const control=sheetControl(app.actor??app.document);
+ if(!control)return;
+ const {label,icon,action,onClick}=control;
+ controls.push({label,icon,action,onClick});
+});
+Hooks.on('getActorSheetHeaderButtons',(app,buttons)=>{
+ const control=sheetControl(app.actor);
+ if(control)buttons.unshift({label:control.label,icon:control.icon,class:control.class,onclick:control.onClick});
 });
 Hooks.on('pf2e.restForTheNight',actor=>(localAutomation?localAutomation.onLocalFullRest(actor):onFullRest(actor,request)).catch(report));
 Hooks.on('updateCombat',(combat,changes={})=>{if('round'in changes||'turn'in changes)expireCycles(combat).catch(e=>console.error(MODULE_ID,e));});

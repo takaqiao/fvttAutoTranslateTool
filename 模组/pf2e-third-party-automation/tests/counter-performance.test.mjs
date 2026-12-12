@@ -54,6 +54,92 @@ test('one save card skips the card chooser and the form names the trigger, not a
  assert.equal(form.performances.length,9);assert.equal(f.casts.length,1);
 });
 
+test('save titles omit unseen speakers for players without removing eligible saves',async()=>{
+ for(const isGM of [false,true]){
+  const f=fixture({setup:null});
+  if(isGM)f.game.user=f.gm;
+  f.game.pf2e={settings:{tokens:{nameVisibility:true}}};
+  const visible={name:'TEST-ENEMY',playersCanSeeName:true,hidden:false,object:{isVisible:true}};
+  const speaker={actor:'enemy',token:'enemy',alias:'GM'};
+  const cases=[
+   ['hidden',{...visible,hidden:true},isGM],
+   ['unseen',{...visible,object:{isVisible:false}},isGM],
+   ['offScene',{...visible,object:null},isGM],
+   ['missing',null,false],
+   ['anonymous',{...visible,playersCanSeeName:false},isGM],
+   ['visible',visible,true],
+  ];
+  f.game.messages.clear();
+  for(const [id,token]of cases)f.game.messages.set(id,{...f.source,id,speaker,token,alias:'GM'});
+  await f.cast();
+  const {sources}=f.setups[0];assert.equal(sources.length,cases.length);
+  for(const [id,,showName]of cases){
+   const entry=sources.find(row=>row.key===id+':null');
+   assert.equal(entry.trigger.includes('TEST-ENEMY'),showName,id);
+   assert.doesNotMatch(entry.trigger,/GM/);
+   assert.deepEqual(entry.targets.map(row=>row.uuid),BOTH);
+  }
+  assert.equal(f.casts.length,0);
+ }
+});
+
+test('only GM sees an actor-only alias while a user alias remains public',async()=>{
+ for(const isGM of [false,true]){
+  const f=fixture({setup:null});
+  if(isGM)f.game.user=f.gm;
+  Object.assign(f.source,{speaker:{actor:'enemy',alias:'Old name'},alias:'Old name'});
+  f.game.messages.set('user',{...f.source,id:'user',speaker:{alias:'Player'},alias:'Player'});
+  await f.cast();
+  const {sources}=f.setups[0];
+  assert.equal(sources.find(row=>row.key==='source:null').trigger.includes('Old name'),isGM);
+  assert.match(sources.find(row=>row.key==='user:null').trigger,/Player/);
+ }
+});
+
+function renderSetup(t,...targets){
+ const previous=globalThis.foundry;t.after(()=>{globalThis.foundry=previous;});
+ globalThis.foundry={applications:{api:{DialogV2:{wait:options=>options}}}};
+ const sources=targets.map((rows,index)=>({key:String(index),targets:rows,performances:[{value:'singing',label:'歌唱'}]}));
+ const dialog=module.showCounterPerformanceSetup({sources});
+ const onChange=function(event,fn){assert.equal(event,'change');this.change=fn;};
+ const source=sources.length>1?{addEventListener:onChange}:null;
+ const controls={
+  addEventListener:onChange,
+  set innerHTML(html){
+   this.rows=[...html.matchAll(/<input [^>]*name="target" value="([^"]+)"( checked)?>/g)].map(([,value,checked])=>({name:'target',value,checked:!!checked}));
+  },
+  querySelector:()=>controls.rows.find(row=>row.checked),
+ };
+ controls.innerHTML=dialog.content;
+ const [cast,manual,cancel]=dialog.buttons.map(button=>({disabled:false,...button}));
+ const fields={'[name=source]':source,'[data-counter-options]':controls,'button[data-action="cast"]':cast};
+ dialog.render(null,{element:{querySelector:key=>fields[key]}});
+ return {cast,manual,cancel,source,controls,toggle(index){
+  const target=controls.rows[index];target.checked=!target.checked;controls.change({target});
+ }};
+}
+
+test('a single save card enables the reaction only while a target is checked',t=>{
+ const {cast,manual,cancel,toggle}=renderSetup(t,BOTH.map(uuid=>({uuid,checked:false})));
+ assert.equal(cast.disabled,true);
+ toggle(0);assert.equal(cast.disabled,false);
+ toggle(1);toggle(0);assert.equal(cast.disabled,false);
+ toggle(1);assert.equal(cast.disabled,true);
+ assert.ok(!manual.disabled&&!cancel.disabled);
+ assert.equal(manual.callback(),'manual');assert.equal(cancel.callback(),false);
+});
+
+test('switching save cards checks the visible targets and keeps previous choices',t=>{
+ const {cast,source,controls,toggle}=renderSetup(t,[{uuid:BOTH[0],checked:true}],[{uuid:BOTH[1],checked:false}]);
+ assert.equal(cast.disabled,false);
+ source.value='1';source.change();assert.equal(cast.disabled,true);
+ toggle(0);assert.equal(cast.disabled,false);
+ source.value='0';source.change();toggle(0);assert.equal(cast.disabled,true);
+ source.value='1';source.change();assert.equal(cast.disabled,false);
+ assert.deepEqual(controls.rows.map(row=>row.value),[BOTH[1]]);
+ source.value='0';source.change();assert.equal(cast.disabled,true);
+});
+
 test('an auditory trigger lists only auditory performances and refuses a visual one',async()=>{
  const f=fixture({itemTraits:['auditory','mental'],setup:{performance:'dance',targets:BOTH}});
  await assert.rejects(f.cast(),/不符/);

@@ -72,7 +72,7 @@ test('an interrupted focus-only batch puts each outcome and the clock on the fir
  assert.equal(first.match(/A/g)?.length,1);assert.equal(first.match(/B/g)?.length,1);
  assert.match(first,/B[^<]*聚能[^<]*0 → 1[^<]*已恢复/);
  assert.match(first,/A[^<]*聚能 0 \/ 1[^<]*没确认是否写入（请求 1）/);
- assert.match(first,/角色表[^<]*快速休息/);
+ assert.match(first,/队伍[^<]*快速休息/);
  assert.doesNotMatch(first,/治疗免疫|当前聚能|未得到确认/);
  assert.match(result.summaryHTML,/<details><summary>写入与读回[^]*未得到确认[^]*当前聚能/);
  assert.deepEqual(f.calls.map(([kind])=>kind),['batch']);

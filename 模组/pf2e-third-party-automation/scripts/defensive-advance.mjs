@@ -1,5 +1,6 @@
 import {MODULE_ID} from './rules.mjs';
 import {SerialActions} from './runtime.mjs';
+import {canReadCard,canSeeToken} from './card-markup.mjs';
 import {getSourceId,isActiveGM,publicTargetName} from './native-context.mjs';
 import {isActualUseMessage,reportError} from './usage-events.mjs';
 import {DEFENSIVE_ADVANCE_SOURCE,RAISED_SHIELD_SOURCE} from './defensive-advance-compat.mjs';
@@ -15,11 +16,13 @@ const nonce=()=>globalThis.foundry?.utils?.randomID?.(16)??globalThis.crypto.ran
 const shieldReady=a=>{const s=a.attributes?.shield;return !!(s?.itemId&&s.raised&&!s.broken&&!s.destroyed)};
 const isAdvance=item=>item?.type==='feat'&&getSourceId(item)===DEFENSIVE_ADVANCE_SOURCE;
 const afterMovement='移动结束后，用 T 选中一个触及内的敌人，再从本卡使用内含打击。';
+const actionCost='已用的 2 个动作和本回合的华丽次数不退。';
+const cancelledStrike='已取消这次打击。'+actionCost;
 
 export async function showDefensiveAdvanceSetup({target,weapons}){
  const result=await globalThis.foundry.applications.api.DialogV2.wait({
-  classes:['tpa-native-choice'],position:{width:460},window:{title:`列盾突进 · ${target}`},
-  content:strikeChoiceField('weapon','近战打击',weapons)+`<p>确认目标在所选武器的触及内，再选这是${attackNumberLabel}。</p>`,
+  classes:['tpa-native-choice','tpa-advance-setup'],position:{width:540},window:{title:`列盾突进 · ${target}`},
+  content:strikeChoiceField('weapon','近战打击',weapons)+`<p>确认目标在武器触及内，选择${attackNumberLabel}。</p><p>关闭窗口也会略过打击。${actionCost}</p>`,
   render:(_event,dialog)=>followWeaponMaps(dialog.element,weapons),
   buttons:[...(weapons[0]?.maps??attackMaps).map(({value,label})=>({action:`map-${value}`,label,callback:(_event,button)=>({weaponKey:button.form.elements.namedItem('weapon').value,map:Number(value)})})),
    {action:'skip',label:'略过打击',type:'button',callback:()=>false}],rejectClose:false,
@@ -93,7 +96,9 @@ export function createDefensiveAdvance({game,fromUuid=globalThis.fromUuid,showSe
  function selected(ctx){const {target,options}=targetContext(ctx),r=own(ctx.message),option=options.find(o=>o.key===r.weaponKey);if(!shieldReady(ctx.actor)||game.modules?.get('pf2e-auto-action-tracker')?.active||!option||!Number.isInteger(r.map)||r.map<0||r.map>2||typeof option.strike.variants?.[r.map]?.roll!=='function')throw new UserFacingError('举盾状态、所选近战打击、卡上的目标或MAP已改变。');return {target,option};}
  async function ownerSetup(payload,sender){
   const ctx=await ownerContext(payload,sender,'ready-to-strike'),{target,options}=targetContext(ctx);
-  return showSetup({target:publicTargetName(target,{game,user:ctx.user}),weapons:options.map(o=>({value:o.key,label:o.strike.label??o.strike.item.name,maps:strikeAttackMaps(o.strike)}))});
+  const visible=canReadCard(ctx.message,ctx.user)&&canSeeToken(target,ctx.user)&&(ctx.user.isGM||target.name);
+  const name=visible?publicTargetName(target,{game,user:ctx.user}):'目标';
+  return showSetup({target:name,weapons:options.map(o=>({value:o.key,label:o.strike.label??o.strike.item.name,maps:strikeAttackMaps(o.strike)}))});
  }
  async function ownerStrike(payload,sender){
   const ctx=await ownerContext(payload,sender,'striking'),r=own(ctx.message);
@@ -166,13 +171,13 @@ export function createDefensiveAdvance({game,fromUuid=globalThis.fromUuid,showSe
    const {message}=ctx;
    if(!await waitForShield(ctx))return offerStrikeAfterMovement(ctx);
    const choice=await callOwner(ctx,'setup',ownerSetup);validate(ctx);
-   if(choice===null){await save(message,{status:'cancelled',result:'已略过本次活动的内含打击。'});return {status:'cancelled',result:own(message).result};}
+   if(choice===null){await save(message,{status:'cancelled',result:cancelledStrike});return {status:'cancelled',result:own(message).result};}
    const {options}=targetContext(ctx);
    if(!options.some(o=>o.key===choice?.weaponKey)||![0,1,2].includes(choice.map))throw new UserFacingError('所选近战打击或 MAP 已改变。');
    if(!shieldReady(ctx.actor))return offerStrikeAfterMovement(ctx);
    await save(message,{status:'striking',weaponKey:choice.weaponKey,map:choice.map});selected(ctx);
    const checkId=await callOwner(ctx,'strike',ownerStrike);validate(ctx);
-   if(checkId===null){await save(message,{status:'cancelled',result:'已取消打击，已完成的动作不回退。'});return {status:'cancelled',result:own(message).result};}
+   if(checkId===null){await save(message,{status:'cancelled',result:cancelledStrike});return {status:'cancelled',result:own(message).result};}
    const selection=selected(ctx);defensiveAdvanceStrikeProof(game.messages.get(checkId),{...ctx,...selection,game,receipt:own(message)});
    await save(message,{status:'done',checkId,result:'列盾突进后续已完成：举盾与一次内含的近战打击；移动由玩家在地图上完成。'});return own(message).result;
  }
@@ -181,7 +186,7 @@ export function createDefensiveAdvance({game,fromUuid=globalThis.fromUuid,showSe
   await queue.run(ctx.actor.uuid,async()=>{
    gm();validate(ctx);const r=own(message),uses=ctx.actor.flags?.[MODULE_ID]?.defensiveAdvanceUses??[];
    if(r?.status!=='awaiting-target'||r.nonce!==claim||!uses.some(u=>u.messageId===message.id&&u.nonce===claim)||r.turn===null&&uses.at(-1)?.nonce!==claim)throw new UserFacingError('这张列盾突进卡已过期或正在结算。');
-   if(skip){await save(message,{status:'cancelled',result:'已略过本次活动的内含打击。'});return;}
+   if(skip){await save(message,{status:'cancelled',result:cancelledStrike});return;}
    const target=await resolveTarget(ctx,[targetUuid]);gm();validate(ctx);
    if(!target)throw new UserFacingError('请用 T 选中一个可用的敌方目标，并准备近战武器。');
    await save(message,{status:'ready-to-strike',targetId:target.id,targetUuid:target.uuid,targetActorUuid:target.actor.uuid});
@@ -191,7 +196,7 @@ export function createDefensiveAdvance({game,fromUuid=globalThis.fromUuid,showSe
  function renderCard(message,html){
   const r=own(message),root=html?.[0]??html;
   root?.querySelector?.('.tpa-defensive-advance')?.remove();
-  if(r?.status!=='awaiting-target'||message.flags?.[MODULE_ID]?.usage?.status==='pending'||r.userId!==game.user?.id||message.isContentVisible===false)return;
+  if(r?.status!=='awaiting-target'||message.flags?.[MODULE_ID]?.usage?.status==='pending'||r.userId!==game.user?.id||!canReadCard(message,game.user))return;
   const doc=root?.ownerDocument,container=root?.querySelector?.('.message-content')??root;
   if(!doc||!container?.append)return;
   const controls=doc.createElement('div');controls.className='tpa-defensive-advance';

@@ -340,7 +340,7 @@ function maintenanceHelp(game,api,hasCycle){
   notes.push(capabilities.dailies?'持有相应专长的角色可在 Dailies 的「每日准备」选择魔法物品传奇或能量调谐。':'每日准备接口不可用时，GM 可用本页的对应专长按钮选择魔法物品传奇或能量调谐。奥术演化请在角色卡手动准备。');
  }
  if(typeof api.exploration?.open==='function'){
-  notes.push('GM 在遭遇外从角色卡顶部的「快速休息」打开。勾选成员后按当前 HP 与聚能恢复至可恢复上限，世界时间按实际用时推进一次。');
+  notes.push('遭遇外，GM 在当前队伍卡顶部点「快速休息」。默认按当前 HP 与聚能恢复至可恢复上限，世界时间按实际用时推进一次。');
  }
  notes.push(local?'在「配置设置」的「第三方世界设置维护」查看已有备份，主 GM 可恢复旧值。':'在「配置设置」的「第三方世界设置维护」查看本世界的规则改动和备份，由主 GM 采纳或恢复。');
  return `<details><summary>当前可用接口与手动结算</summary><ul>${notes.map(note=>`<li>${esc(note)}</li>`).join('')}</ul></details>`;

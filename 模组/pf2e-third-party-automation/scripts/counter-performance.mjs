@@ -1,6 +1,7 @@
 import {MODULE_ID as ID} from './rules.mjs';
 import {getSourceId,isActiveGM,publicTargetName} from './native-context.mjs';
 import {SerialActions} from './runtime.mjs';
+import {canSeeToken} from './card-markup.mjs';
 import {BOB2_AUTOMATION_WORLDS} from './world-gates.mjs';
 import {UserFacingError} from './errors.mjs';
 import {reportError} from './usage-events.mjs';
@@ -53,20 +54,27 @@ export function showCounterPerformanceSetup({sources,performance}){
   const rows=source.targets.map(row=>`<label style="display:block;margin:2px 0"><input type="checkbox" name="target" value="${escape(row.uuid)}"${(targetChoices.get(row.uuid)??row.checked)?' checked':''}> ${escape(row.label)}</label>`).join('');
   return `<label>表演方式<select name="performance">${options}</select></label>
 <p>${escape(source.hint)}</p>
-<fieldset><legend>谁用表演结果</legend><p>你自己和 60 尺内的盟友可以选用较好的结果。</p>${rows}</fieldset>`;
+<fieldset><legend>谁用表演结果（至少勾选一人）</legend><p>你自己和 60 尺内的盟友可以选用较好的结果。</p>${rows}</fieldset>`;
  }
  return globalThis.foundry.applications.api.DialogV2.wait({
   classes:['tpa-native-choice','tpa-counter-performance-setup'],position:{width:520},window:{title:'反制表演'},
   content:sourceField+`<div data-counter-options>${fields(first)}</div>`,
   render:(_event,dialog)=>{
    const element=dialog.element,source=element.querySelector('[name=source]');
-   if(!source)return;
-   const controls=element.querySelector('[data-counter-options]');
+   const controls=element.querySelector('[data-counter-options]'),cast=element.querySelector('button[data-action="cast"]');
+   const updateCast=()=>{cast.disabled=!controls.querySelector('input[name="target"]:checked');};
+   updateCast();
    controls.addEventListener('change',({target})=>{
     if(target.name==='performance')performance=target.value;
-    if(target.name==='target')targetChoices.set(target.value,target.checked);
+    if(target.name==='target'){
+     targetChoices.set(target.value,target.checked);
+     updateCast();
+    }
    });
-   source.addEventListener('change',()=>{controls.innerHTML=fields(sources.find(entry=>entry.key===source.value));});
+   source?.addEventListener('change',()=>{
+    controls.innerHTML=fields(sources.find(entry=>entry.key===source.value));
+    updateCast();
+   });
   },
   buttons:[
    {action:'cast',label:'使用反应',default:true,callback:(_event,button)=>{
@@ -201,8 +209,11 @@ export function createCounterPerformance({game,fromUuid=globalThis.fromUuid,nati
   const traits=new Set([...(Array.isArray(h.traits)?h.traits:[]),...(Array.isArray(item?.system?.traits?.value)?item.system.traits.value:[])]);
   const tokens=[];
   for(const uuid of candidate.targets){const token=await lookup(uuid);if(token?.actor&&visibleTarget(token))tokens.push(token);}
-  const speakerToken=message.speaker?.token?message.token??null:null;
-  const speaker=message.speaker?.token?(speakerToken?publicTargetName(speakerToken,{game}):null):message.alias;
+  let speaker;
+  if(message.speaker?.token){
+   const token=message.token;
+   if(canSeeToken(token,game.user))speaker=publicTargetName(token,{game});
+  }else if(game.user.isGM||!message.speaker?.actor)speaker=message.alias;
   const names=tokens.map(token=>publicTargetName(token,{game}));
   const who=names.length>4?`${names.slice(0,4).join('、')} 等 ${names.length} 人`:names.join('、');
   const sense=[traits.has('auditory')&&'听觉',traits.has('visual')&&'视觉'].filter(Boolean).join('、');

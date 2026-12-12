@@ -17,12 +17,10 @@ function dialogContent(actors,calendar) {
  return `<fieldset class="quick-recovery-roster"><legend>参与休息的成员</legend>
   ${actors.length?actors.map(memberRow).join(''):'<p>当前名单没有可参与休息的角色。</p>'}
  </fieldset>
- <p>默认休息至 HP 与聚能达到可恢复上限。</p>
- <details><summary>设置时间上限</summary>
-  <label class="quick-recovery-budget">分钟
-   <input type="number" name="minutes" min="0" max="1440" step="1" placeholder="不限">
-  </label>
- </details>
+ <label class="quick-recovery-budget">时间上限
+  <input type="number" name="minutes" min="0" max="1440" step="1" placeholder="不限"> 分钟
+ </label>
+ <p>HP 和聚能达到可恢复上限即结束。世界时间按实际用时推进。</p>
  ${calendar?.available()?`<div class="quick-recovery-clock" ${clockMessage?'':'hidden'}>
   <span role="status">${escapeHTML(clockMessage)}</span>
   <button type="button" data-quick-rest-pause ${calendar.canStop()?'':'hidden'}>暂停实时计时</button>
@@ -49,9 +47,19 @@ export function createQuickRecoveryPanel({game,quick,calendar,onError=console.er
  async function show(actorUUIDs) {
   const user=game.user;
   const isGM=()=>user===game.user&&user?.isGM;
+  const defaultParty=actorUUIDs===undefined?game.actors?.party:null;
+  const checkRoster=selected=>{
+   if(!defaultParty)return;
+   if(game.actors?.party!==defaultParty)throw new UserFacingError('当前队伍已切换，请从新的队伍卡重新打开快速休息。');
+   if(selected){
+    const members=new Set(defaultParty.members.map(actor=>actor.uuid));
+    if(selected.some(uuid=>!members.has(uuid)))throw new UserFacingError('有勾选的成员已离队，请重新打开快速休息，核对名单。');
+   }
+  };
   if(!isGM())throw new UserFacingError('请由 GM 打开快速休息。');
   const {actors}=await quick.describe(actorUUIDs,{resourcesOnly:true});
   if(!isGM())throw new UserFacingError('请由 GM 打开快速休息。');
+  checkRoster();
 
   let settlement;
   const buttons=[
@@ -62,7 +70,11 @@ export function createQuickRecoveryPanel({game,quick,calendar,onError=console.er
      if(selectionError(request)||calendar?.status())return false;
      button.disabled=true;
      button.textContent='正在结算…';
-     settlement=isGM()?quick.submit(request):Promise.reject(new UserFacingError('请由 GM 结算快速休息。'));
+     settlement=(async()=>{
+      if(!isGM())throw new UserFacingError('请由 GM 结算快速休息。');
+      checkRoster(request.actorUUIDs);
+      return quick.submit(request);
+     })();
      // DialogV2 closes after the callback resolves. Report any error through open().
      return settlement.catch(()=>false);
     }},

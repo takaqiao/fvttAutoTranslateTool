@@ -1,5 +1,9 @@
 const escapeHTML=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
+// For local rendering only. An executing GM's canvas cannot establish what a remote player sees.
+export const canReadCard=(message,user)=>!!message&&message.visible!==false&&message.isContentVisible!==false&&(!message.blind||user?.isGM===true);
+export const canSeeToken=(token,user)=>!!token&&(user?.isGM===true||!token.hidden&&token.object?.isVisible===true);
+
 // Many results open with their own status word ('已取消，…'): show that word once, in place.
 function statusLine({label,text}){
  const value=String(text??'');

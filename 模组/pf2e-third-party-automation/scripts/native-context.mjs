@@ -128,7 +128,7 @@ export async function showNativeChoice({title,prompt,choices,mode,cancel='cancel
  });
  else{
   const rows=list.map((option,index)=>`<label><input type="radio" name="choice" value="${index}"><span>${escape(option.label)}</span></label>`);
-  const legend=recipients?'选择另一名法术范围内的自愿活体。':question;
+  const legend=recipients?'请选择法术范围内另一名自愿的活物。满血也会用掉本次机会。':question;
   result=await Dialog.wait({...dialog,classes:['tpa-native-choice','tpa-choice-list'],
    content:`<fieldset>${legend&&`<legend>${legend}</legend>`}<div class="tpa-choice-options">${rows.join('')}</div></fieldset>`,
    render:(_event,app)=>{

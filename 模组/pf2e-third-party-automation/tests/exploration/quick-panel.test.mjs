@@ -70,7 +70,9 @@ test('one open shows the party and settles selected members until full by defaul
   assert.deepEqual(options.buttons.map(b=>b.action),['settle','cancel']);
   assert.match(options.content,/医师 &lt;甲&gt;/);
   assert.match(options.content,/HP 19\/21 · 可恢复至 19 · 聚能 1\/2/);
-  assert.match(options.content,/<details>\s*<summary>[^<]*时间上限/);
+  assert.match(options.content,/时间上限[\s\S]*name="minutes"[^>]*placeholder="不限"/);
+  assert.doesNotMatch(options.content,/<details>/);
+  assert.match(options.content,/实际用时/);
   assert.doesNotMatch(options.content,/value="120"|required|治疗与计时规则|旧记录|收据/);
   selected.delete(patient.actorUUID);input();
   assert.equal(button.disabled,false);
@@ -104,6 +106,44 @@ test('cancel and native window dismissal leave the party untouched',async t=>{
  });
  await f.panel.open();action=null;await f.panel.open();
  assert.deepEqual(f.writes,[]);assert.deepEqual(f.errors,[]);
+});
+
+test('a party change blocks a stale default roster but not an explicit member list',async t=>{
+ const f=fixture(t,()=>{
+  f.game.actors.party={id:'new'};
+  return 'settle';
+ });
+ f.game.actors={party:{id:'old'}};
+ await f.panel.open();
+ assert.equal(f.writes.length,0);
+ assert.equal(f.errors.length,1);
+ assert.match(f.errors[0].message,/队伍已切换/);
+ await f.panel.open([healer.actorUUID,patient.actorUUID]);
+ assert.equal(f.writes.length,1);
+ assert.equal(f.errors.length,1);
+});
+
+test('a selected member removed from the same party cannot be settled from its old window',async t=>{
+ const f=fixture(t,()=>{
+  f.game.actors.party.members.pop();
+  return 'settle';
+ });
+ f.game.actors={party:{members:[{uuid:healer.actorUUID},{uuid:patient.actorUUID}]}};
+ await f.panel.open();
+ assert.equal(f.writes.length,0);
+ assert.match(f.errors[0].message,/已离队/);
+});
+
+test('a change to unselected party members does not interrupt a valid rest',async t=>{
+ const f=fixture(t,({selected})=>{
+  selected.delete(patient.actorUUID);
+  f.game.actors.party.members.pop();
+  return 'settle';
+ });
+ f.game.actors={party:{members:[{uuid:healer.actorUUID},{uuid:patient.actorUUID}]}};
+ await f.panel.open();
+ assert.deepEqual(f.writes,[{actorUUIDs:[healer.actorUUID],minutes:undefined}]);
+ assert.deepEqual(f.errors,[]);
 });
 
 test('settlement stays on the button until the write returns, including a second submission or dismissal',async t=>{
