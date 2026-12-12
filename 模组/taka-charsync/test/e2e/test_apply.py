@@ -37,7 +37,7 @@ NEW_CARD_NAME = 'E2E 新卡'
 OTHER_CARD_NAME = 'E2E 没提交的卡'
 INVALID_ITEM = 'E2E 非法专长'
 NEW_FAMILIAR_NAME = 'E2E 新魔宠'
-# 登录时那次检查做完后，弹框还要再读一次 meta、渲染出来
+# 登录检查后等弹框渲染，涉及替换旧卡时还会重读一次 meta
 DIALOG_GRACE_MS = 3_000
 # 用例 5、10、15 故意使套用失败，模组照常记错误；对应测试同时核对失败原因和卡状态。
 EXPECTED_ERRORS = ('整卡导入被 Foundry 丢弃', '的副本缺失、已撤回或版本不符')
@@ -695,7 +695,7 @@ class ApplyTest(PageLogOnFailure, unittest.TestCase):
         self.assertIn({'actorId': card, 'reason': 'stale', 'copy': copy}, result['pending'])
 
         self.open_panel()
-        self.assertIn('谱系已失效', self.gm.evaluate(ROW_TEXT, card))
+        self.assertIn('旧副本不能套用', self.gm.evaluate(ROW_TEXT, card))
         self.assertEqual(self.gm.evaluate(ENTRY_BUTTONS, [card, 'stale']), ['忽略此副本'])
         self.assertNotIn('套用', self.gm.evaluate(ROW_BUTTONS, card))
         self.click_panel(f'[data-actor-id="{card}"] [data-reason="stale"] button:text-is("忽略此副本")')
@@ -750,7 +750,8 @@ class ApplyTest(PageLogOnFailure, unittest.TestCase):
 
             whispers = self.whisper_count(card)
             self.open_panel()
-            self.click_panel(f'[data-actor-id="{card}"] [data-reason="force"] button:text-is("套用")')
+            self.click_panel(f'[data-actor-id="{card}"] [data-reason="force"] button:text-is("整卡覆盖")')
+            self.confirm_action('整卡覆盖', before['name'], '血量', '物品', '金币', '经验')
             self.wait_whispers(card, whispers + 1)
         finally:
             p1_main.context.close()

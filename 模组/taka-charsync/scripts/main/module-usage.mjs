@@ -49,7 +49,7 @@ export function moduleUsageHTML(usage) {
     });
     const content = `<p>${note}</p><ul>${lines.join('')}</ul>`;
     parts.push(kind === 'reference' ? `<div><strong>${title}</strong>${content}</div>`
-      : `<details><summary>${title}</summary>${content}</details>`);
+      : `<details><summary data-review-key="usage:${kind}">${title}</summary>${content}</details>`);
   }
   return parts.length ? `<div class="taka-charsync-module-usage">${parts.join('')}</div>` : '';
 }

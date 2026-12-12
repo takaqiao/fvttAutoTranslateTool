@@ -45,7 +45,7 @@ const versionInfo = new Map();
 const workingTypes = new Map();
 let lastResult = null;
 
-/** 本客户端最近一次检查的结果（`runApplyCheck` 的返回值加 `trigger`、`at`）；还没检查过、或不是 activeGM 时为 null。 */
+/** 本客户端最近一次检查的结果，另附触发来源、时间和检查过的主卡 ID。 */
 export const lastCheck = () => lastResult;
 
 async function loadMeta() {
@@ -263,8 +263,8 @@ async function checkCampaign(trigger) {
     return result;
   }
   const meta = await getMeta();
+  const cards = meta ? campaignCards(meta) : [];
   if (meta) {
-    const cards = campaignCards(meta);
     if (!syncAllowed(meta, game.world.id)) {
       for (const {actor} of cards) result.pending.push({actorId: actor.id, reason: 'paused', copy: null});
     } else {
@@ -283,7 +283,8 @@ async function checkCampaign(trigger) {
       await addNewCards(meta, result);
     }
   }
-  lastResult = {...result, trigger, at: Date.now()};
+  // 面板会重新读取映射，刚出现的卡和没读到 meta 的那轮都不能显示为已检查。
+  lastResult = {...result, trigger, at: Date.now(), checkedActorIds: cards.map(({actor}) => actor.id)};
   return result;
 }
 

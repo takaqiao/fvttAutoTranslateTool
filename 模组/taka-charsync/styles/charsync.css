@@ -141,6 +141,22 @@
   display: none;
 }
 
+/* 登录时保留底部操作区，长名单只在弹框正文内滚动。 */
+.taka-charsync-review {
+  max-height: 55vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.taka-charsync-review ul {
+  margin: 0.25rem 0 0.625rem;
+  padding-left: 1.25rem;
+}
+
+.taka-charsync-review li + li {
+  margin-top: 0.25rem;
+}
+
 /* 主服 GM 的同步面板 */
 #taka-charsync-panel .window-content {
   overflow-y: auto;
@@ -150,6 +166,7 @@
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
+  overflow-wrap: anywhere;
   font-size: 0.8125rem;
   line-height: 1.4;
 }
@@ -210,6 +227,7 @@
 }
 
 .taka-charsync-item[data-reason="stale"],
+.taka-charsync-item[data-reason="force"],
 .taka-charsync-item[data-reason="error"],
 .taka-charsync-item[data-reason="conflict"] {
   border-left-color: #a8322d;

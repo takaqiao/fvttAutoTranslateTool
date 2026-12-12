@@ -159,7 +159,12 @@ class SyncBoundariesTest(PageLogOnFailure, unittest.TestCase):
             self.assertEqual(before, self.gm.evaluate(DOC, actor_id), '预览不能写卡')
         finally:
             dialog.get_by_role('button', name='关闭', exact=True).click()
-        row.get_by_role('button', name='套用', exact=True).click()
+        if copy['kind'] == 'force':
+            row.get_by_role('button', name='整卡覆盖', exact=True).click()
+            confirm = self.gm.locator('.application.dialog').last
+            confirm.get_by_role('button', name='覆盖主服卡', exact=True).click()
+        else:
+            row.get_by_role('button', name='套用', exact=True).click()
         self.gm.wait_for_function("""([id,copyId,rev]) => {
           const ref=game.actors.get(id)._source.flags['taka-charsync']?.applied?.ref;
           return ref?.copyId === copyId && ref.rev === rev;
