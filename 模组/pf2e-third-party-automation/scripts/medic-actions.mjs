@@ -219,32 +219,31 @@ export function createMedicActions({game,fromUuid=globalThis.fromUuid,choose,req
   if(!canReadCard(message,game.user))return;
   const glyph=el.querySelector('.action-glyph');if(glyph&&state.cost)glyph.textContent=state.cost===2?'D':'A';
   const original=game.user.id===state.userId;
-  if(state.branch!=='battle-medicine'||!['handoff','treatment','manual','uncertain'].includes(state.status)||(!game.user.isGM&&!original))return;
+  if(state.branch!=='battle-medicine'||!['handoff','uncertain'].includes(state.status)||(!game.user.isGM&&!original))return;
   const scene=game.scenes.get(message.speaker.scene),target=scene?.tokens.get(state.targetUuid?.split('.').at(-1));
-  const actor=scene?.tokens.get(message.speaker.token)?.actor;
-  const patient=target?.uuid===state.targetUuid&&target?.actor?.uuid===state.targetActorUuid?target?.actor:null;
+  const healer=scene?.tokens.get(message.speaker.token);
+  const actor=healer?.uuid===state.healerUuid&&healer?.actor?.uuid===state.actorUuid?healer.actor:null;
+  const patient=target?.uuid===state.targetUuid&&target?.actor?.uuid===state.targetActorUuid?target.actor:null;
   const visible=patient&&(canSeeToken(target,game.user)||patient.testUserPermission?.(game.user,'OWNER'));
   const name=visible?publicTargetName(target,{game}):'原患者';
   const workbench=game.modules.get('xdy-pf2e-workbench')?.active;
-  const lines=[{label:'战地医疗',text:`${name} · 已记录 1 动作与华丽。`}];
-  if(state.status==='handoff'){
-   const text=!workbench?'手动施治，按结果处理治疗和免疫。':original?'只控制施治者，选中原患者，在宏中选「战地医疗」。':'从本卡打开 Workbench，选择「战地医疗」。';
-   lines.push({label:original?'下一步':'下一步（原使用者）',text});
-  }else if(state.status==='treatment')lines.push({label:'正在请求 Workbench',text:'请勿重复施治。'});
-  else if(state.status==='manual')lines.push({label:'已交给 Workbench',text:'原使用者按结果卡应用治疗和免疫，GM 核对结算。'});
-  else lines.push({label:'结果未确认',text:'请 GM 先核对检定、治疗和免疫，避免重复施治。'});
-  const notes=[];
-  if(activeFeat(actor,'medic'))notes.push(`若患者已免疫，请 GM 确认医师入门的例外（${(actor.skills?.medicine?.rank??0)>=3?'每小时':'每日'}一次）。`);
-  if(visible&&(game.user.isGM||patient.testUserPermission?.(game.user,'OBSERVER'))&&(actor===patient||patient.isAllyOf?.(actor))&&(activeFeat(patient,'robust')||activeFeat(patient,'godless')))notes.push('患者对该治疗者的免疫为 1 小时。');
-  if(activeFeat(actor,'paragon')){
-   notes.push('成功后按原结果处理典范战地医疗。');
-   if(activeFeat(actor,'mortal'))notes.push('请 GM 确认人本主义疗法适用的状态。');
+  const lines=[];
+  if(state.status==='uncertain'){
+   lines.push({label:'战地医疗',text:'请 GM 核对检定、治疗和免疫，避免重复施治。'});
+  }else{
+   if(original)lines.push(workbench
+    ?{label:'患者',text:`${name}。选择「战地医疗」（Battle Medicine）。`}
+    :{label:'患者',text:`${name}。请手动使用「战地医疗」。`});
+   if(actor&&visible&&(game.user.isGM||patient.testUserPermission?.(game.user,'OBSERVER'))&&(actor===patient||patient.isAllyOf?.(actor))&&(activeFeat(patient,'robust')||activeFeat(patient,'godless'))){
+    lines.push({label:original?'免疫':name,text:'对该治疗者免疫 1 小时。'});
+   }
+   if(game.user.isGM&&actor&&activeFeat(actor,'paragon')&&activeFeat(actor,'mortal'))lines.push({label:'人本主义疗法',text:'请选择适用的状态。'});
   }
-  if(notes.length)lines.push({label:'专长',text:notes.join('')});
+  if(!lines.length)return;
   const doc=el.ownerDocument,section=doc.createElement('section');section.className='medic-activity';
   section.append(cardStatusElement(doc,lines));
   if(state.status==='handoff'&&original&&workbench){
-   section.append(cardButtons(doc,[{label:'打开 Workbench 战地医疗',owner:true,onClick:async(event,button)=>{
+   section.append(cardButtons(doc,[{label:'打开医疗窗口',title:'只控制施治者，选中原患者。',owner:true,onClick:async(event,button)=>{
     event.preventDefault();event.stopPropagation();
     button.disabled=true;
     try{

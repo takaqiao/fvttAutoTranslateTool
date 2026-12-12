@@ -153,7 +153,7 @@ export function createDefensiveAdvance({game,fromUuid=globalThis.fromUuid,showSe
   try{
    await queue.run(actor.uuid,()=>raiseNativeShield(ctx));
    if(game.modules?.get('pf2e-auto-action-tracker')?.active){
-    const result='双动作华丽活动已记录。请确认举盾效果，移动结束后可进行近战打击；动作追踪器里内含的这次打击请手动调整。';
+    const result='确认举盾后移动，再进行近战打击。请在动作追踪器中手动调整这次打击。';
     await save(message,{status:'manual',result});return {status:'waiting',result};
    }
    return await offerStrikeAfterMovement(ctx);

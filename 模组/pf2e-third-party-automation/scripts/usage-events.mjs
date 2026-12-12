@@ -26,7 +26,25 @@ const values=collection=>Array.from(collection?.values?.()??collection??[]);
 const authorId=message=>message.author?.id??message.user?.id??message.user;
 export const defaultUsageAction=item=>entries.find(([key])=>hasSource(item,SOURCES[key]))?.[1];
 const defaultFrequencyMatch=item=>hasSource(item,SOURCES.breath);
-const usageLabels={pending:'处理中…',waiting:'下一步',cancelled:'已取消',done:'已完成',error:'没能自动完成'};
+const usageLabels={waiting:'下一步',cancelled:'已取消',done:'已完成',error:'没能自动完成'};
+
+// Older cards also keep a human-readable account of the operation in flags.
+// Project only known routine receipts. Unknown results, private checks and recovery instructions stay intact.
+function completionText({action,result}){
+ if(action==='counter-performance'||action==='defensive-advance')return '';
+ if(action==='medic:treat-condition'||action==='medic:doctors-visitation'){
+  if(result==='本次处理状态已结算。'||result==='本次医疗已完成。')return '';
+ }
+ if(action==='dual:double-slice'||action==='dual:twin-takedown'){
+  const hit=/^已完成两次打击尝试，(1次平检失败，)?([12])次命中；合并伤害只需应用一次。$/.exec(result);
+  if(hit)return hit[1]?'一次平检失败。':hit[2]==='2'?'合并伤害只需应用一次。':'';
+  if(result==='已生成合并伤害，请从伤害卡应用一次。')return '合并伤害只需应用一次。';
+ }
+ if(action?.startsWith?.('spell-combination:')&&typeof result==='string'&&result.startsWith('活动已结算。每名目标按自己的伤害卡应用一次。')){
+  return result.slice('活动已结算。'.length);
+ }
+ return null;
+}
 
 /**
  * The stored error text of an internal failure stays in the flag for the GM and is never rendered.
@@ -37,7 +55,10 @@ export function usageStatusHTML(usage,spellUse){
  const label=maneuver?'法术打击结果':usageLabels[usage?.status];
  if(!label)return '';
  let lines;
- if(usage.status==='error')lines=[{label,text:usage.userFacing?usage.error:STOPPED_CARD}];
+ const summary=usage.status==='done'&&!maneuver?completionText(usage):null;
+ if(summary==='')return '';
+ if(summary!==null)lines=[{text:summary}];
+ else if(usage.status==='error')lines=[{label,text:usage.userFacing?usage.error:STOPPED_CARD}];
  else if(usage.status==='waiting'&&usage.next)lines=[...usage.result?[{label:maneuver?label:'结果',text:usage.result}]:[],{label:'下一步',text:usage.next}];
  else lines=[{label,text:usage.result}];
  return cardStatusHTML(lines,{className:'third-party-usage-result'});
@@ -259,9 +280,10 @@ export function registerUsageEvents({game,Hooks,executeUsage,resolveAction=defau
  on('renderChatMessageHTML',(message,html)=>{
   const element=html?.[0]??html,flags=message.flags?.[MODULE_ID];
   element?.querySelector?.('.third-party-usage-result')?.remove();
-  if((flags?.spellCombinationUse?.maneuver||flags?.medicInput||flags?.defensiveAdvance)&&!canReadCard(message,game.user))return;
-  // Workbench handoffs advance on the medical card while usage still says waiting.
-  if(flags?.usage?.action==='medic:doctors-visitation'&&flags.usage.status==='waiting'&&element?.querySelector?.('.medic-activity'))return;
+  if((flags?.spellCombinationUse?.maneuver||flags?.medicInput||flags?.medic||flags?.defensiveAdvance)&&!canReadCard(message,game.user))return;
+  // The saved handoff can outlive the button. Suppress its stale copy even for viewers without controls.
+  const usage=flags?.usage;
+  if(usage?.action==='medic:doctors-visitation'&&usage.status==='waiting'&&flags.medic?.branch==='battle-medicine')return;
   const markup=usageStatusHTML(flags?.usage,flags?.spellCombinationUse);
   if(markup)(element?.querySelector?.('.message-content')??element)?.insertAdjacentHTML?.('beforeend',markup);
  });

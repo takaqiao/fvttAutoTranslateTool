@@ -131,11 +131,11 @@ test('only the awaited roll is targeted; other cards and a roll that posts nothi
  assert.deepEqual(statusLines(f.render().control),['分弹：没能自动完成，已出 1/2 张伤害卡。','分配：Goblin 1（4 枚）、Goblin 2（2 枚）。','下一步：照这个分配手动补掷没出卡的目标。']);
 });
 
-test('a split card turns its button into a status line and cannot be split again',async()=>{
+test('a completed split shows only the allocation and cannot be split again',async()=>{
  const f=fixture(),first=f.render().control;
  await f.click(first);
  const after=f.render();
- assert.deepEqual(statusLines(after.control),['分弹：已完成（3 动作）。','分配：Goblin 1（4 枚）、Goblin 2（2 枚）。']);assert.equal(after.damage.disabled,true);
+ assert.deepEqual(statusLines(after.control),['分配：Goblin 1（4 枚）、Goblin 2（2 枚）。']);assert.equal(after.damage.disabled,true);
  const updates=f.updates.length;
  await f.click(first);
  assert.equal(f.rolls.length,2);assert.equal(f.updates.length,updates);assert.deepEqual(f.errors,[]);
@@ -160,7 +160,7 @@ test('both receipts keep the chooser number across zero shares and resolve names
  const [volley]=f.stamps();
  assert.equal(volley.flags.pf2e.context.target.token,second.uuid);
  const check=name=>{
-  assert.equal(statusLines(f.render().control)[1],'分配：'+name+'（1 枚）。');
+  assert.deepEqual(statusLines(f.render().control),['分配：'+name+'（1 枚）。']);
   assert.equal(statusLines(f.render(volley).control)[0],(name.startsWith('目标')?'':'目标：')+name+'，1 枚飞弹。');
  };
  check('目标 2');
@@ -200,7 +200,7 @@ test('allocation order cannot change the original target numbers or redirect a v
  f.game.pf2e={settings:{tokens:{nameVisibility:true}}};
  await f.click(f.render().control);
  assert.deepEqual(f.errors,[]);
- assert.equal(statusLines(f.render().control)[1],'分配：目标 3（3 枚）、目标 1（1 枚）。');
+ assert.deepEqual(statusLines(f.render().control),['分配：目标 3（3 枚）、目标 1（1 枚）。']);
  assert.deepEqual(f.stamps().map(m=>m.flags.pf2e.context.target.token),[f.targets[2].uuid,f.targets[0].uuid]);
  assert.deepEqual(f.stamps().map(m=>statusLines(f.render(m).control)[0]),['目标 3，3 枚飞弹。','目标 1，1 枚飞弹。']);
 });
@@ -211,13 +211,13 @@ test('older receipts never guess a missing chooser number, and visible names sti
  const volley=f.damageCard();
  volley.flags.pf2e.context.target={token};
  f.game.pf2e={settings:{tokens:{nameVisibility:true}}};
- assert.equal(statusLines(f.render().control)[1],'分配：目标（2 枚）。');
+ assert.deepEqual(statusLines(f.render().control),['分配：目标（2 枚）。']);
  for(const key of ['forceBarrageVolley','forceBarrage']){
   volley.flags[ID]={[key]:{count:2}};
   assert.equal(statusLines(f.render(volley).control)[0],'目标，2 枚飞弹。');
  }
  f.game.user={id:'gm',isGM:true};
- assert.equal(statusLines(f.render().control)[1],'分配：Goblin 2（2 枚）。');
+ assert.deepEqual(statusLines(f.render().control),['分配：Goblin 2（2 枚）。']);
  assert.equal(statusLines(f.render(volley).control)[0],'目标：Goblin 2，2 枚飞弹。');
 });
 
@@ -233,9 +233,9 @@ test('invisible cards expose no split control, receipt or damage target',async()
  }
 });
 
-test('a card split by the 0.11 cast flow shows as split and keeps its native damage button disabled',()=>{
+test('a 0.11 cast without an allocation points to the damage cards and keeps native damage disabled',()=>{
  const f=fixture();f.card.flags[ID]={forceBarrageCast:{bridgeNonce:'old',fingerprint:'a'.repeat(64)}};
- const old=f.render();assert.deepEqual(statusLines(old.control),['分弹：施放时已完成，以聊天里的伤害卡为准。']);assert.equal(old.damage.disabled,true);
+ const old=f.render();assert.deepEqual(statusLines(old.control),['以各目标的伤害卡为准。']);assert.equal(old.damage.disabled,true);
 });
 
 test('cancelling the split writes nothing, rolls nothing and leaves the spent slot alone',async()=>{

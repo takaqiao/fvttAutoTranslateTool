@@ -306,9 +306,7 @@ export function createCounterPerformance({game,fromUuid=globalThis.fromUuid,nati
   const flags=message.flags?.[ID],data=flags?.[KEY];if(!data||!readable(message))return '';
   if(data.status==='done'){
    const source=game.messages.get(data.sourceMessageUuid?.split('.').at(-1));
-   const ref=readableSource(source)?`，${link(source.uuid,'查看原豁免')}`:'';
-   const receipt=flags.usage?.status==='done'?' tpa-counter-cast-receipt':'';
-   return `<p class="tpa-counter-performance${receipt}">表演已完成${ref}。</p>`;
+   return readableSource(source)?`<p class="tpa-counter-performance">${link(source.uuid,'查看原豁免')}</p>`:'';
   }
   if(data.status)return data.result&&data.result!==flags.usage?.result?`<p class="tpa-counter-performance">${escape(data.result)}</p>`:'';
   if(!readableSource(message)||!game.user.isGM&&game.pf2e?.settings?.metagame?.results===false)return '';

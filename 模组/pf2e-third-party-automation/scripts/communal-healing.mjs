@@ -162,15 +162,14 @@ export function createCommunalHealing({game,fromUuid=globalThis.fromUuid,show=sh
     return pick(cast).catch(onError).finally(()=>{button.disabled=false;});
    }}]);
   }
+  if(state.status==='applying')return null;
   const token=tokenAt(state.targetUuid);
   if(!game.user.isGM&&!canSeeToken(token,game.user)&&!token?.actor?.testUserPermission?.(game.user,'OWNER')){
-   const text={applying:'处理中。',applied:'已处理。',full:'已处理。',cancelled:'已取消。',uncertain:'请 GM 核对结果。'}[state.status];
-   return text?cardStatusElement(doc,[{label:'共享治疗',text}]):null;
+   return state.status==='uncertain'?cardStatusElement(doc,[{label:'共享治疗',text:'请 GM 核对结果。'}]):null;
   }
   const name=publicTargetName(token,{game}),hp=`${state.rank} HP`;
   const lines={
-   applying:[{label:'共享治疗',text:`正在为 ${name} 应用 ${hp} 治疗。`}],
-   applied:[{label:'共享治疗',text:`已为 ${name} 应用 ${hp} 治疗。`}],
+   applied:[{label:'共享治疗',text:`已治疗 ${name}。`}],
    full:[{label:'共享治疗',text:`${name} 已满血，没有恢复。`}],
    cancelled:[{label:'共享治疗',text:'已取消。'}],
    uncertain:[{label:'共享治疗',text:`未确认是否已为 ${name} 应用 ${hp} 治疗。`},{label:'下一步（GM）',text:'核对治疗记录和 HP，确认未应用再手动治疗。'}],

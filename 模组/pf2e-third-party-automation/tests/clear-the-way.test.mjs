@@ -87,8 +87,10 @@ test('the manual button sends one native Shove per confirmed target with a singl
  assert.deepEqual([...f.game.user.targets],f.targets.map(t=>t.object));
  assert.equal(f.writes[0].completed,0);assert.equal(f.receipt().state,'done');assert.equal(f.receipt().completed,5);
  assert.equal(f.server.reads.length,1);
- f.register();assert.equal(f.render().tag,'p');assert.match(f.render().textContent,/5\/5/);
- assert.match(f.render().textContent,/本回合第几次攻击：第 3 次及以后（MAP -10）。/);
+ const done=f.render();assert.equal(done.tag,'p');
+ assert.doesNotMatch(done.textContent,/已收到|已掷|5\/5|target-|第几次攻击|MAP -10/);
+ assert.match(done.textContent,/推撞.*位移.*可行进至多半速.*只有被成功推撞的生物.*反应.*每次推撞尝试.*后续 MAP/);
+ f.register();assert.equal(f.render().textContent,done.textContent);
  await f.click(button);assert.equal(f.rolls.length,5);
 });
 
@@ -132,14 +134,14 @@ test('cancelling setup or changing targets during confirmation leaves the card a
  assert.match(changed.errors[0],/选敌已改变/);assert.equal(changed.writes.length,0);
 });
 
-test('a retained target can lose visibility before confirmation or a receipt redraw',async()=>{
+test('a retained target can lose visibility before confirmation or a result requiring review',async()=>{
  let labels;
- const f=fixture({count:3,chooseMap:({names})=>{labels=names;return 1;}});
+ const f=fixture({count:3,outcomes:['success','success','criticalFailure'],chooseMap:({names})=>{labels=names;return 1;}});
  const [a,b,c]=f.targets;
  a.hidden=true;b.object.isVisible=false;
  await f.click(f.render());
  assert.deepEqual(labels,['第 1 个目标','第 2 个目标',c.name]);
- assert.equal(f.rolls.length,3);
+ assert.equal(f.rolls.length,3);assert.equal(f.receipt().state,'result');
  assert.match(f.render().textContent,/第 1 个目标、第 2 个目标、target-3/);
  a.hidden=false;b.object.isVisible=true;c.object.isVisible=false;
  assert.doesNotMatch(f.render().textContent,/target-/);

@@ -1011,7 +1011,7 @@ for(const mode of ['hidden name','blind strike','hidden results','failed flat ch
   if(mode==='hidden results')f.game.pf2e={settings:{metagame:{results:false}}};
   try{
    await card.create();assert.deepEqual(card.errors,[]);const html=card.render();
-   if(mode==='custom spell'){assert.match(html,/已完成/);assert.doesNotMatch(html,/卸武/);}
+   if(mode==='custom spell'){assert.match(html,/伤害卡.*一次/);assert.doesNotMatch(html,/卸武|活动已结算|已完成/);}
    else if(mode==='hidden name'){assert.doesNotMatch(html,/桥卫/);assert.match(html,/原目标/);assert.match(html,/打击大成功/);}
    else if(mode==='failed flat check'){assert.match(html,/平检未通过/);assert.doesNotMatch(html,/打击大失败|武器伤害|跌落|倒地/);}
    else{assert.match(html,/掷骰的人/);assert.doesNotMatch(html,/桥卫|大成功|伤害|掉落|平检|已完成/);}

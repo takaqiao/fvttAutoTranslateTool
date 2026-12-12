@@ -134,18 +134,25 @@ function medicalCard(api,message){
  api.renderChatMessage(message,root);
  return {text:text(root),buttons};
 }
-test('Visitation shows the original author one Workbench button, then points to the result without inviting a second treatment',async()=>{
+test('Visitation offers one action to its author and leaves no process log once Workbench takes over',async()=>{
  const f=fixture({branch:'battle-medicine'}),m=f.message(f.visit),player=f.create(f.ownerGame);
  f.target.name='患者甲';f.target.object={isVisible:true};f.game.modules.set('xdy-pf2e-workbench',{active:true});
  await f.api.executeUsage(f.context(m,f.visit));
  const ready=medicalCard(player,m),gm=medicalCard(f.api,m);
  assert.equal(ready.buttons.length,1);assert.equal(ready.buttons[0].dataset.visibility,'owner');
- assert.match(ready.text,/患者甲/);assert.match(ready.text,/只控制.*选中/);assert.match(ready.text,/1 动作与华丽/);
- assert.equal(gm.buttons.length,0);assert.match(gm.text,/原使用者/);
+ assert.match(ready.text,/患者甲/);assert.match(ready.text,/战地医疗/);assert.match(ready.text,/医疗窗口/);
+ assert.doesNotMatch(ready.text,/已记录|下一步|华丽|交给/);
+ assert.equal(gm.buttons.length,0);assert.equal(gm.text,'');
  assert.equal(medicalCard(f.create({...f.game,user:{id:'other'}}),m).text,'');
  await f.api.continueUsage(m,f.owner,{openWorkbench:true});
- const manual=medicalCard(player,m);assert.equal(manual.buttons.length,0);assert.match(manual.text,/结果卡/);assert.match(manual.text,/治疗和免疫/);
- assert.doesNotMatch(manual.text,/或手动施治|打开 Workbench/);
+ for(const status of ['manual','treatment']){
+  m.flags[M].medic.status=status;
+  for(const viewer of [player,f.api]){
+   const view=medicalCard(viewer,m);assert.equal(view.buttons.length,0);assert.equal(view.text,'');
+  }
+ }
+ m.flags[M].medic.status='handoff';f.game.modules.clear();
+ assert.match(medicalCard(player,m).text,/手动.*战地医疗/);assert.equal(medicalCard(player,m).buttons.length,0);
  m.isContentVisible=false;assert.equal(medicalCard(player,m).text,'');assert.equal(medicalCard(f.api,m).text,'');
 });
 test('a lost Workbench reply directs the GM to check existing results and leaves no action to repeat',async()=>{

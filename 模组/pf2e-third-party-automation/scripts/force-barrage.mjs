@@ -63,9 +63,9 @@ export function createForceBarrageBridge({game,choose=chooseAllocation,assess=as
  let active=null,pending=null;
 
  function statusLines(record){
-  if(record.legacy)return [{label:'分弹',text:'施放时已完成，以聊天里的伤害卡为准。'}];
+  if(record.legacy)return [{text:'以各目标的伤害卡为准。'}];
   const allocation={label:'分配',text:record.targets.map(t=>`${targetLabel(game,sceneToken(game,t.token),t.targetNumber)}（${t.count} 枚）`).join('、')+'。'};
-  if(record.state==='done')return [{label:'分弹',text:`已完成（${record.actions} 动作）。`},allocation];
+  if(record.state==='done')return [allocation];
   const progress=`已出 ${record.completed}/${record.targets.length} 张伤害卡。`;
   return record.state==='rolling'?[{label:'分弹',text:`进行中，${progress}`},allocation,{label:'下一步',text:'如果停住了，照这个分配手动补掷没出卡的目标。'}]
    :[{label:'分弹',text:`没能自动完成，${progress}`},allocation,{label:'下一步',text:'照这个分配手动补掷没出卡的目标。'}];

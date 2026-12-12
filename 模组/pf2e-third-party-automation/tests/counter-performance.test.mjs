@@ -499,10 +499,11 @@ test('old completed cast snapshots use the source link and historical settlement
  delete record.settlement;
  Object.assign(f.message.flags[ID].counterPerformance,clone(record),{result:'旧版重复说明'});
  f.game.user={id:'second-gm',isGM:true};
- assert.doesNotMatch(f.provider.resultHTML(f.message),/旧版重复说明|原豁免 17|<li>|<select/);
+ assert.match(f.provider.resultHTML(f.message),/查看原豁免/);
+ assert.doesNotMatch(f.provider.resultHTML(f.message),/表演已完成|旧版重复说明|原豁免 17|<li>|<select/);
  assert.match(f.provider.resultHTML(f.source),/此前卡上已按 25（成功）结算/);
  record.settlement='manual';
  assert.doesNotMatch(f.provider.resultHTML(f.source),/<select/);
  f.source.isContentVisible=false;
- assert.doesNotMatch(f.provider.resultHTML(f.message),/data-counter-performance-message|17|25|29/);
+ assert.equal(f.provider.resultHTML(f.message),'');
 });

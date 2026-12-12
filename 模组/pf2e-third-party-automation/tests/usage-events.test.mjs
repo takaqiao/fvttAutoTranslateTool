@@ -130,7 +130,18 @@ test('ignores unauthorized speaker and generated survival rolls',async()=>{
 });
 test('usage footer renders safe Chinese pending done and failure results',()=>{
  const render=fn('usageStatusHTML');
- assert.match(render({status:'pending'}),/<strong>处理中…<\/strong>/);
+ assert.equal(render({status:'pending'}),'');
+ for(const action of ['counter-performance','defensive-advance']){
+  assert.equal(render({action,status:'done',result:'旧过程'}),'');
+  assert.match(render({action,status:'error',userFacing:true,error:'请手动核对'}),/请手动核对/);
+  assert.match(render({action,status:'waiting',result:'选一个目标'}),/选一个目标/);
+ }
+ assert.equal(render({action:'medic:treat-condition',status:'done',result:'本次处理状态已结算。'}),'');
+ assert.equal(render({action:'dual:double-slice',status:'done',result:'已完成两次打击尝试，1次命中；合并伤害只需应用一次。'}),'');
+ assert.match(render({action:'dual:double-slice',status:'done',result:'已完成两次打击尝试，2次命中；合并伤害只需应用一次。'}),/<p>合并伤害只需应用一次。<\/p>/);
+ assert.match(render({action:'dual:double-slice',status:'done',result:'已完成两次打击尝试，1次平检失败，1次命中；合并伤害只需应用一次。'}),/平检失败/);
+ assert.equal(render({action:'spell-combination:strike',status:'done',result:'活动已结算。每名目标按自己的伤害卡应用一次。'}).includes('已结算'),false);
+ assert.match(render({action:'spell-combination:strike',status:'done',result:'活动已结算。每名目标按自己的伤害卡应用一次。若强韧豁免重骰了，先撤销。'}),/重骰.*撤销/);
  assert.match(render({status:'done',result:'恢复1点聚能'}),/<strong>已完成<\/strong>：恢复1点聚能/);
  const internal=render({status:'error',error:'<script>x<\/script>'});
  assert.match(internal,/<strong>没能自动完成<\/strong>：已停下，没有重复消耗或掷骰。请照本卡已有结果手动完成。/);assert.doesNotMatch(internal,/script/);
@@ -150,7 +161,7 @@ test('a result and its next step render as two lines; a lone result keeps one li
 test('unreadable source cards cannot reveal medical or Defensive Advance summaries',()=>{
  const h=harness({active:false}),render=h.callbacks.get('renderChatMessageHTML');
  const lines=[],html={querySelector:()=>null,insertAdjacentHTML:(_where,text)=>lines.push(text)};
- for(const field of ['medicInput','defensiveAdvance']){
+ for(const field of ['medicInput','medic','defensiveAdvance']){
   h.m.flags[MODULE_ID]={[field]:{},usage:{status:'waiting',result:'private'}};
   for(const guard of [{visible:false},{isContentVisible:false},{blind:true}])render({...h.m,...guard},html);
  }
@@ -161,9 +172,14 @@ test('unreadable source cards cannot reveal medical or Defensive Advance summari
 test('the live medical handoff takes precedence over the original waiting line without hiding other results',()=>{
  const h=harness(),render=h.callbacks.get('renderChatMessageHTML');
  const usage={action:'medic:doctors-visitation',status:'waiting',result:'earlier'};
- h.m.flags[MODULE_ID]={medicInput:{nonce:'a'},usage};
- const inserted=[],html={querySelector:s=>s==='.medic-activity'?{}:null,insertAdjacentHTML:(_where,text)=>inserted.push(text)};
- render(h.m,html);assert.deepEqual(inserted,[]);
+ const medic={branch:'battle-medicine'};
+ h.m.flags[MODULE_ID]={medic,usage};
+ const inserted=[],html={querySelector:()=>null,insertAdjacentHTML:(_where,text)=>inserted.push(text)};
+ for(const status of ['handoff','treatment','manual','uncertain']){
+  medic.status=status;render(h.m,html);assert.deepEqual(inserted,[]);
+ }
+ medic.branch='treat-condition';render(h.m,html);assert.match(inserted.pop(),/earlier/);
+ medic.branch='battle-medicine';
  usage.status='error';render(h.m,html);assert.equal(inserted.length,1);
  h.m.isContentVisible=false;render(h.m,html);assert.equal(inserted.length,1);
  h.unregister();

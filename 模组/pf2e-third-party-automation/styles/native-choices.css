@@ -78,10 +78,6 @@
   outline-offset: -2px;
 }
 
-.message-content:has(> .tpa-counter-cast-receipt) > .third-party-usage-result {
-  display: none;
-}
-
 .application.dialog.tpa-counter-performance-setup {
   max-height: calc(100dvh - 32px);
 }

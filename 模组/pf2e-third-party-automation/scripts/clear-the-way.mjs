@@ -13,7 +13,7 @@ const progress=message=>message.flags?.[MODULE_ID]?.clearTheWay;
 const claims=message=>message?.flags?.[MODULE_ID]?.clearTheWayClaims??{};
 const started=message=>!!progress(message)||Object.keys(claims(message)).length>0;
 const manualClaim='这张卡的推撞请求不止一个。请先看已掷的推撞卡，手动完成余下推撞。';
-const movement='按各张推撞卡处理位移。随后可行进至多半速，只有被成功推撞的生物无法因这段行进触发反应。每次尝试都计入活动之后的多重攻击减值。';
+const movement='按推撞结果处理位移。随后可行进至多半速，只有被成功推撞的生物无法因这段行进触发反应。每次推撞尝试都计入后续 MAP。';
 
 function originalActor(game,message,showProgress=false){
  return originalFeatCardActor(game,message,source,showProgress?'clearTheWay':null);
@@ -127,7 +127,8 @@ export function registerClearTheWay({game,Hooks,canvas=globalThis.canvas,chooseS
   content.querySelector('[data-tpa-clear-the-way]')?.remove();
   const receipt=progress(message),requests=Object.values(claims(message)),doc=content.ownerDocument,control=doc.createElement(receipt||requests.length?'p':'button');
   control.dataset.tpaClearTheWay='';
-  if(receipt){
+  if(receipt?.state==='done')control.textContent=movement;
+  else if(receipt){
    const local=namesByCard.get(message);
    // A redraw must not expose a newly hidden target or a replacement token.
    const names=local&&local.runId===receipt.runId?local.labels.map(({id,actor,name},index)=>{
