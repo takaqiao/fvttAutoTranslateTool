@@ -8,7 +8,7 @@ import {buildBob2SwashbucklerPatreonRepairs} from '../scripts/bob2-swashbuckler.
 import {MODULE_ID} from '../scripts/rules.mjs';
 import {loadPatreonBuild} from './patreon-builds.mjs';
 
-// Installed Patreon (3.2.32 from 11-23, 3.2.33 from 12-07), and the 3.2.31 rules it replaces (version 211).
+// Run the selected Patreon build against the 3.2.31 rules it replaces (version 211).
 const work='C:/Users/Taka/Desktop/fvtt/work';
 const patreonRoot=process.env.PATREON_3232_ROOT??`${work}/main-compat-20261123/live/modules/patreon-v3`;
 const previousRules=process.env.PATREON_211_RULES??`${work}/main-compat-20261108/live/modules/patreon-v3/rules/config.json`;
