@@ -74,6 +74,16 @@ function showAidDC(){
 export function buildBob2RuleLinkRepairs(original,{game}={}){
  const rules=structuredClone(original),changes=[];
  if(!enabled(game)||game.modules?.get('patreon-v3')?.active!==true)return {rules,changes};
+ // Patreon 214 puts the preparation on the target. A managed Cast already gives it to the performer.
+ const overture=rules?.['3PPxj3uN6s2mA3yQ'],cast=overture?.baseRules?.[0];
+ if(overture?.uuid==='3PPxj3uN6s2mA3yQ'&&overture.source?.length===1&&overture.source[0]===BOB2_RULE_SOURCES.overture&&
+    Array.isArray(overture.baseRules)&&overture.baseRules.length===1&&cast?.type==='base'&&cast.triggerType==='spell-cast'&&
+    cast.target==='TargetEffect'&&cast.value===BOB2_RULE_SOURCES.overtureEffect&&
+    cast.predicate?.length===1&&cast.predicate[0]==='origin:item:uplifting-overture'){
+  const before=cast.predicate;
+  cast.predicate=[...before,{not:`${MODULE_ID}:usage:bob2:overture`}];
+  changes.push({path:'3PPxj3uN6s2mA3yQ.baseRules.0.predicate',before,after:structuredClone(cast.predicate),reason:'振奋序曲由施法者准备协助，受益人只在协助检定后获得效果。'});
+ }
  const group=rules?.['5tMRJEGX3HmeZu3s'];
  if(group?.uuid!=='5tMRJEGX3HmeZu3s'||JSON.stringify(group.source)!==JSON.stringify([BOB2_RULE_SOURCES.aid]))return {rules,changes};
  for(const [index,rule]of (Array.isArray(group.baseRules)?group.baseRules:[]).entries()){
@@ -92,8 +102,9 @@ export function createBob2RuleLinks({game,fromUuid=globalThis.fromUuid,choose,ru
  const prepared=actor=>values(actor?.items).filter(i=>liveEffect(i)&&getSourceId(i)===BOB2_RULE_SOURCES.overtureEffect&&own(i)?.castMessageId);
  function resolveAction(item,message){
   if(overture(item)){
+   if(!message)return castInputs.has(item.uuid)?'bob2:overture':undefined;
    const flags=message?.flags?.[MODULE_ID];
-   return !message||flags?.nativeCast?.id&&flags.overturePreparation?'bob2:overture':undefined;
+   return flags?.nativeCast?.id&&flags.overturePreparation?'bob2:overture':undefined;
   }
   if(enabled(game)&&item?.type==='action'&&getSourceId(item)===BOB2_RULE_SOURCES.aid&&prepared(item.actor).length)return 'bob2:aid';
  }

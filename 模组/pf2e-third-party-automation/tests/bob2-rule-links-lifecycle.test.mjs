@@ -54,6 +54,31 @@ test('native Cast without captured preparation stays on its original spell card'
  f.cast.flags[ID].overturePreparation={targetUuid:f.token.uuid,targetActorUuid:f.ally.uuid,skill:'athletics'};
  assert.equal(f.provider.resolveAction(f.spell,f.cast),'bob2:overture');
 });
+test('only a prepared Cast claims the Overture route while building the card',async()=>{
+ const f=setup(),route=()=>f.provider.resolveAction(f.spell);
+ assert.equal(route(),undefined);
+ await f.calls.intercept({item:f.spell,options:{consume:false}},async()=>assert.equal(route(),undefined));
+ await f.calls.intercept({item:f.spell},async()=>assert.equal(route(),'bob2:overture'));
+ assert.equal(route(),undefined);
+});
+test('Patreon Overture is independent of Aid and respects world and rule customizations',()=>{
+ const f=setup(),id='3PPxj3uN6s2mA3yQ';
+ const group={uuid:id,source:[S.overture],isActive:false,baseRules:[{type:'base',triggerType:'spell-cast',target:'TargetEffect',value:S.effect,predicate:['origin:item:uplifting-overture']}]};
+ const repair=g=>api.buildBob2RuleLinkRepairs({[id]:g},{game:f.game});
+ const result=repair(group);
+ assert.deepEqual(result.changes.map(c=>c.path),[id+'.baseRules.0.predicate']);
+ assert.equal(result.rules[id].isActive,false);
+ assert.deepEqual(group.baseRules[0].predicate,['origin:item:uplifting-overture']);
+ assert.deepEqual(repair(result.rules[id]).changes,[]);
+ for(const edit of [g=>g.source=['custom'],g=>g.baseRules[0].predicate.push('custom'),g=>g.baseRules[0].target='SelfEffect',g=>g.baseRules[0].value='custom',g=>g.baseRules[0].triggerType='postInfo']){
+  const custom=structuredClone(group);edit(custom);
+  assert.deepEqual(repair(custom).changes,[]);
+ }
+ f.game.world.id='ujx5r8oipw7ercdr';
+ assert.deepEqual(repair(group).changes,[]);
+ f.game.world.id='bob-2';f.game.modules.get('patreon-v3').active=false;
+ assert.deepEqual(repair(group).changes,[]);
+});
 test('choice and native roll cancellation preserve preparation and never apply Aid',async()=>{
  for(const stage of ['choice','roll']){
   const f=setup();await f.prepare();if(stage==='choice')f.answers.push(null);else f.calls.cancelRoll=true;

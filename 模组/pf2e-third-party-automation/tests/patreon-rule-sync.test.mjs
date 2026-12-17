@@ -5,6 +5,8 @@ import {createConfigurationMaintenance} from '../scripts/config-maintenance.mjs'
 import {buildKnowledgePatreonRepairs} from '../scripts/knowledge-automation.mjs';
 import {buildPartyPatreonRepairs} from '../scripts/party-automation.mjs';
 import {buildBob2SwashbucklerPatreonRepairs} from '../scripts/bob2-swashbuckler.mjs';
+import {buildBob2RuleLinkRepairs} from '../scripts/bob2-rule-links.mjs';
+import {Predicate} from './knowledge-pf2e-861-fixture.mjs';
 import {MODULE_ID} from '../scripts/rules.mjs';
 import {loadPatreonBuild} from './patreon-builds.mjs';
 
@@ -95,6 +97,28 @@ test(`Patreon ${build.ruleVersion} sync overwrites the repaired force groups; it
  assert.deepEqual(added[0].changes.map(change=>change.path),['PyqEyRJewo3W4z0w.handlerRules.0.predicate','wmvqDMawtx5dcYHd.handlerRules.0.predicate','wmvqDMawtx5dcYHd.handlerRules.1.predicate']);
  assert.equal(f.warnings.length,1,'the repairing GM is told to refresh every client');
  assert.equal(f.runs.length,3,'rulesV3, ruleVersion3 and the repair write each queue one pass');
+});
+
+test('Patreon applies Uplifting Overture only outside the managed Cast route',async()=>{
+ const f=fixture(),id='3PPxj3uN6s2mA3yQ';
+ const sync=patreonSync(f.game);
+ await sync.run();await f.settle();
+ assert.deepEqual(sync.errors,[]);
+ const group=f.data.get('patreon-v3.rulesV3')[id];
+ if(build.ruleVersion<214){assert.equal(group,undefined);return;}
+ const {rules}=buildBob2RuleLinkRepairs({[id]:group},{game:f.game});
+ const section=(start,end)=>patreonSource.slice(patreonSource.indexOf(start),patreonSource.indexOf(end));
+ const options=Function(section('function H(a){','r(H,"triggerType")')+section('async function ce(a,e){','r(ce,"getRollOptions")')+';return ce;')();
+ const target={actor:{getSelfRollOptions:()=>[],getRollOptions:()=>[]}};
+ for(const managed of [false,true]){
+  const rollOptions=['origin:item:uplifting-overture'];
+  if(managed)rollOptions.push(MODULE_ID+':usage:bob2:overture');
+  const card={flags:{pf2e:{origin:{type:'spell',rollOptions},casting:{}}},target,content:''};
+  const actual=await options(card);
+  assert.equal(actual.has('mType:spell-cast'),true);
+  assert.equal(Predicate.test(group.baseRules[0].predicate,actual),true);
+  assert.equal(Predicate.test(rules[id].baseRules[0].predicate,actual),!managed);
+ }
 });
 
 test('a Patreon sync landing while the ready pass saves its backup is repaired by the next pass',async()=>{
