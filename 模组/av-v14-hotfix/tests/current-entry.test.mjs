@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 const source=fs.readFileSync(new URL('../av-v14-hotfix.mjs',import.meta.url),'utf8').replace(/^import .*;\r?\n/gm,'').replaceAll('import.meta.url',JSON.stringify(new URL('../av-v14-hotfix.mjs',import.meta.url).href));
-const names=['prepareSundryPatch','prepareTurnLifecyclePatch','registerLegacyCompat','installGrid','installSundryPatch','installPatreonPatch','installDurationPatch','installTimestampPatch','installItemNameFastPath','installChatDeleteCoalescing','installTokenizerChatPortraitPatch','installWayfinderFogPatch','installBbmmHardLocks','registerDsnQualitySettings','installDsnQualityLocks','installTurnLifecyclePatch','installDsnChatRecovery','registerBabeleIndex','installTokenDirectoryPerformancePatch','installCalendariaHudPatch','installCalendariaPartyRestPatch','installToolbeltCoverPatch','installToolbeltSplitLayoutPatch','installBobTileCachePatch','installHudTrackerPatch','installItemActivationsCnPatch','installTokenImageScalePatch','installBattleFormSizePatch','installPackageMacroCopiesPatch','installTokenTextureCapPatch','installLagRecorderResumePatch','installStealthyHideSlugsPatch','installChatOffscreenPatch'];
+const names=['prepareSundryPatch','prepareTurnLifecyclePatch','registerLegacyCompat','installGrid','installSundryPatch','installPatreonPatch','installDurationPatch','installTimestampPatch','installItemNameFastPath','installChatDeleteCoalescing','installTokenizerChatPortraitPatch','installWayfinderFogPatch','installBbmmHardLocks','registerDsnQualitySettings','installDsnQualityLocks','installTurnLifecyclePatch','installDsnChatRecovery','registerBabeleIndex','installTokenDirectoryPerformancePatch','installCalendariaHudPatch','installCalendariaPartyRestPatch','installToolbeltCoverPatch','installToolbeltSplitLayoutPatch','installBobTileCachePatch','installHudTrackerPatch','installItemActivationsCnPatch','installTokenImageScalePatch','installBattleFormSizePatch','installPackageMacroCopiesPatch','installTokenTextureCapPatch','installLagRecorderResumePatch','installStealthyHideSlugsPatch','installChatOffscreenPatch','installSpeakerBordersPatch','installCollapsedPlaylistsPatch'];
 async function boot(disabled=[],generation=14,{globals={},modules=[],manual=false,throwOnError=true}={}){
  const hooks={},tasks=[],settings=new Map(),calls=[],phases=[],self={},logs=[];let phase='load';
  const log=level=>(...args)=>{logs.push({level,text:String(args[0]),args});if(level==='error'&&throwOnError)throw Error(args.join(' '));};
@@ -30,7 +30,7 @@ test('repairs stay distinct world switches and the hidden directory hint names i
  const labels=new Set();
  for(const [key,setting] of settings){
   const {name,hint,...options}=setting;
-  assert.deepEqual(options,{scope:'world',config:true,type:Boolean,default:true,requiresReload:true},key);
+  assert.deepEqual(options,{scope:'world',config:true,type:Boolean,default:!['speakerBorders','collapsedPlaylists'].includes(key),requiresReload:true},key);
   assert(name.trim()&&!labels.has(name),key);
   labels.add(name);
   if(hint!==undefined)assert(hint.trim(),key);
@@ -46,7 +46,7 @@ test('retired index, duration, adventure-setting, sound-stop, Reaction and battl
  assert(!f.calls.includes('installDurationPatch'));assert(!f.calls.includes('registerBabeleIndex'));assert(!f.calls.includes('installSoundStopPatch'));assert(!f.calls.includes('installBattleFormSizePatch'));
  assert.equal(Object.hasOwn(f.status,'babele'),false);
  for(const file of ['../scripts/patches/babele.mjs','../scripts/patches/duration.mjs','../scripts/patches/sound-stop.mjs','../scripts/patches/battle-form-size.mjs'])assert.equal(fs.existsSync(new URL(file,import.meta.url)),false,file);
- assert.deepEqual([...f.settings.keys()].sort(),['bobTileCache','calendariaHud','calendariaPartyRest','chat','chatOffscreen','dsnChat','dsnQualityLocks','hudTracker','itemActivationsCn','itemNames','lagRecorderResume','legacy','packageMacroCopies','stealthyHideSlugs','sundry','timestamps','tokenDirectory','tokenDirectoryHidden','tokenImageScale','tokenTextureCap','tokenizerChat','toolbeltCover','toolbeltSplitLayout','turnLifecycle']);
+ assert.deepEqual([...f.settings.keys()].sort(),['bobTileCache','calendariaHud','calendariaPartyRest','chat','chatOffscreen','collapsedPlaylists','dsnChat','dsnQualityLocks','hudTracker','itemActivationsCn','itemNames','lagRecorderResume','legacy','packageMacroCopies','speakerBorders','stealthyHideSlugs','sundry','timestamps','tokenDirectory','tokenDirectoryHidden','tokenImageScale','tokenTextureCap','tokenizerChat','toolbeltCover','toolbeltSplitLayout','turnLifecycle']);
 });
 test('every imported module file exists and exports the names the entry uses',async()=>{
  const entry=fs.readFileSync(new URL('../av-v14-hotfix.mjs',import.meta.url),'utf8');
@@ -97,7 +97,7 @@ test('the timestamp wrapper registers synchronously in setup, before the awaited
 });
 test('ready installs run in order, each exactly once, after setup',async()=>{
  const f=await boot(),ready=f.phases.filter(call=>call.phase==='ready-async').map(call=>call.name);
- assert.deepEqual(ready,['installItemNameFastPath','prepareSundryPatch','installSundryPatch','prepareTurnLifecyclePatch','installTurnLifecyclePatch','installDsnChatRecovery','installChatDeleteCoalescing']);
+ assert.deepEqual(ready,['installSpeakerBordersPatch','installItemNameFastPath','prepareSundryPatch','installSundryPatch','prepareTurnLifecyclePatch','installTurnLifecyclePatch','installDsnChatRecovery','installChatDeleteCoalescing']);
 });
 
 test('Calendaria HUD optimization installs during setup and honors its reload switch',async()=>{
@@ -166,10 +166,12 @@ for(const [key,installer,phase,result] of [
  ['lagRecorderResume','installLagRecorderResumePatch','init',{status:'installed',stats:{resumed:0,errors:0}}],
  ['stealthyHideSlugs','installStealthyHideSlugsPatch','init',{status:'installed',stats:{reads:0}}],
  ['chatOffscreen','installChatOffscreenPatch','init',{status:'installed'}],
+ ['collapsedPlaylists','installCollapsedPlaylistsPatch','init',{status:'installed'}],
+ ['speakerBorders','installSpeakerBordersPatch','ready-async',{status:'installed'}],
  ['itemActivationsCn','installItemActivationsCnPatch','setup',{status:'installed',hook:1,stats:{renamed:0,traitsFilled:0,labelsDropped:0}}]
 ])test(`${key} installs during ${phase} and honors its reload switch`,async()=>{
  const f=await boot([],14,{globals:{[installer]:reporting(key,result)}});
- assert.equal(f.settings.get(key)?.default,true);
+ assert.equal(f.settings.get(key)?.default,!['speakerBorders','collapsedPlaylists'].includes(key));
  assert.equal(f.settings.get(key)?.requiresReload,true);
  assert.equal(f.status.patches[key]?.status,'installed');
  assert.deepEqual(f.lines('warn'),[]);

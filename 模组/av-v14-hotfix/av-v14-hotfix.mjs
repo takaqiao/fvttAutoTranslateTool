@@ -21,9 +21,11 @@ import {installTokenTextureCapPatch} from './scripts/patches/token-texture-cap.m
 import {installLagRecorderResumePatch} from './scripts/patches/lag-recorder-resume.mjs';
 import {installStealthyHideSlugsPatch} from './scripts/patches/stealthy-hide-slugs.mjs';
 import {installChatOffscreenPatch} from './scripts/patches/chat-offscreen.mjs';
+import {installSpeakerBordersPatch} from './scripts/patches/speaker-borders.mjs';
+import {installCollapsedPlaylistsPatch} from './scripts/patches/collapsed-playlists.mjs';
 
 const ID='av-v14-hotfix';
-const state={version:'0.6.44',patches:{patreon:{status:'retired',detail:'Upstream 3.2.29 includes the relationship refresh guards.'},wayfinderFog:{status:'retired',detail:'Wayfinder 14.1.1 replaced the old fog implementation; the 14.0.1 adapter is retired.'},grid:{status:'retired',detail:'Use Grid 2.3.1 distance and undrawn-token aura handling.'},bbmmLocks:{status:'retired',detail:'Use BBMM 1.4.11 submenu hard locks and notifications.'},babele:{status:'retired',detail:'Translation 3.2.3 replaces changed document index entries itself.'},duration:{status:'retired',detail:'The timestamp formatter cache saved a few milliseconds per refresh and no longer matched core 14.369.'},legacyAdventureSettings:{status:'retired',detail:'The Murder in Metal City importer setting pre-registration is retired; legacy keeps the chat type and scene field migrations.'},soundStop:{status:'retired',detail:'Core 14.370 _stop stops a buffer source in the STOPPING state itself (core #14763).'},turnLifecycleReaction:{status:'retired',detail:'No world enables Reaction Checker; turnLifecycle keeps the Sustain and Summons parts.'},battleFormSize:{status:'retired',detail:'PF2e 8.7.1 applies a battle form size in beforePrepareData, before the token size is queued (PF2e #23678).'}}};
+const state={version:'0.6.45',patches:{patreon:{status:'retired',detail:'Upstream 3.2.29 includes the relationship refresh guards.'},wayfinderFog:{status:'retired',detail:'Wayfinder 14.1.1 replaced the old fog implementation; the 14.0.1 adapter is retired.'},grid:{status:'retired',detail:'Use Grid 2.3.1 distance and undrawn-token aura handling.'},bbmmLocks:{status:'retired',detail:'Use BBMM 1.4.11 submenu hard locks and notifications.'},babele:{status:'retired',detail:'Translation 3.2.3 replaces changed document index entries itself.'},duration:{status:'retired',detail:'The timestamp formatter cache saved a few milliseconds per refresh and no longer matched core 14.369.'},legacyAdventureSettings:{status:'retired',detail:'The Murder in Metal City importer setting pre-registration is retired; legacy keeps the chat type and scene field migrations.'},soundStop:{status:'retired',detail:'Core 14.370 _stop stops a buffer source in the STOPPING state itself (core #14763).'},turnLifecycleReaction:{status:'retired',detail:'No world enables Reaction Checker; turnLifecycle keeps the Sustain and Summons parts.'},battleFormSize:{status:'retired',detail:'PF2e 8.7.1 applies a battle form size in beforePrepareData, before the token size is queued (PF2e #23678).'}}};
 // Patches report under their own names; status keys follow the world switches.
 const ALIASES={'legacy-compat':'legacy','turn-lifecycle':'turnLifecycle'};
 // Everything else means a repair that should be running is not, and is warned about.
@@ -126,12 +128,22 @@ Hooks.once('init',()=>{
       name:'PF2e Stealthy 藏匿结算',
       hint:'Stealthy 引用未定义的 SLUGS 时补上它，避免掷藏匿时报错。'
     },
+    speakerBorders:{
+      name:'Modular A/V 棋子发言边框',
+      hint:'用通话的发言状态在可见棋子上画框。请先关闭 Sundry 的 Voice Activity，重载后由 GM 结束场景里遗留的同款发言框。',
+      default:false
+    },
+    collapsedPlaylists:{
+      name:'跳过折叠播放列表中的曲目',
+      hint:'减少侧栏的排版开销。展开列表即可正常显示曲目，不改变播放状态。',
+      default:false
+    },
     chatOffscreen:{
       name:'聊天栏延后绘制旧卡片',
       hint:'旧消息滚出视野后跳过排版和绘制，滚回时再显示。最新 20 条照常绘制。'
     }
   }))
-    game.settings.register(ID,key,{...setting,scope:'world',config:true,type:Boolean,default:true,requiresReload:true});
+    game.settings.register(ID,key,{...setting,scope:'world',config:true,type:Boolean,default:setting.default??true,requiresReload:true});
   game.modules.get(ID).api={status};
   // World documents, tokens included, are prepared before setup; this applies while they are.
   void run('tokenImageScale',()=>installTokenImageScalePatch({moduleId:ID,report}));
@@ -144,6 +156,7 @@ Hooks.once('init',()=>{
   // Stealthy resolves a Hide check on the roller's own client, from ready on; the source is read from here.
   void run('stealthyHideSlugs',()=>installStealthyHideSlugsPatch({report}));
   // A style sheet; the chat log renders its first batch after setup.
+  void run('collapsedPlaylists',()=>installCollapsedPlaylistsPatch({report}));
   void run('chatOffscreen',()=>installChatOffscreenPatch({report}));
   void run('dsnQualityLocks',()=>registerDsnQualitySettings({report}));
 });
@@ -173,6 +186,8 @@ Hooks.once('setup',async()=>{
 });
 
 Hooks.once('ready',()=>queueMicrotask(async()=>{
+  // Modular A/V registers its public state API during startup. Do not wait on voice or block other patches.
+  void run('speakerBorders',()=>installSpeakerBordersPatch({report}));
   const started=Date.now();
   // Name the step in progress so a stalled chain is distinguishable from a slow one.
   const step=async(key,fn)=>{state.patches.runtime={status:'initializing',step:key,since:Date.now()};await run(key,fn);};
